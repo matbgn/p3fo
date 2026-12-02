@@ -4,7 +4,8 @@ import { useTasks, Category, TriageStatus } from "@/hooks/useTasks";
 import { useAllTasks } from "@/hooks/useAllTasks";
 import { useWorkspaceTaxonomy } from "@/hooks/useWorkspaceTaxonomy";
 import { Button } from "@/components/ui/button";
-import { Plus } from "lucide-react";
+import { Download, Loader2, Plus } from "lucide-react";
+import { toast } from "sonner";
 import { AddTimeEntryDialog } from "./AddTimeEntryDialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
@@ -34,6 +35,9 @@ import { FocusModeProvider } from "@/components/FocusModeProvider";
 import { FocusModeOverlay } from "@/components/FocusModeOverlay";
 import { FocusModeBar } from "@/components/planView/FocusModeBar";
 import { useFocusMode } from "@/hooks/useFocusMode";
+import { useUsersContext } from "@/context/UsersContext";
+import { buildTimetablePdfPayload } from "@/features/timetable/export/build-payload";
+import type { TimetablePdfFilter, TimetablePdfLabels } from "@/features/timetable/export/types";
 
 type TimetableView = "categorical" | "chronological";
 type TimeChunk = "all" | "am" | "pm";
@@ -49,12 +53,14 @@ const TimetableInner: React.FC<{
   // We use allTasks for the list, but we need to ensure we don't conflict with useTasks
   const tasks = allTasks;
   const { settings } = useSettingsContext();
-  const { userId: currentUserId } = useUserSettings();
+  const { userSettings, userId: currentUserId } = useUserSettings();
+  const { users } = useUsersContext();
   const { isFocusMode } = useFocusMode();
   const weekStartsOn = settings.weekStartDay as 0 | 1;
   const weeksComputation = settings.weeksComputation || 4;
   const [view, setView] = useState<TimetableView>("chronological");
   const [timeChunk, setTimeChunk] = useState<TimeChunk>("all");
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const PREDEFINED_RANGES = React.useMemo(() => [
     { label: t('timetable.today'), value: "today" },
@@ -81,6 +87,17 @@ const TimetableInner: React.FC<{
       .filter((task) => !task.parentId)
       .map((task) => ({ value: task.id, label: task.title }));
   }, [tasks]);
+
+  const pdfUserNames = React.useMemo(() => {
+    const names: Record<string, string> = {};
+    for (const user of users) {
+      names[user.userId] = user.username;
+    }
+    if (currentUserId) {
+      names[currentUserId] = userSettings.username;
+    }
+    return names;
+  }, [users, currentUserId, userSettings.username]);
 
   const [selectedCategories, setSelectedCategories] = useState<Category[]>([]);
   const [dateRange, setDateRange] = useState<{ start?: Date; end?: Date }>({}); // Date range is not part of Filters type, managed separately
@@ -692,6 +709,134 @@ const TimetableInner: React.FC<{
   }, [overlapGroupsKey, visibleEntriesKey, view, settings.timezone]);
 
 
+  const handleExportPdf = async () => {
+    if (isExportingPdf) return;
+    if (timerEntries.length === 0) {
+      toast.info(t('timetable.exportPdfEmpty'));
+      return;
+    }
+
+    setIsExportingPdf(true);
+    try {
+      const timezone = settings.timezone || 'Europe/Zurich';
+      const generatedAt = Date.now();
+
+      const formatDay = (date?: Date) => {
+        if (!date) return '';
+        try {
+          return Temporal.Instant.fromEpochMilliseconds(date.getTime())
+            .toZonedDateTimeISO(timezone)
+            .toPlainDate()
+            .toString();
+        } catch {
+          return date.toISOString().slice(0, 10);
+        }
+      };
+
+      const customRangeLabel = dateRange.start || dateRange.end
+        ? `${formatDay(dateRange.start) || '...'} - ${formatDay(dateRange.end) || '...'}`
+        : t('timetable.allTime');
+      const selectedRangeLabel = predefinedRange
+        ? PREDEFINED_RANGES.find((range) => range.value === predefinedRange)?.label || customRangeLabel
+        : customRangeLabel;
+      const selectedStatusLabels = selectedStatuses.map((status) => t(`status.${status.toLowerCase()}`));
+      const selectedCategoryLabels = selectedCategories.map((category) => (
+        category === 'Uncategorized' ? t('timetable.uncategorized') : category
+      ));
+      const selectedProjectLabels = selectedProjectIds.map((id) => (
+        projectOptions.find((option) => option.value === id)?.label || id
+      ));
+      const userLabel = selectedUserId
+        ? selectedUserId === 'UNASSIGNED'
+          ? t('common.unassigned')
+          : pdfUserNames[selectedUserId] || selectedUserId
+        : t('timetable.allUsers');
+      const selectedFlags = [
+        showUrgent && t('timetable.urgent'),
+        showImpact && t('timetable.highImpact'),
+        showMajorIncident && t('timetable.incidentOnDelivery'),
+        showSprintTarget && t('timetable.sprintTarget'),
+      ].filter(Boolean) as string[];
+
+      const filters: TimetablePdfFilter[] = [
+        { label: t('timetable.timePeriod'), value: selectedRangeLabel },
+        { label: t('timetable.user'), value: userLabel },
+        { label: t('timetable.status'), value: selectedStatusLabels.length ? selectedStatusLabels.join(', ') : t('timetable.allStatuses') },
+        { label: t('timetable.categories'), value: selectedCategoryLabels.length ? selectedCategoryLabels.join(', ') : t('timetable.allCategories') },
+        { label: t('timetable.projects'), value: selectedProjectLabels.length ? selectedProjectLabels.join(', ') : t('timetable.allProjects') },
+        { label: t('timetable.criticity'), value: selectedFlags.length ? selectedFlags.join(', ') : t('timetable.noneSelected') },
+        { label: t('timetable.timetableViewAria'), value: view === 'categorical' ? t('timetable.categorical') : t('timetable.chronological') },
+      ];
+      if (isSingleDayRange() && timeChunk !== 'all') {
+        filters.push({
+          label: t('timetable.timeChunk'),
+          value: timeChunk === 'am' ? t('timetable.am') : t('timetable.pm'),
+        });
+      }
+
+      const filenameBase = [
+        'p3fo-timetable',
+        ...selectedProjectLabels,
+        selectedRangeLabel,
+        ...selectedStatusLabels,
+      ].filter(Boolean).join('-');
+
+      const labels: TimetablePdfLabels = {
+        title: t('timetable.pdfTitle'),
+        generatedAt: t('timetable.pdfGeneratedAt'),
+        period: t('timetable.timePeriod'),
+        view: t('timetable.timetableViewAria'),
+        filters: t('timetable.pdfFilters'),
+        summaryByCategory: t('timetable.timeSummaryByCategory'),
+        category: t('timetable.category'),
+        totalTime: t('timetable.totalTime'),
+        total: t('timetable.total'),
+        detailedTimetable: t('timetable.detailedTimetable'),
+        task: t('timetable.task'),
+        user: t('timetable.user'),
+        startTime: t('timetable.startTime'),
+        endTime: t('timetable.endTime'),
+        duration: t('timetable.duration'),
+        grandTotal: t('timetable.grandTotal'),
+        unknownTask: t('timetable.unknownTask'),
+        uncategorized: t('timetable.uncategorized'),
+        unassigned: t('common.unassigned'),
+        running: t('timetable.running'),
+        noEntries: t('timetable.noTimerData'),
+        pageOf: t('timetable.pdfPageOf'),
+        entryCount: t('timetable.pdfEntryCount'),
+        urgent: t('timetable.urgent'),
+        highImpact: t('timetable.highImpact'),
+        incidentOnDelivery: t('timetable.incidentOnDelivery'),
+        sprintTarget: t('timetable.sprintTarget'),
+      };
+
+      const payload = buildTimetablePdfPayload({
+        title: labels.title,
+        generatedAt,
+        timezone,
+        view,
+        viewLabel: view === 'categorical' ? t('timetable.categorical') : t('timetable.chronological'),
+        rangeLabel: selectedRangeLabel,
+        filters,
+        entries: timerEntries,
+        taskMap,
+        userNames: pdfUserNames,
+        labels,
+        filenameBase,
+      });
+
+      const { downloadTimetablePdf } = await import('@/features/timetable/export/download');
+      const filename = await downloadTimetablePdf(payload);
+      toast.success(t('timetable.exportPdfSuccess', { filename }));
+    } catch (error) {
+      console.error('Failed to export timetable PDF', error);
+      toast.error(t('timetable.exportPdfError'));
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
   if (initializing || tasksLoading) {
     return <LoadingSpinner label={t('timetable.loading')} className="h-full" />;
   }
@@ -717,6 +862,19 @@ const TimetableInner: React.FC<{
           {t('timetable.chronological')}
         </ToggleGroupItem>
       </ToggleGroup>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={handleExportPdf}
+        disabled={isExportingPdf || timerEntries.length === 0}
+      >
+        {isExportingPdf ? (
+          <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+        ) : (
+          <Download className="h-4 w-4 mr-1" />
+        )}
+        {isExportingPdf ? t('timetable.exportingPdf') : t('timetable.exportPdf')}
+      </Button>
     </div>
   );
 
