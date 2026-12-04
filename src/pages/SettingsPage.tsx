@@ -36,6 +36,7 @@ const ALL_MODULES: { id: ModuleId; isTopLevel: boolean }[] = [
   { id: 'plan', isTopLevel: true },
   { id: 'plan.circles', isTopLevel: false },
   { id: 'plan.roles', isTopLevel: false },
+  { id: 'plan.tasks', isTopLevel: false },
   { id: 'plan.salary', isTopLevel: false },
   { id: 'program', isTopLevel: true },
   { id: 'program.calendar', isTopLevel: false },

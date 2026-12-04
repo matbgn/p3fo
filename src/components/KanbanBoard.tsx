@@ -11,7 +11,9 @@ import { toast } from "sonner";
 import { FilterControls, Filters } from "./FilterControls";
 import { aStarTextSearch } from "@/lib/a-star-search";
 import { loadFiltersFromSessionStorage } from "@/lib/filter-storage";
-import { getDefaultFilters, validateFilters } from "@/lib/filter-merge";
+import { getDefaultFilters, validateFilters, matchesRoleFilters, hasActiveTaskFilters, subtaskMatchesRoleFilters } from "@/lib/filter-merge";
+import { getCircleRoleIds } from "@/lib/role-path";
+import { useCircles } from "@/hooks/useCircles";
 import { sortTasks } from "@/utils/taskSorting";
 
 import { useUserSettings } from "@/hooks/useUserSettings";
@@ -399,6 +401,7 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
   const { userId: currentUserId } = useUserSettings();
   const { setFocusedTaskId } = useViewNavigation();
   const { settings } = useSettingsContext();
+  const { circles } = useCircles();
   const [isLoadingTasks, setIsLoadingTasks] = React.useState(false);
 
   const sensors = useSensors(
@@ -531,6 +534,11 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
     return storedFilters;
   }, [storedFilters]);
 
+  const circleRoleIds = React.useMemo(
+    () => getCircleRoleIds(displayFilters.circleId, circles),
+    [circles, displayFilters.circleId],
+  );
+
   // Auto-collapse filters when switching to Ultra Compact mode
   // Auto-expand filters when switching to Full mode
   React.useEffect(() => {
@@ -629,8 +637,11 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
     if (displayFilters.status && Array.isArray(displayFilters.status) && displayFilters.status.length > 0) {
       filtered = filtered.filter(t => displayFilters.status.includes(t.triageStatus));
     }
+    if (displayFilters.roleId || circleRoleIds) {
+      filtered = filtered.filter(t => matchesRoleFilters(t, displayFilters, circleRoleIds));
+    }
     return filtered;
-  }, [tasks, displayFilters, storedFilters.selectedUserId]);
+  }, [circleRoleIds, tasks, displayFilters, storedFilters.selectedUserId]);
 
   // Track which parents are expanded; default: collapsed (no children shown)
   const [openParents, setOpenParents] = React.useState<Record<string, boolean>>({});
@@ -711,6 +722,9 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
     for (const parent of topTasks) {
       const allChildren = getAllChildren(parent);
       for (const child of allChildren) {
+        // A child with its own role link must obey the role/circle filter;
+        // children without one inherit their parent's visibility.
+        if (!subtaskMatchesRoleFilters(child, displayFilters, circleRoleIds)) continue;
         const childStatus = (child.triageStatus || 'Backlog') as TriageStatus;
         if (acc[childStatus]) {
           acc[childStatus].push({ kind: "child", task: child, parent });
@@ -736,7 +750,7 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
     }
 
     return acc;
-  }, [topTasks, map]); // Removed tasks as dependency as topTasks and map are derived from it
+  }, [topTasks, map, displayFilters, circleRoleIds]); // Removed tasks as dependency as topTasks and map are derived from it
 
   // Archive handlers
   const handleArchiveClick = React.useCallback((columnTitle: TriageStatus) => {
@@ -834,17 +848,7 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
                 className="w-64 sm:w-80"
               />
             }
-            hasActiveFilters={
-              !!storedFilters.searchText?.trim() ||
-              !!storedFilters.selectedUserId ||
-              (storedFilters.difficulty?.length || 0) > 0 ||
-              (storedFilters.category?.length || 0) > 0 ||
-              (storedFilters.status?.length || 0) > 0 ||
-              storedFilters.showUrgent ||
-              storedFilters.showImpact ||
-              storedFilters.showMajorIncident ||
-              storedFilters.showSprintTarget
-            }
+            hasActiveFilters={hasActiveTaskFilters(storedFilters)}
             filterDropdownContent={
               <FilterControls
                 filters={storedFilters}

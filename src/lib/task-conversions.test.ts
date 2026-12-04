@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { taskToEntity, convertEntitiesToTasks } from './task-conversions'
+import { taskToEntity, convertEntitiesToTasks, taskPatchToEntity } from './task-conversions'
 import type { Task } from '@/hooks/useTasks'
 import type { TaskEntity } from './persistence-types'
 
@@ -203,6 +203,49 @@ describe('task-conversions', () => {
       expect(entity.dueTime).toBe('17:00');
       expect(back.dueTime).toBe('17:00');
       expect(back.dueDate).toBe(dueDate);
+    })
+  })
+
+  describe('roleId', () => {
+    it('round-trips a role link', () => {
+      const task: Task = {
+        id: 'role-1',
+        title: 'Role task',
+        createdAt: 1713945600000,
+        triageStatus: 'Ready',
+        roleId: 'role-backend',
+      };
+
+      const entity = taskToEntity(task);
+      const [back] = convertEntitiesToTasks([entity]);
+
+      expect(entity.roleId).toBe('role-backend');
+      expect(back.roleId).toBe('role-backend');
+    })
+
+    it('maps missing roles to null on the entity and undefined in the task', () => {
+      const entity = taskToEntity({
+        id: 'role-2',
+        title: 'No role',
+        createdAt: 1713945600000,
+        triageStatus: 'Backlog',
+      });
+
+      expect(entity.roleId).toBeNull();
+      expect(convertEntitiesToTasks([entity])[0].roleId).toBeUndefined();
+    })
+
+    it('clears an existing role when the stored value is removed', () => {
+      const task: Task = {
+        id: 'role-3',
+        title: 'Clear role',
+        createdAt: 1713945600000,
+        triageStatus: 'Backlog',
+        roleId: 'role-backend',
+      }
+
+      expect(taskToEntity({ ...task, roleId: undefined }).roleId).toBeNull()
+      expect(taskPatchToEntity(task, { roleId: '' }).roleId).toBeNull()
     })
   })
 })

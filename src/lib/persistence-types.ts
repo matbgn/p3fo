@@ -55,6 +55,7 @@ export interface TaskEntity {
   priority: number | null;
   userId: string | null;
   parentId: string | null;
+  roleId?: string | null;
   children?: string[];
   updatedAt?: string | null;
   linkedVoteIds?: string[];
@@ -95,6 +96,7 @@ export type ModuleId =
   | 'dream.prioritization'
   | 'plan.circles'
   | 'plan.roles'
+  | 'plan.tasks'
   | 'plan.salary'
   | 'program.calendar'
   | 'program.planner'

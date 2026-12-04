@@ -56,6 +56,7 @@ export type Task = {
   durationInMinutes?: number;
   priority?: number;
   userId?: string;
+  roleId?: string;
   updatedAt?: number;
   linkedVoteIds?: string[];
   blockedSince?: number;
@@ -447,6 +448,7 @@ function buildTask(
     durationInMinutes: undefined,
     priority: newPriority,
     userId: userId ?? parentTask?.userId ?? undefined,
+    roleId: parentTask?.roleId ?? undefined,
     plannedDate: parentTask?.plannedDate ?? null,
     plannedTime: null,
     plannedPosition: null,

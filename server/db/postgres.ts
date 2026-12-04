@@ -54,6 +54,7 @@ interface TaskDbRow {
   durationInMinutes: number | null;
   priority: number | null;
   userId: string | null;
+  roleId: string | null;
   linkedVoteIds: string[] | null;
   blockedSince: string | null;
   plannedDate: string | null;
@@ -252,6 +253,7 @@ class PostgresClient implements DbClient {
         "durationInMinutes" INTEGER,
         "priority" REAL,
         "userId" TEXT,
+        "roleId" TEXT,
         "linkedVoteIds" JSONB,
         "blockedSince" TIMESTAMP WITH TIME ZONE,
         "plannedDate" TEXT,
@@ -796,6 +798,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await runMigration('qolSurvey', 'user_id', 'userId');
 
     // Tasks linkedVoteIds column
+    await addColumn('tasks', 'roleId', 'TEXT');
+
     await addColumn('tasks', 'linkedVoteIds', 'JSONB');
 
     // Tasks blockedSince column (EF prosthetic: tracks when task entered Blocked status)
@@ -1063,6 +1067,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       priority: input.priority ?? null,
       userId: input.userId || null,
       parentId: input.parentId || null,
+      roleId: input.roleId || null,
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince || null,
@@ -1081,8 +1086,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.pool.query(`
       INSERT INTO "tasks" ("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
                          "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "linkedVoteIds", "blockedSince",
-                         "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+                         "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "roleId")
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
     `, [
       newTask.id,
       newTask.parentId,
@@ -1115,6 +1120,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       newTask.seriesId ?? null,
       newTask.occurrenceDate ?? null,
       newTask.deletedAt ?? null,
+      newTask.roleId ?? null,
     ]);
 
     return newTask;
@@ -1158,6 +1164,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       updatedTask.seriesId ?? null,
       updatedTask.occurrenceDate ?? null,
       updatedTask.deletedAt ?? null,
+      updatedTask.roleId ?? null,
       id
     ];
 
@@ -1168,8 +1175,9 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
           "category" = $11, "terminationDate" = $12, "dueDate" = $13, "dueTime" = $14, "completedAt" = $15, "comment" = $16,
           "durationInMinutes" = $17, "priority" = $18, "userId" = $19, "linkedVoteIds" = $20, "blockedSince" = $21,
           "plannedDate" = $22, "plannedTime" = $23, "plannedPosition" = $24, "color" = $25,
-          "recurrence" = $26, "seriesId" = $27, "occurrenceDate" = $28, "deletedAt" = $29
-      WHERE "id" = $30
+          "recurrence" = $26, "seriesId" = $27, "occurrenceDate" = $28, "deletedAt" = $29,
+          "roleId" = $30
+      WHERE "id" = $31
     `, params);
 
     return updatedTask;
@@ -1260,8 +1268,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         await client.query(`
           INSERT INTO "tasks" ("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
                              "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "linkedVoteIds", "blockedSince",
-                             "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+                             "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "roleId")
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
           ON CONFLICT ("id") DO UPDATE SET
             "parentId" = EXCLUDED."parentId",
             "title" = EXCLUDED."title",
@@ -1291,7 +1299,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
             "recurrence" = EXCLUDED."recurrence",
             "seriesId" = EXCLUDED."seriesId",
             "occurrenceDate" = EXCLUDED."occurrenceDate",
-            "deletedAt" = EXCLUDED."deletedAt"
+            "deletedAt" = EXCLUDED."deletedAt",
+            "roleId" = EXCLUDED."roleId"
         `, [
           task.id,
           task.parentId,
@@ -1324,6 +1333,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
           task.seriesId ?? null,
           task.occurrenceDate ?? null,
           task.deletedAt ?? null,
+          task.roleId ?? null,
         ]);
       }
 

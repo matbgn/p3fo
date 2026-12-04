@@ -53,6 +53,7 @@ interface TaskDbRow {
   durationInMinutes: number | null;
   priority: number | null;
   userId: string | null;
+  roleId: string | null;
   linkedVoteIds: string | null;
   blockedSince: string | null;
   plannedDate: string | null;
@@ -348,6 +349,7 @@ class SqliteClient implements DbClient {
         "priority" REAL,
         "updatedAt" TEXT,
         "userId" TEXT,
+        "roleId" TEXT,
         "linkedVoteIds" TEXT,
         "plannedDate" TEXT,
         "plannedTime" TEXT,
@@ -839,6 +841,9 @@ class SqliteClient implements DbClient {
     // QolSurvey columns
     runMigration('qolSurvey', 'user_id', 'userId');
 
+    // Tasks organizational role link
+    addColumn('tasks', 'roleId', 'TEXT');
+
     // Tasks linkedVoteIds column
     addColumn('tasks', 'linkedVoteIds', 'TEXT');
 
@@ -1000,6 +1005,7 @@ class SqliteClient implements DbClient {
               "priority" REAL,
               "updatedAt" TEXT,
               "userId" TEXT,
+              "roleId" TEXT,
               "linkedVoteIds" TEXT,
               "blockedSince" TEXT,
               "plannedDate" TEXT,
@@ -1021,13 +1027,13 @@ class SqliteClient implements DbClient {
             INSERT INTO "tasks_new" (
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
-              "priority", "updatedAt", "userId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
+              "priority", "updatedAt", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
               "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             )
             SELECT
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
-              "priority", "updatedAt", "userId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
+              "priority", "updatedAt", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
               "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             FROM "tasks";
           `);
@@ -1181,6 +1187,7 @@ class SqliteClient implements DbClient {
       priority: input.priority ?? null,
       userId: input.userId || null,
       parentId: input.parentId || null,
+      roleId: input.roleId || null,
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince || null,
@@ -1218,6 +1225,7 @@ class SqliteClient implements DbClient {
       durationInMinutes: newTask.durationInMinutes,
       priority: newTask.priority,
       userId: newTask.userId,
+      roleId: newTask.roleId,
       linkedVoteIds: newTask.linkedVoteIds ? JSON.stringify(newTask.linkedVoteIds) : null,
       blockedSince: newTask.blockedSince,
       plannedDate: newTask.plannedDate,
@@ -1231,8 +1239,8 @@ class SqliteClient implements DbClient {
     };
 
     this.db.prepare(`
-      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
+      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
+      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
     `).run(params);
 
     return newTask;
@@ -1267,6 +1275,7 @@ class SqliteClient implements DbClient {
       durationInMinutes: updated.durationInMinutes,
       priority: updated.priority,
       userId: updated.userId,
+      roleId: updated.roleId,
       linkedVoteIds: updated.linkedVoteIds ? JSON.stringify(updated.linkedVoteIds) : null,
       blockedSince: updated.blockedSince ?? null,
       plannedDate: updated.plannedDate ?? null,
@@ -1300,6 +1309,7 @@ class SqliteClient implements DbClient {
         "durationInMinutes" = @durationInMinutes,
         "priority" = @priority,
         "userId" = @userId,
+        "roleId" = @roleId,
         "linkedVoteIds" = @linkedVoteIds,
         "blockedSince" = @blockedSince,
         "plannedDate" = @plannedDate,
@@ -1392,8 +1402,8 @@ class SqliteClient implements DbClient {
     }
 
     const insertStmt = this.db.prepare(`
-      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
+      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
+      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
       ON CONFLICT("id") DO UPDATE SET
       "parentId" = excluded."parentId",
         "title" = excluded."title",
@@ -1414,6 +1424,7 @@ class SqliteClient implements DbClient {
         "durationInMinutes" = excluded."durationInMinutes",
         "priority" = excluded."priority",
         "userId" = excluded."userId",
+        "roleId" = excluded."roleId",
         "linkedVoteIds" = excluded."linkedVoteIds",
         "blockedSince" = excluded."blockedSince",
         "plannedDate" = excluded."plannedDate",
@@ -1455,6 +1466,7 @@ class SqliteClient implements DbClient {
           durationInMinutes: task.durationInMinutes,
           priority: task.priority,
           userId: task.userId,
+          roleId: task.roleId ?? null,
           linkedVoteIds: task.linkedVoteIds ? JSON.stringify(task.linkedVoteIds) : null,
           blockedSince: task.blockedSince ?? null,
           plannedDate: task.plannedDate ?? null,

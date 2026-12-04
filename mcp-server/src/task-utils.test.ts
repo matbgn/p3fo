@@ -533,6 +533,36 @@ describe('task import validation', () => {
     assert.equal(prepared.normalized[0].priority, null);
   });
 
+  it('preserves a role link on create and update', () => {
+    const created = prepareTaskImport([
+      { title: 'Role task', roleId: 'role-backend' },
+    ], existing);
+
+    assert.equal(created.errors.length, 0);
+    assert.equal(created.normalized[0].roleId, 'role-backend');
+
+    const updated = prepareTaskImport([
+      { id: 'existing', title: 'Existing', roleId: 'role-api' },
+    ], existing);
+
+    assert.equal(updated.errors.length, 0);
+    assert.equal(updated.normalized[0].roleId, 'role-api');
+  });
+
+  it('preserves an existing role link on partial updates and clears it on null', () => {
+    const withRole: TaskRecord[] = [
+      makeTask({ id: 'existing', title: 'Existing', roleId: 'role-backend' }),
+    ];
+
+    const partial = prepareTaskImport([{ id: 'existing', title: 'Renamed' }], withRole);
+    assert.equal(partial.errors.length, 0);
+    assert.equal(partial.normalized[0].roleId, 'role-backend');
+
+    const cleared = prepareTaskImport([{ id: 'existing', roleId: null }], withRole);
+    assert.equal(cleared.errors.length, 0);
+    assert.equal(cleared.normalized[0].roleId, null);
+  });
+
   it('accepts null priority and warns on zero', () => {
     const prepared = prepareTaskImport([
       { title: 'Null priority', priority: null },

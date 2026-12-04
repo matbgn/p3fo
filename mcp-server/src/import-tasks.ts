@@ -29,6 +29,7 @@ export interface ImportTaskInput {
   priority?: number | null;
   userId?: string | null;
   parentId?: string | null;
+  roleId?: string | null;
   children?: string[];
   linkedVoteIds?: string[];
   blockedSince?: string | number | null;
@@ -179,6 +180,7 @@ export function prepareTaskImport(
       priority,
       userId,
       parentId,
+      roleId: input.roleId !== undefined ? input.roleId : (existing?.roleId ?? null),
       children: input.children ?? existing?.children ?? [],
       blockedSince: input.blockedSince !== undefined
         ? toOptionalIso(input.blockedSince)

@@ -11,7 +11,10 @@ import {
 } from '@tanstack/react-table';
 import { CircleEntity, RoleAssignment } from '@/lib/persistence-types';
 import { useCircles } from '@/hooks/useCircles';
+import { useAllTasks } from '@/hooks/useAllTasks';
 import { useUsersContext, UserWithTrigram } from '@/context/UsersContext';
+import { getCircleParent } from '@/lib/role-path';
+import { isActiveLinkedTask } from '@/lib/filter-merge';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -27,9 +30,15 @@ type RoleRow = {
   circleName: string;
   circleId: string;
   assignments: RoleAssignment[];
+  linkedTaskCount: number;
 };
 
 type RoleTableView = 'list' | 'byUser';
+
+interface RolesTableProps {
+  /** Jump to the Plan → Tasks view filtered on this role. */
+  onShowRoleTasks?: (roleId: string) => void;
+}
 
 const INVOLVEMENT_KEY: Record<string, string> = {
   P: 'circles.involvement.P',
@@ -60,24 +69,22 @@ const AssignmentBadges: React.FC<{ assignments: RoleAssignment[]; users: UserWit
   );
 };
 
-// eslint-disable-next-line react-refresh/only-export-components
-export const getCircleParent = (role: CircleEntity, map: Map<string, CircleEntity>, t?: (key: string) => string): { id: string; name: string } => {
-  const noCircleName = t ? t('roles.noCircle') : 'No Circle';
-  if (!role.parentId) return { id: 'none', name: noCircleName };
-  let current = map.get(role.parentId);
-  while (current) {
-    if (current.nodeType !== 'role') {
-      return { id: current.id, name: current.name || (t ? t('roles.unknown') : 'Unknown') };
-    }
-    current = current.parentId ? map.get(current.parentId) : undefined;
-  }
-  return { id: 'none', name: noCircleName };
-};
-
-export const RolesTable: React.FC = () => {
+export const RolesTable: React.FC<RolesTableProps> = ({ onShowRoleTasks }) => {
   const { t } = useTranslation();
   const { circles } = useCircles();
   const { users } = useUsersContext();
+  const { tasks } = useAllTasks();
+
+  const linkedTaskCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const task of tasks) {
+      if (!isActiveLinkedTask(task)) continue;
+      const roleId = task.roleId;
+      if (!roleId) continue;
+      counts.set(roleId, (counts.get(roleId) ?? 0) + 1);
+    }
+    return counts;
+  }, [tasks]);
 
   const roles = useMemo<RoleRow[]>(() => {
     const circleMap = new Map<string, CircleEntity>();
@@ -93,9 +100,10 @@ export const RolesTable: React.FC = () => {
           circleName: parent.name,
           circleId: parent.id,
           assignments: c.assignments || [],
+          linkedTaskCount: linkedTaskCounts.get(c.id) ?? 0,
         };
       });
-  }, [circles, t]);
+  }, [circles, linkedTaskCounts, t]);
 
   const [globalFilter, setGlobalFilter] = useState('');
   const [sorting, setSorting] = useState<SortingState>([{ id: 'name', desc: false }]);
@@ -150,7 +158,37 @@ export const RolesTable: React.FC = () => {
       },
       enableColumnFilter: true,
     },
-  ], [users, t]);
+    {
+      accessorKey: 'linkedTaskCount',
+      header: () => t('roles.linkedTasks'),
+      cell: info => {
+        const count = info.getValue<number>();
+        const roleId = info.row.original.id;
+        if (count > 0 && onShowRoleTasks) {
+          return (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="h-6 px-2 text-xs"
+              title={t('roles.linkedTasksHelp')}
+              onClick={() => onShowRoleTasks(roleId)}
+            >
+              {count}
+            </Button>
+          );
+        }
+        return (
+          <Badge
+            variant={count > 0 ? 'secondary' : 'outline'}
+            className="cursor-help"
+            title={t('roles.linkedTasksHelp')}
+          >
+            {count}
+          </Badge>
+        );
+      },
+    },
+  ], [users, t, onShowRoleTasks]);
 
   const table = useReactTable({
     data: roles,

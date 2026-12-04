@@ -57,6 +57,7 @@ export const convertEntitiesToTasks = (entities: TaskEntity[]): Task[] => {
             durationInMinutes: entity.durationInMinutes || undefined,
             priority: entity.priority || 0,
             userId: entity.userId || undefined,
+            roleId: entity.roleId || undefined,
             updatedAt: entity.updatedAt ? new Date(entity.updatedAt).getTime() : undefined,
             linkedVoteIds: entity.linkedVoteIds || undefined,
             blockedSince: entity.blockedSince ? new Date(entity.blockedSince).getTime() : undefined,
@@ -128,6 +129,7 @@ export const taskToEntity = (task: Task): TaskEntity => {
         priority: task.priority || null,
         userId: task.userId || null,
         parentId: task.parentId || null,
+        roleId: task.roleId || null,
         children: task.children || [],
         updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
         linkedVoteIds: task.linkedVoteIds || undefined,
@@ -237,6 +239,7 @@ export const taskPatchToEntity = (
     if (patch.durationInMinutes !== undefined) entity.durationInMinutes = patch.durationInMinutes;
     if (patch.priority !== undefined) entity.priority = patch.priority;
     if (patch.userId !== undefined) entity.userId = patch.userId || null;
+    if (patch.roleId !== undefined) entity.roleId = patch.roleId || null;
     if (patch.parentId !== undefined) entity.parentId = patch.parentId;
     if (patch.children !== undefined) entity.children = patch.children;
     if (patch.updatedAt !== undefined) {

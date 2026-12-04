@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { CategorySelect } from "./CategorySelect";
+import { RoleLinkBadge } from "./RoleLinkBadge";
 import { Temporal } from '@js-temporal/polyfill';
 import { cn } from '@/lib/utils';
 import { formatDuration } from '@/lib/format-utils';
@@ -890,8 +891,9 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                  >
                    <Crosshair className="h-3 w-3 mr-1" />
                    {t('task.badge.sprintTarget')}
-                </Badge>
+                 </Badge>
               )}
+              {task.roleId && <RoleLinkBadge roleId={task.roleId} />}
             </div>
           </div>
           <UserSelector
@@ -939,6 +941,9 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                 <Crosshair className="h-3 w-3 mr-1" />
                 {t('task.badge.sprintTarget')}
               </Badge>
+            )}
+            {task.roleId && !task.parentId && (
+              <RoleLinkBadge roleId={task.roleId} className="mb-2" />
             )}
           </div>
           {/* UserSelector - always show? "shows only the card name and the user assigned to it" - Yes */}

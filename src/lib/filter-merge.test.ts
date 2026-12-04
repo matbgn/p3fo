@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { Filters as FilterControlsFilters } from '@/components/FilterControls'
-import { ViewFilterOverrides, mergeViewFilters, getDefaultFilters, validateFilters } from './filter-merge'
-import { TriageStatus, Category } from '@/hooks/useTasks'
+import { ViewFilterOverrides, mergeViewFilters, getDefaultFilters, validateFilters, taskMatchesFilters } from './filter-merge'
+import { TriageStatus, Category, Task } from '@/hooks/useTasks'
+import type { CircleEntity } from './persistence-types'
 
 type Filters = FilterControlsFilters
 
@@ -21,6 +22,8 @@ describe('filter-merge', () => {
         difficulty: [],
         category: [],
         selectedUserId: null,
+        roleId: null,
+        circleId: null,
         projectIds: []
       })
     })
@@ -532,6 +535,98 @@ describe('filter-merge', () => {
       
       // Last update wins
       expect(updates[updates.length - 1].filters.selectedUserId).toBe('user-b')
+    })
+  })
+
+  describe('role and circle filters', () => {
+    const circle = (
+      id: string,
+      name: string,
+      parentId: string | null,
+      nodeType: CircleEntity['nodeType'],
+    ): CircleEntity => ({
+      id,
+      name,
+      parentId,
+      nodeType,
+      createdAt: '',
+      updatedAt: '',
+    })
+
+    const circles: CircleEntity[] = [
+      circle('eng', 'Engineering', null, 'circle'),
+      circle('api', 'API', 'eng', 'circle'),
+      circle('backend', 'Backend', 'eng', 'role'),
+      circle('api-dev', 'API Developer', 'api', 'role'),
+    ]
+
+    const task = (overrides: Partial<Task> = {}): Task => ({
+      id: 'task-1',
+      title: 'Task',
+      createdAt: 0,
+      triageStatus: 'Ready',
+      ...overrides,
+    })
+
+    it('matches the exact role', () => {
+      expect(taskMatchesFilters(task({ roleId: 'backend' }), {
+        ...getDefaultFilters(),
+        roleId: 'backend',
+      })).toBe(true)
+      expect(taskMatchesFilters(task({ roleId: 'api-dev' }), {
+        ...getDefaultFilters(),
+        roleId: 'backend',
+      })).toBe(false)
+    })
+
+    it('matches roles inside a circle subtree', () => {
+      const filters = { ...getDefaultFilters(), circleId: 'eng' }
+      expect(taskMatchesFilters(task({ roleId: 'backend' }), filters, { circles })).toBe(true)
+      expect(taskMatchesFilters(task({ roleId: 'api-dev' }), filters, { circles })).toBe(true)
+      expect(taskMatchesFilters(task({ roleId: 'outside' }), filters, { circles })).toBe(false)
+      expect(taskMatchesFilters(task(), filters, { circles })).toBe(false)
+    })
+
+    it('ignores the circle filter when circle data is unavailable or the circle is missing', () => {
+      expect(taskMatchesFilters(task({ roleId: 'backend' }), {
+        ...getDefaultFilters(),
+        circleId: 'missing',
+      })).toBe(true)
+      expect(taskMatchesFilters(task({ roleId: 'backend' }), {
+        ...getDefaultFilters(),
+        circleId: 'missing',
+      }, { circles })).toBe(true)
+      expect(taskMatchesFilters(task({ roleId: 'backend' }), {
+        ...getDefaultFilters(),
+        circleId: 'missing',
+      }, { circles: [] })).toBe(true)
+    })
+
+    it('preserves role and circle filters through view merges', () => {
+      const stored = {
+        ...getDefaultFilters(),
+        roleId: 'backend',
+        circleId: 'eng',
+      }
+      const merged = mergeViewFilters(stored, { excludeStatuses: ['Done'] })
+      expect(merged.roleId).toBe('backend')
+      expect(merged.circleId).toBe('eng')
+    })
+
+    it('validates role and circle values', () => {
+      const validated = validateFilters({
+        roleId: 'backend',
+        circleId: 'eng',
+      })
+      expect(validated.roleId).toBe('backend')
+      expect(validated.circleId).toBe('eng')
+
+      const invalid = validateFilters({
+        roleId: 42,
+        circleId: { id: 'eng' },
+      })
+      expect(invalid.roleId).toBeNull()
+      expect(invalid.circleId).toBeNull()
     })
   })
 })

@@ -25,6 +25,7 @@ import { UserSelector } from "./UserSelector";
 import { Play, Pause, Clock2, X, Plus, AlertTriangle, CircleDot, Flame, Crosshair } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CategorySelect } from "./CategorySelect";
+import { RoleSelect } from "./RoleSelect";
 import { TaskStatusSelect } from "./TaskStatusSelect";
 import { TimeSheetDialog } from "./TimeSheetDialog";
 import { LinkedVotePicker } from "@/components/voting/LinkedVotePicker";
@@ -89,7 +90,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
     onDuplicate,
 }) => {
     const { t } = useTranslation();
-    const { updatePlannedDate, updatePlannedTime, updateColor, setRecurrence, createTask, toggleDone } = useTasks();
+    const { updatePlannedDate, updatePlannedTime, updateColor, setRecurrence, createTask, toggleDone, updateTaskFields } = useTasks();
 
     // Internal state to track which task is currently being edited
     // This allows "jumping" to other tasks without closing the modal
@@ -344,6 +345,14 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                     </Button>
                                 </div>
                             </div>
+                        </div>
+
+                        <div className="space-y-1">
+                            <span className="text-xs font-medium text-muted-foreground">{t('task.roleLabel')}</span>
+                            <RoleSelect
+                                value={activeTask.roleId}
+                                onChange={(roleId) => void updateTaskFields(activeTask.id, { roleId })}
+                            />
                         </div>
 
                     </div>

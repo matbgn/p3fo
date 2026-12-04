@@ -5,6 +5,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { AlertTriangle, CircleDot, Flag, GripVertical, Repeat } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Checkbox } from '@/components/ui/checkbox';
+import { RoleLinkBadge } from '@/components/RoleLinkBadge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { resolveTaskColorStyle } from '@/lib/planner/colors';
 import type { Task } from '@/hooks/useTasks';
@@ -140,6 +141,12 @@ export const TaskRow = React.forwardRef<HTMLDivElement, TaskRowProps>(function T
       )}
       {task.urgent && <AlertTriangle className="h-3 w-3 shrink-0 text-red-500" aria-label={t('planner.urgent')} />}
       {task.impact && <CircleDot className="h-3 w-3 shrink-0 text-yellow-500" aria-label={t('planner.impact')} />}
+      {task.roleId && (
+        <RoleLinkBadge
+          roleId={task.roleId}
+          className="hidden max-w-[7rem] px-1 py-0 text-[10px] leading-none sm:inline-flex"
+        />
+      )}
       {effectiveDueDate(task) && (
         <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-muted-foreground" title={t('planner.dueDate')}>
           <Flag className="h-3 w-3" />

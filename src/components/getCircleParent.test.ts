@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { CircleEntity } from '@/lib/persistence-types';
-import { getCircleParent } from '@/components/RolesTable';
+import { getCircleParent } from '@/lib/role-path';
 
 describe('getCircleParent', () => {
   const buildMap = (circles: CircleEntity[]) => {

@@ -3,6 +3,9 @@ import { useTranslation } from "react-i18next";
 import { Task, TriageStatus, Category } from "@/hooks/useTasks";
 import { Filters } from "./FilterControls";
 import { aStarTextSearch } from "@/lib/a-star-search";
+import { getCircleRoleIds } from "@/lib/role-path";
+import { matchesRoleFilters, subtaskMatchesRoleFilters } from "@/lib/filter-merge";
+import { useCircles } from "@/hooks/useCircles";
 import { sortTasks } from "@/utils/taskSorting";
 import { TodolistRow, TodolistRowData } from "./TodolistRow";
 import { LazyRow } from "./LazyRow";
@@ -76,6 +79,11 @@ const TodolistView: React.FC<TodolistViewProps> = ({
   onEditModalOpenChange,
 }) => {
   const { t } = useTranslation();
+  const { circles } = useCircles();
+  const circleRoleIds = useMemo(
+    () => getCircleRoleIds(displayFilters.circleId, circles),
+    [circles, displayFilters.circleId],
+  );
   const [activeSubtaskEditorId, setActiveSubtaskEditorId] = useState<string | null>(null);
   const map = useMemo(() => {
     const m = new Map<string, Task>();
@@ -111,6 +119,9 @@ const TodolistView: React.FC<TodolistViewProps> = ({
     if (displayFilters.status?.length > 0) {
       topTasks = topTasks.filter(t => displayFilters.status.includes(t.triageStatus));
     }
+    if (displayFilters.roleId || circleRoleIds) {
+      topTasks = topTasks.filter(t => matchesRoleFilters(t, displayFilters, circleRoleIds));
+    }
     if (storedFilters.selectedUserId) {
       if (storedFilters.selectedUserId === 'UNASSIGNED') {
         topTasks = topTasks.filter(t => !t.userId || t.userId === 'unassigned');
@@ -132,7 +143,7 @@ const TodolistView: React.FC<TodolistViewProps> = ({
     }
 
     return topTasks;
-  }, [tasks, displayFilters, storedFilters.selectedUserId, forcedTaskIds]);
+  }, [circleRoleIds, tasks, displayFilters, storedFilters.selectedUserId, forcedTaskIds]);
 
   const flattenedRows = useMemo(() => {
     const rows: TodolistRowData[] = [];
@@ -163,6 +174,9 @@ const TodolistView: React.FC<TodolistViewProps> = ({
           if (displayFilters.status?.length > 0 && !displayFilters.status.includes(child.triageStatus)) {
             return false;
           }
+          if (!subtaskMatchesRoleFilters(child, displayFilters, circleRoleIds)) {
+            return false;
+          }
           return true;
         });
 
@@ -177,7 +191,7 @@ const TodolistView: React.FC<TodolistViewProps> = ({
     }
 
     return rows;
-  }, [filteredTopTasks, expandedParents, map, displayFilters.status, forcedTaskIds]);
+  }, [filteredTopTasks, expandedParents, map, displayFilters, circleRoleIds, forcedTaskIds]);
 
   if (loadingFilters) {
     return <div className="text-xs text-muted-foreground px-4 py-8">{t('todolist.loadingFilters')}</div>;

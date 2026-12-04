@@ -28,6 +28,7 @@ export interface TaskRecord {
   priority?: number | null;
   userId?: string | null;
   parentId?: string | null;
+  roleId?: string | null;
   children?: string[];
   linkedVoteIds?: string[];
   blockedSince?: Timestamp;

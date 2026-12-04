@@ -154,6 +154,10 @@
           "label": "Roles",
           "description": "Roles sub-view within Plan"
         },
+        "tasks": {
+          "label": "Tasks",
+          "description": "Role-linked tasks grouped by role within Plan"
+        },
         "salary": {
           "label": "Salary System",
           "description": "Transparent salary calculator sub-view within Plan"
@@ -409,6 +413,11 @@
     "current": "(Current)",
     "unknownChild": "Unknown Child",
     "noSubtasks": "No subtasks",
+    "roleLabel": "Role",
+    "rolePlaceholder": "Link to a role",
+    "noRole": "No role",
+    "unknownRole": "Unknown role",
+    "unknownCircle": "Unknown circle",
     "statusLabel": "Status",
     "assignedToLabel": "Assigned To",
     "categoryLabel": "Category",
@@ -489,6 +498,12 @@
     "category": "Category:",
     "uncategorized": "Uncategorized",
     "categoryPlaceholder": "Select category...",
+    "role": "Role",
+    "rolePlaceholder": "All roles",
+    "allRoles": "All roles",
+    "circle": "Circle",
+    "circlePlaceholder": "All circles",
+    "allCircles": "All circles",
     "clearAll": "Clear All Filters"
   },
   "quickadd": {
@@ -1376,6 +1391,7 @@
     "resources": "Resources",
     "circles": "Circles",
     "roles": "Roles",
+    "tasks": "Tasks",
     "salarySystem": "Salary System",
     "project": "Project",
     "focus": "Focus",
@@ -1762,7 +1778,11 @@
     },
     "purposePlaceholder": "What service or general functionality does the role-circle provide to the organization, other role-circles or external stakeholders?",
     "missionsPlaceholder": "What specific services or tasks does the role-circle provide to the organization, to other role-circles or to external stakeholders?",
-    "authorityScopePlaceholder": "What are the elements over which the role-circle has exclusive authority and for which it alone can decide?"
+    "authorityScopePlaceholder": "What are the elements over which the role-circle has exclusive authority and for which it alone can decide?",
+    "linkedTasks": "Linked tasks",
+    "showCompleted": "Show completed",
+    "noLinkedTasks": "No linked tasks",
+    "moreLinkedTasks": "+{{count}} more"
   },
   "chronological": {
     "noTimerData": "No timer data matches the selected filters.",
@@ -1788,6 +1808,13 @@
     "endLabel": "End: {{date}}",
     "points": "{{count}} pts"
   },
+  "roleTasks": {
+    "searchPlaceholder": "Search linked tasks...",
+    "showCompleted": "Show completed",
+    "empty": "No tasks are linked to a role yet.",
+    "noMatches": "No linked tasks match the current filters.",
+    "taskCount": "{{count}} tasks"
+  },
   "roles": {
     "searchPlaceholder": "Search roles...",
     "roleName": "Role Name",
@@ -1806,7 +1833,9 @@
     "listViewAria": "List View",
     "byUserAria": "By User",
     "expandAll": "Expand All",
-    "collapseAll": "Collapse All"
+    "collapseAll": "Collapse All",
+    "linkedTasks": "Linked tasks",
+    "linkedTasksHelp": "Open tasks linked to this role"
   },
   "notifications": {
     "title": "Notifications",

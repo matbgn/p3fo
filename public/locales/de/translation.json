@@ -154,6 +154,10 @@
           "label": "Rollen",
           "description": "Rollen-Unteransicht innerhalb von Plan"
         },
+        "tasks": {
+          "label": "Aufgaben",
+          "description": "Rollenverknüpfte Aufgaben nach Rolle gruppiert innerhalb von Plan"
+        },
         "salary": {
           "label": "Lohnsystem",
           "description": "Transparenter Lohnrechner-Unteransicht innerhalb von Plan"
@@ -409,6 +413,11 @@
     "current": "(Aktuell)",
     "unknownChild": "Unbekannte Teilaufgabe",
     "noSubtasks": "Keine Teilaufgaben",
+    "roleLabel": "Rolle",
+    "rolePlaceholder": "Mit einer Rolle verknüpfen",
+    "noRole": "Keine Rolle",
+    "unknownRole": "Unbekannte Rolle",
+    "unknownCircle": "Unbekannter Kreis",
     "statusLabel": "Status",
     "assignedToLabel": "Zugewiesen an",
     "categoryLabel": "Kategorie",
@@ -489,6 +498,12 @@
     "category": "Kategorie:",
     "uncategorized": "Nicht kategorisiert",
     "categoryPlaceholder": "Kategorie auswählen...",
+    "role": "Rolle",
+    "rolePlaceholder": "Alle Rollen",
+    "allRoles": "Alle Rollen",
+    "circle": "Kreis",
+    "circlePlaceholder": "Alle Kreise",
+    "allCircles": "Alle Kreise",
     "clearAll": "Alle Filter löschen"
   },
   "quickadd": {
@@ -1376,6 +1391,7 @@
     "resources": "Ressourcen",
     "circles": "Kreise",
     "roles": "Rollen",
+    "tasks": "Aufgaben",
     "salarySystem": "Gehaltssystem",
     "project": "Projekt",
     "focus": "Fokus",
@@ -1762,7 +1778,11 @@
     },
     "purposePlaceholder": "Welchen Dienst oder welche allgemeine Funktionalität bietet der Rollen-Kreis der Organisation, anderen Rollen-Kreisen oder externen Stakeholdern?",
     "missionsPlaceholder": "Welche spezifischen Dienste oder Aufgaben bietet der Rollen-Kreis der Organisation, anderen Rollen-Kreisen oder externen Stakeholdern?",
-    "authorityScopePlaceholder": "Über welche Elemente hat der Rollen-Kreis exklusive Befugnis und über welche kann er allein entscheiden?"
+    "authorityScopePlaceholder": "Über welche Elemente hat der Rollen-Kreis exklusive Befugnis und über welche kann er allein entscheiden?",
+    "linkedTasks": "Verknüpfte Aufgaben",
+    "showCompleted": "Erledigte anzeigen",
+    "noLinkedTasks": "Keine verknüpften Aufgaben",
+    "moreLinkedTasks": "+{{count}} weitere"
   },
   "chronological": {
     "noTimerData": "Keine Timer-Daten passen zu den ausgewählten Filtern.",
@@ -1788,6 +1808,13 @@
     "endLabel": "Ende: {{date}}",
     "points": "{{count}} Pkt."
   },
+  "roleTasks": {
+    "searchPlaceholder": "Verknüpfte Aufgaben suchen...",
+    "showCompleted": "Erledigte anzeigen",
+    "empty": "Noch keine Aufgaben mit einer Rolle verknüpft.",
+    "noMatches": "Keine verknüpften Aufgaben passen zu den Filtern.",
+    "taskCount": "{{count}} Aufgaben"
+  },
   "roles": {
     "searchPlaceholder": "Rollen suchen...",
     "roleName": "Rollenname",
@@ -1806,7 +1833,9 @@
     "listViewAria": "Listenansicht",
     "byUserAria": "Nach Benutzer",
     "expandAll": "Alle aufklappen",
-    "collapseAll": "Alle einklappen"
+    "collapseAll": "Alle einklappen",
+    "linkedTasks": "Verknüpfte Aufgaben",
+    "linkedTasksHelp": "Offene Aufgaben, die mit dieser Rolle verknüpft sind"
   },
   "notifications": {
     "title": "Benachrichtigungen",

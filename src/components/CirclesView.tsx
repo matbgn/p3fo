@@ -2,7 +2,10 @@ import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperat
 import * as d3 from 'd3';
 import { useTranslation } from 'react-i18next';
 import { useCircles, CircleTreeNode } from '@/hooks/useCircles';
+import { useAllTasks } from '@/hooks/useAllTasks';
 import { CircleNodeType, RoleAssignment, RoleInvolvementType } from '@/lib/persistence-types';
+import { getRoleIdsInCircle } from '@/lib/role-path';
+import { isActiveLinkedTask } from '@/lib/filter-merge';
 import { UserAvatar } from '@/components/UserAvatar';
 import { useUsersContext, UserWithTrigram } from '@/context/UsersContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -29,6 +32,7 @@ import {
 import { Label } from '@/components/ui/label';
 import { Plus, Edit, Trash2, Move, Home, ChevronRight, ChevronDown, Circle, Users, User, Building2, PanelLeftClose, PanelLeft } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
@@ -290,6 +294,43 @@ const CirclesView = forwardRef<CirclesViewHandle, CirclesViewProps>(({ onFocusOn
   const currentNodeRef = useRef<CircleTreeNode | null>(null);
 
   const { users } = useUsersContext();
+  const { tasks } = useAllTasks();
+  const [showCompletedTasks, setShowCompletedTasks] = useState(false);
+
+  const roleNameById = React.useMemo(
+    () => new Map(circles.filter((node) => node.nodeType === 'role').map((node) => [node.id, node.name])),
+    [circles],
+  );
+
+  const linkedTasks = React.useMemo(() => {
+    if (!currentNode || currentNode.id === 'virtual-root') return [];
+    const roleIds = currentNode.nodeType === 'role'
+      ? new Set([currentNode.id])
+      : getRoleIdsInCircle(currentNode.id, circles);
+    return tasks.filter((task) => (
+      Boolean(task.roleId) &&
+      roleIds.has(task.roleId!) &&
+      isActiveLinkedTask(task, { includeCompleted: showCompletedTasks })
+    ));
+  }, [circles, currentNode, showCompletedTasks, tasks]);
+
+  const linkedRoleCounts = React.useMemo(() => {
+    if (!currentNode || currentNode.nodeType === 'role') return [];
+    const roleIds = getRoleIdsInCircle(currentNode.id, circles);
+    const counts = new Map<string, number>([...roleIds].map((roleId) => [roleId, 0]));
+    for (const task of linkedTasks) {
+      if (!task.roleId || !roleIds.has(task.roleId)) continue;
+      counts.set(task.roleId, (counts.get(task.roleId) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .filter(([, count]) => count > 0)
+      .map(([roleId, count]) => ({
+        roleId,
+        count,
+        name: roleNameById.get(roleId) ?? t('task.unknownRole'),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [circles, currentNode, linkedTasks, roleNameById, t]);
 
   // Involvement labels
   const INVOLVEMENT_OPTIONS: { value: RoleInvolvementType; labelKey: string }[] = [
@@ -1545,6 +1586,61 @@ const CirclesView = forwardRef<CirclesViewHandle, CirclesViewProps>(({ onFocusOn
                           {currentNode.nodeType !== 'role' && (
                             <p className="text-sm text-muted-foreground italic">{currentNode.name}</p>
                           )}
+
+                          <div className="mt-3 border-t pt-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-muted-foreground">{t('circles.linkedTasks')}</span>
+                              <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <Switch
+                                  checked={showCompletedTasks}
+                                  onCheckedChange={setShowCompletedTasks}
+                                  className="scale-75"
+                                />
+                                {t('circles.showCompleted')}
+                              </label>
+                            </div>
+                            {linkedRoleCounts.length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {linkedRoleCounts.map(({ roleId, name, count }) => (
+                                  <Badge key={roleId} variant="secondary" className="text-[10px]">
+                                    {name} · {count}
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+                            {linkedTasks.length === 0 ? (
+                              <p className="mt-1 text-sm text-muted-foreground italic">{t('circles.noLinkedTasks')}</p>
+                            ) : (
+                              <ul className="mt-1 space-y-1">
+                                {linkedTasks.slice(0, 50).map((task) => (
+                                  <li key={task.id}>
+                                    <button
+                                      type="button"
+                                      className="flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-xs hover:bg-accent/50"
+                                      onClick={() => onFocusOnTask?.(task.id)}
+                                    >
+                                      <Badge variant="outline" className="shrink-0 text-[9px]">
+                                        {t(`status.${task.triageStatus.toLowerCase()}`)}
+                                      </Badge>
+                                      <span className={cn('truncate', task.triageStatus === 'Done' && 'line-through text-muted-foreground')}>
+                                        {task.title}
+                                      </span>
+                                      {currentNode.nodeType !== 'role' && task.roleId && (
+                                        <span className="ml-auto shrink-0 truncate text-[10px] text-muted-foreground">
+                                          {roleNameById.get(task.roleId) ?? t('task.unknownRole')}
+                                        </span>
+                                      )}
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {linkedTasks.length > 50 && (
+                              <p className="mt-1 text-[10px] text-muted-foreground">
+                                {t('circles.moreLinkedTasks', { count: linkedTasks.length - 50 })}
+                              </p>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>

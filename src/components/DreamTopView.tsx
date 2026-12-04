@@ -13,7 +13,9 @@ import { Button } from '@/components/ui/button';
 import { sortTasks } from '@/utils/taskSorting';
 import { FilterControls, Filters } from "./FilterControls";
 import { loadFiltersFromSessionStorage } from "@/lib/filter-storage";
-import { getDefaultFilters, validateFilters, mergeViewFilters } from "@/lib/filter-merge";
+import { getDefaultFilters, validateFilters, mergeViewFilters, matchesRoleFilters, hasActiveTaskFilters } from "@/lib/filter-merge";
+import { getCircleRoleIds } from "@/lib/role-path";
+import { useCircles } from "@/hooks/useCircles";
 import { COMPACTNESS_ULTRA, COMPACTNESS_FULL } from "@/context/ViewContextDefinition";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { renumberSiblings } from "@/utils/priorityEncoding";
@@ -91,6 +93,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
   const { tasks } = useAllTasks();
   const { userId: currentUserId } = useUserSettings();
   const { isFocusMode } = useFocusMode();
+  const { circles } = useCircles();
 
   const enabledSubViews: ActiveView[] = (['intentionalFramework', 'collaborativeFramework', 'dream', 'storyboard', 'prioritization'] as ActiveView[]).filter(
     v => !disabledModules.includes(`dream.${v}` as ModuleId)
@@ -106,6 +109,11 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
   const displayFilters = React.useMemo(() => {
     return mergeViewFilters(storedFilters, { defaultActiveStatuses: true });
   }, [storedFilters]);
+
+  const circleRoleIds = React.useMemo(
+    () => getCircleRoleIds(displayFilters.circleId, circles),
+    [circles, displayFilters.circleId],
+  );
 
   const handlePromoteToKanban = React.useCallback((taskId: string) => {
     setFocusedTaskId(taskId);
@@ -205,6 +213,10 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
           return false;
         }
 
+        if (!matchesRoleFilters(task, displayFilters, circleRoleIds)) {
+          return false;
+        }
+
         if (displayFilters.selectedUserId) {
           if (displayFilters.selectedUserId === 'UNASSIGNED') {
             if (task.userId && task.userId !== 'unassigned') {
@@ -220,7 +232,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
         return true;
       })
       .sort(sortTasks.plan);
-  }, [tasks, displayFilters]);
+  }, [circleRoleIds, tasks, displayFilters]);
 
   const handleStoryboardReorder = React.useCallback(
     (ordered: Task[]) => updatePrioritiesBulk(renumberSiblings(ordered, 0, 0)),
@@ -348,17 +360,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
             rightContent={
               <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} />
             }
-            hasActiveFilters={
-              !!storedFilters.searchText?.trim() ||
-              !!storedFilters.selectedUserId ||
-              (storedFilters.difficulty?.length || 0) > 0 ||
-              (storedFilters.category?.length || 0) > 0 ||
-              (storedFilters.status?.length || 0) > 0 ||
-              storedFilters.showUrgent ||
-              storedFilters.showImpact ||
-              storedFilters.showMajorIncident ||
-              storedFilters.showSprintTarget
-            }
+            hasActiveFilters={hasActiveTaskFilters(storedFilters)}
             filterDropdownContent={
               <FilterControls
                 filters={storedFilters}

@@ -29,6 +29,13 @@ REPO = Path(__file__).resolve().parents[1]
 BENCH = REPO / "bench"
 RESULTS = BENCH / "results"
 
+# The browser probe's BatchSpanProcessor exports on page close, after the
+# measurement window. The collector then inserts into ClickHouse
+# asynchronously, so querying immediately can miss spans that are still in
+# flight. Poll for a bounded time until frontend telemetry is visible.
+FRONTEND_SETTLE_TIMEOUT_S = 120.0
+FRONTEND_SETTLE_POLL_S = 2.0
+
 
 def now_utc():
     return datetime.now(timezone.utc)
@@ -201,6 +208,91 @@ def collect_otel(clickhouse, start, end, backend_service, frontend_service):
         except Exception as exc:
             result[name] = {"error": str(exc)}
     return result
+
+
+def frontend_telemetry_present(otel):
+    """True when the frontend service produced at least one span.
+
+    An aggregate query such as ``long_tasks`` always returns one row, so this
+    only counts it when the row reports a non-zero count. Error entries are
+    dicts, not lists, and are ignored so a failed query does not look like
+    data.
+    """
+    if not otel:
+        return False
+    for key in ("frontend_http", "frontend_routes", "react_render", "yjs"):
+        rows = otel.get(key)
+        if isinstance(rows, list) and any(isinstance(row, dict) for row in rows):
+            return True
+    long_tasks = otel.get("long_tasks")
+    if isinstance(long_tasks, list) and long_tasks:
+        row = long_tasks[0]
+        if isinstance(row, dict) and row.get("error") is None:
+            try:
+                return int(row.get("count", 0) or 0) > 0
+            except (TypeError, ValueError):
+                return False
+    return False
+
+
+def frontend_span_count(clickhouse, start, end, frontend_service):
+    start_s = start.strftime("%Y-%m-%d %H:%M:%S.%f")
+    end_s = end.strftime("%Y-%m-%d %H:%M:%S.%f")
+    rows = clickhouse_query(
+        clickhouse,
+        f"""
+            SELECT count() AS count
+            FROM default.otel_traces
+            WHERE Timestamp >= toDateTime64('{start_s}', 3, 'UTC')
+              AND Timestamp <= toDateTime64('{end_s}', 3, 'UTC')
+              AND ServiceName = '{frontend_service}'
+        """,
+    )
+    if not rows:
+        return 0
+    try:
+        return int(rows[0].get("count", 0) or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def wait_for_frontend_alive(
+    clickhouse,
+    start,
+    end,
+    frontend_service,
+    timeout=FRONTEND_SETTLE_TIMEOUT_S,
+    poll=FRONTEND_SETTLE_POLL_S,
+):
+    """True once the frontend service has any span in ``[start, end]``.
+
+    The probe loads and warms the board before the measurement window opens,
+    so its page-load spans (the only frontend HTTP/render spans in an idle
+    steady state) can fall entirely outside the measurement window. A wider
+    liveness window proves the OTel SDK is alive without changing the
+    in-window performance metrics. Retries because the collector inserts
+    asynchronously.
+    """
+    if not clickhouse:
+        return False
+    deadline = time.time() + timeout
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            if frontend_span_count(clickhouse, start, end, frontend_service) > 0:
+                if attempts > 1:
+                    print(f"[bench] frontend telemetry alive after {attempts} attempts")
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            print(
+                f"[bench] no frontend spans in liveness window after {timeout:.0f}s",
+                file=sys.stderr,
+            )
+            return False
+        time.sleep(poll)
 
 
 def read_locust_csv(path):
@@ -539,7 +631,7 @@ def render_report(context):
     return "\n".join(lines)
 
 
-def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only=False, scenario="mixed"):
+def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only=False, scenario="mixed", frontend_alive=False):
     aggregate = locust.get("aggregate", {})
     requests = aggregate.get("requests", 0)
     failures = aggregate.get("failures", 0)
@@ -572,11 +664,11 @@ def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only
     if render_rows:
         worst = max(render_rows, key=lambda row: float(row["p95_ms"]))
         add("Worst render p95", float(worst["p95_ms"]), args.max_render_p95_ms, float(worst["p95_ms"]) <= args.max_render_p95_ms, " ms")
-    elif otel_expected and frontend_http:
-        # The profiler only emits spans for commits >= 16 ms. Frontend HTTP
-        # spans prove the SDK is alive, so an empty render list means every
-        # commit was faster than the profiler threshold, not that telemetry
-        # is missing.
+    elif otel_expected and (frontend_http or frontend_alive):
+        # The profiler only emits spans for commits >= 16 ms. Frontend spans
+        # (from this window or the probe's own lifetime) prove the SDK is
+        # alive, so an empty render list means every in-window commit was
+        # faster than the profiler threshold, not that telemetry is missing.
         gates.append([
             "Worst render p95",
             "no commit >= 16 ms",
@@ -594,13 +686,14 @@ def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only
     if get_rows:
         worst_get = max(float(row["p95_ms"]) for row in get_rows)
         add("Frontend GET p95", worst_get, args.max_frontend_get_p95_ms, worst_get <= args.max_frontend_get_p95_ms, " ms")
-    elif otel_expected and not (frontend_http or render_rows):
+    elif otel_expected and not (frontend_http or render_rows) and not frontend_alive:
         gates.append(["Frontend GET p95", "no OTel data", f"{args.max_frontend_get_p95_ms} ms", "FAIL"])
     elif otel_expected:
         # The probe loads and warms the board before the measurement window
         # opens, and steady-state board updates arrive over Yjs, so a measured
-        # run can legitimately issue no frontend GETs. Frontend spans still
-        # prove the SDK is alive; only fail when there is no telemetry at all.
+        # run can legitimately issue no frontend GETs. Frontend spans (from
+        # this window or the probe's own lifetime) prove the SDK is alive;
+        # only fail when there is no telemetry at all.
         gates.append([
             "Frontend GET p95",
             "no GET traffic",
@@ -849,6 +942,8 @@ def main():
     probe = None
     observer = None
     probe_log = None
+    probe_started_at = None
+    probe_ended_at = None
     started_at = now_utc()
     try:
         if isolated:
@@ -959,6 +1054,7 @@ def main():
                     "--ready-file",
                     str(probe_ready),
                 ]
+            probe_started_at = now_utc()
             probe = subprocess.Popen(
                 probe_cmd,
                 cwd=REPO,
@@ -1070,6 +1166,7 @@ def main():
                 probe.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 stop_process(probe, "browser probe")
+            probe_ended_at = now_utc()
         if observer is not None:
             try:
                 observer.wait(timeout=args.duration + 120)
@@ -1081,9 +1178,35 @@ def main():
         browser = load_json(probe_out)
         yjs = load_json(yjs_out)
         integrity = load_json(integrity_out) if args.scenario == "timetable" else {}
-        otel = {} if args.no_otel or first_paint_only else collect_otel(
-            args.clickhouse, measure_start, measure_end, backend_service, frontend_service
-        )
+        otel = {}
+        frontend_alive = False
+        if not args.no_otel and not first_paint_only:
+            otel = collect_otel(
+                args.clickhouse, measure_start, measure_end, backend_service, frontend_service
+            )
+            frontend_alive = frontend_telemetry_present(otel)
+            if args.browser and not frontend_alive:
+                # The probe's page-load spans can land entirely before the
+                # measurement window. Wait (bounded) for the frontend service
+                # to appear over the probe's own lifetime: this proves the SDK
+                # is alive and also settles the collector insert race.
+                frontend_alive = wait_for_frontend_alive(
+                    args.clickhouse,
+                    probe_started_at or measure_start,
+                    probe_ended_at or measure_end,
+                    frontend_service,
+                )
+                if frontend_alive:
+                    # All browser spans for the run are inserted now. Re-read
+                    # the measurement window in case in-window spans exist so
+                    # the paint gates measure them instead of falling back.
+                    otel = collect_otel(
+                        args.clickhouse,
+                        measure_start,
+                        measure_end,
+                        backend_service,
+                        frontend_service,
+                    )
         gates = evaluate_gates(
             args,
             locust,
@@ -1092,6 +1215,7 @@ def main():
             integrity=integrity,
             first_paint_only=first_paint_only,
             scenario=args.scenario,
+            frontend_alive=frontend_alive,
         )
         context = {
             "run_id": run_id,

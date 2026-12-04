@@ -134,6 +134,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       priority: input.priority || null,
       userId: input.userId || null,
       parentId: input.parentId || null,
+      roleId: input.roleId || null,
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince ?? null,

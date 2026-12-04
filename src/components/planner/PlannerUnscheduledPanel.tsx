@@ -12,6 +12,7 @@ import { sortTasks } from '@/utils/taskSorting';
 import { cn } from '@/lib/utils';
 import { useTasks, type Task } from '@/hooks/useTasks';
 import { useUserSettings } from '@/hooks/useUserSettings';
+import { useCirclesSnapshot } from '@/hooks/useCircles';
 
 type PlannerUnscheduledPanelProps = {
   tasks: Task[];
@@ -30,6 +31,7 @@ export const PlannerUnscheduledPanel: React.FC<PlannerUnscheduledPanelProps> = (
 }) => {
   const { t } = useTranslation();
   const { userId: currentUserId } = useUserSettings();
+  const circles = useCirclesSnapshot();
   const {
     updateStatus,
     updateDifficulty,
@@ -82,9 +84,9 @@ export const PlannerUnscheduledPanel: React.FC<PlannerUnscheduledPanelProps> = (
 
   const filteredTasks = React.useMemo(() => {
     return unscheduled
-      .filter((task) => taskMatchesFilters(task, displayFilters, { searchComments: true }))
+      .filter((task) => taskMatchesFilters(task, displayFilters, { searchComments: true, circles }))
       .sort(sortTasks.plan);
-  }, [displayFilters, unscheduled]);
+  }, [circles, displayFilters, unscheduled]);
 
   return (
     <section

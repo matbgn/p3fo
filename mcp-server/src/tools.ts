@@ -192,6 +192,8 @@ const taskSchema = z.object({
   priority: z.number().nullable().optional(),
   userId: z.string().nullable().optional(),
   parentId: z.string().nullable().optional(),
+  roleId: z.string().nullable().optional()
+    .describe('CircleEntity ID of the role this task is linked to.'),
   children: z.array(z.string()).optional(),
   updatedAt: z.string().nullable().optional(),
   linkedVoteIds: z.array(z.string()).optional(),

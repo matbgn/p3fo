@@ -154,6 +154,10 @@
           "label": "Rôles",
           "description": "Sous-vue Rôles dans Plan"
         },
+        "tasks": {
+          "label": "Tâches",
+          "description": "Tâches liées aux rôles, groupées par rôle dans Plan"
+        },
         "salary": {
           "label": "Système de salaires",
           "description": "Calculateur de salaires transparent sous-vue dans Plan"
@@ -409,6 +413,11 @@
     "current": "(Actuel)",
     "unknownChild": "Enfant inconnu",
     "noSubtasks": "Pas de sous-tâches",
+    "roleLabel": "Rôle",
+    "rolePlaceholder": "Lier à un rôle",
+    "noRole": "Aucun rôle",
+    "unknownRole": "Rôle inconnu",
+    "unknownCircle": "Cercle inconnu",
     "statusLabel": "Statut",
     "assignedToLabel": "Assigné·e à",
     "categoryLabel": "Catégorie",
@@ -489,6 +498,12 @@
     "category": "Catégorie :",
     "uncategorized": "Non catégorisé",
     "categoryPlaceholder": "Sélectionner la catégorie...",
+    "role": "Rôle",
+    "rolePlaceholder": "Tous les rôles",
+    "allRoles": "Tous les rôles",
+    "circle": "Cercle",
+    "circlePlaceholder": "Tous les cercles",
+    "allCircles": "Tous les cercles",
     "clearAll": "Effacer tous les filtres"
   },
   "quickadd": {
@@ -1376,6 +1391,7 @@
     "resources": "Ressources",
     "circles": "Cercles",
     "roles": "Rôles",
+    "tasks": "Tâches",
     "salarySystem": "Système de salaire",
     "project": "Projet",
     "focus": "Focus",
@@ -1762,7 +1778,11 @@
     },
     "purposePlaceholder": "Quel service ou quelle fonctionnalité générale le rôle-cercle fournit-il à l'organisation, aux autres rôles-cercles ou aux parties prenantes externes ?",
     "missionsPlaceholder": "Quels services ou tâches spécifiques le rôle-cercle fournit-il à l'organisation, aux autres rôles-cercles ou aux parties prenantes externes ?",
-    "authorityScopePlaceholder": "Quels sont les éléments sur lesquels le rôle-cercle a une autorité exclusive et pour lesquels il peut décider seul ?"
+    "authorityScopePlaceholder": "Quels sont les éléments sur lesquels le rôle-cercle a une autorité exclusive et pour lesquels il peut décider seul ?",
+    "linkedTasks": "Tâches liées",
+    "showCompleted": "Afficher les tâches terminées",
+    "noLinkedTasks": "Aucune tâche liée",
+    "moreLinkedTasks": "+{{count}} de plus"
   },
   "chronological": {
     "noTimerData": "Aucune donnée de minuteur ne correspond aux filtres sélectionnés.",
@@ -1788,6 +1808,13 @@
     "endLabel": "Fin : {{date}}",
     "points": "{{count}} pts"
   },
+  "roleTasks": {
+    "searchPlaceholder": "Rechercher des tâches liées...",
+    "showCompleted": "Afficher les terminées",
+    "empty": "Aucune tâche n'est encore liée à un rôle.",
+    "noMatches": "Aucune tâche liée ne correspond aux filtres.",
+    "taskCount": "{{count}} tâches"
+  },
   "roles": {
     "searchPlaceholder": "Rechercher des rôles...",
     "roleName": "Nom du rôle",
@@ -1806,7 +1833,9 @@
     "listViewAria": "Vue en liste",
     "byUserAria": "Par utilisateur",
     "expandAll": "Tout déplier",
-    "collapseAll": "Tout replier"
+    "collapseAll": "Tout replier",
+    "linkedTasks": "Tâches liées",
+    "linkedTasksHelp": "Tâches ouvertes liées à ce rôle"
   },
   "notifications": {
     "title": "Notifications",

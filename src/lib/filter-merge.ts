@@ -1,5 +1,8 @@
 import type { Filters } from '@/components/FilterControls'
 import type { TriageStatus, Category, Task } from '@/hooks/useTasks'
+import type { CircleEntity } from '@/lib/persistence-types'
+import { getCircleRoleIds } from '@/lib/role-path'
+import { isTerminalTask } from '@/lib/sprint-types'
 
 export type ViewFilterOverrides = {
   excludeStatuses?: TriageStatus[]
@@ -30,8 +33,31 @@ export function getDefaultFilters(): Filters {
     difficulty: [],
     category: [],
     selectedUserId: null,
+    roleId: null,
+    circleId: null,
     projectIds: []
   }
+}
+
+/**
+ * Whether any task filter is active. Single source of truth for the
+ * "clear filters" affordance so adding a filter field cannot leave one view
+ * without a way to clear it.
+ */
+export function hasActiveTaskFilters(filters: Filters): boolean {
+  return (
+    !!filters.searchText?.trim() ||
+    !!filters.selectedUserId ||
+    (filters.difficulty?.length || 0) > 0 ||
+    (filters.category?.length || 0) > 0 ||
+    (filters.status?.length || 0) > 0 ||
+    !!filters.roleId ||
+    !!filters.circleId ||
+    filters.showUrgent ||
+    filters.showImpact ||
+    filters.showMajorIncident ||
+    filters.showSprintTarget
+  )
 }
 
 export function mergeViewFilters(
@@ -70,6 +96,57 @@ export function mergeViewFilters(
 
 export type TaskFilterMatchOptions = {
   searchComments?: boolean
+  circles?: readonly CircleEntity[]
+}
+
+/**
+ * Shared role/circle-link predicate. Callers pass a circle scope resolved once
+ * per filter pass (null means "no or unknown circle, so ignore the circle
+ * filter") so the same semantics are used by every view without rescanning
+ * circles per task.
+ */
+export function matchesRoleFilters(
+  task: Pick<Task, 'roleId'>,
+  filters: Pick<Filters, 'roleId' | 'circleId'>,
+  circleRoleIds: ReadonlySet<string> | null | undefined,
+): boolean {
+  if (filters.roleId && task.roleId !== filters.roleId) {
+    return false
+  }
+  if (circleRoleIds && (!task.roleId || !circleRoleIds.has(task.roleId))) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Subtasks inherit their parent's role visibility unless they carry their own
+ * role link, in which case the role/circle filters still apply. Centralised so
+ * Kanban, Todolist and TaskBoard cannot drift on child visibility.
+ */
+export function subtaskMatchesRoleFilters(
+  task: Pick<Task, 'roleId'>,
+  filters: Pick<Filters, 'roleId' | 'circleId'>,
+  circleRoleIds: ReadonlySet<string> | null | undefined,
+): boolean {
+  if (!task.roleId) {
+    return true
+  }
+  return matchesRoleFilters(task, filters, circleRoleIds)
+}
+
+/**
+ * A task is an active role link when it is linked to a role, not deleted, and
+ * not in a terminal workflow state. Views differ only on whether completed
+ * tasks are included, so the shared rule lives here to keep their counts and
+ * lists consistent.
+ */
+export function isActiveLinkedTask(
+  task: Task,
+  options: { includeCompleted?: boolean } = {},
+): boolean {
+  if (!task.roleId || task.deletedAt) return false
+  return options.includeCompleted ? true : !isTerminalTask(task)
 }
 
 export function taskMatchesFilters(
@@ -123,6 +200,14 @@ export function taskMatchesFilters(
     }
   }
 
+  const circleRoleIds =
+    filters.circleId && options.circles && options.circles.length > 0
+      ? getCircleRoleIds(filters.circleId, options.circles)
+      : null
+  if (!matchesRoleFilters(task, filters, circleRoleIds)) {
+    return false
+  }
+
   return true
 }
 
@@ -164,6 +249,14 @@ export function validateFilters(stored: unknown): Filters {
       filters.selectedUserId === null || filters.selectedUserId === undefined || typeof filters.selectedUserId === 'string'
         ? (filters.selectedUserId ?? null) as string | null
         : defaults.selectedUserId,
+    roleId:
+      filters.roleId === null || filters.roleId === undefined || typeof filters.roleId === 'string'
+        ? (filters.roleId ?? null) as string | null
+        : defaults.roleId,
+    circleId:
+      filters.circleId === null || filters.circleId === undefined || typeof filters.circleId === 'string'
+        ? (filters.circleId ?? null) as string | null
+        : defaults.circleId,
     projectIds: Array.isArray(filters.projectIds)
       ? filters.projectIds.filter((p) => typeof p === 'string')
       : defaults.projectIds

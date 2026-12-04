@@ -108,6 +108,7 @@ describe('createTask - subtask metadata inheritance', () => {
     expect(funcBody).toMatch(/parentTask\?\.sprintTarget/)
     expect(funcBody).toMatch(/parentTask\?\.majorIncident/)
     expect(funcBody).toMatch(/parentTask\?\.priority/)
+    expect(funcBody).toMatch(/parentTask\?\.roleId/)
   })
 
   it('should inherit userId from parent when caller does not pass userId', async () => {

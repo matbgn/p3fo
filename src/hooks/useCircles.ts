@@ -8,6 +8,26 @@ import { getPersistenceAdapter } from "@/lib/persistence-factory";
 // Module-level state for circles
 let circles: CircleEntity[] = [];
 
+const subscribeToCirclesSnapshot = (callback: () => void): (() => void) => {
+  const handler = () => callback();
+  eventBus.subscribe('circlesChanged', handler);
+  return () => eventBus.unsubscribe('circlesChanged', handler);
+};
+
+const getCirclesSnapshot = (): CircleEntity[] => circles;
+
+/**
+ * Cheap read-only circle subscription for components rendered many times
+ * (for example a role badge on every task card). Unlike `useCircles`, this
+ * does not create a Yjs observer per instance; it relies on the nearest
+ * `useCircles` instance to keep the module-level state current.
+ */
+export const useCirclesSnapshot = (): CircleEntity[] => React.useSyncExternalStore(
+  subscribeToCirclesSnapshot,
+  getCirclesSnapshot,
+  getCirclesSnapshot,
+);
+
 // Sync circles to Yjs for real-time collaboration
 const syncCirclesToYjs = () => {
   // Try to initialize if not already enabled (e.g. after HMR or lazy load)

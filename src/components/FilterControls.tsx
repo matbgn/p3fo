@@ -10,6 +10,8 @@ import { useWorkspaceTaxonomy } from "@/hooks/useWorkspaceTaxonomy";
 import { saveFiltersToSessionStorage, clearFiltersFromSessionStorage } from "@/lib/filter-storage";
 import { getDefaultFilters } from "@/lib/filter-merge";
 import { UserFilterSelector } from "@/components/UserFilterSelector";
+import { RoleFilterSelector } from "@/components/RoleFilterSelector";
+import { CircleFilterSelector } from "@/components/CircleFilterSelector";
 
 export type Filters = {
   showUrgent: boolean;
@@ -22,6 +24,8 @@ export type Filters = {
   difficulty: number[];
   category: Category[];
   selectedUserId?: string | null; // For multi-user filtering
+  roleId?: string | null; // Tasks linked to this role
+  circleId?: string | null; // Tasks linked to roles inside this circle subtree
   projectIds?: string[]; // Top-level task (project) filter, used by Timetable
 };
 
@@ -85,6 +89,16 @@ export const FilterControls: React.FC<FilterControlsProps> = ({
       <UserFilterSelector
         selectedUserId={filters.selectedUserId}
         onUserChange={(userId) => updateAndPersistFilters({ ...filters, selectedUserId: userId })}
+      />
+
+      <RoleFilterSelector
+        selectedRoleId={filters.roleId}
+        onRoleChange={(roleId) => updateAndPersistFilters({ ...filters, roleId })}
+      />
+
+      <CircleFilterSelector
+        selectedCircleId={filters.circleId}
+        onCircleChange={(circleId) => updateAndPersistFilters({ ...filters, circleId })}
       />
 
       <div className="flex items-center space-x-2">

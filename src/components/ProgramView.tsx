@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useTasks, Task } from '@/hooks/useTasks';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { useUserSettings } from '@/hooks/useUserSettings';
+import { useCircles } from '@/hooks/useCircles';
 import { useSettingsContext } from '@/context/SettingsContext';
 import { Button } from '@/components/ui/button';
 import { PlannerView } from './planner/PlannerView';
@@ -22,6 +23,7 @@ import type { Filters } from './FilterControls';
 import { loadFiltersFromSessionStorage, subscribeToFilterChanges } from '@/lib/filter-storage';
 import { addDays, addDaysToKey, addWeeks, combineDateKeyAndTime, isoWeekNumber, normalizeDueTimestamp, parseDateKey, startOfDay, startOfWeek, toDateKey } from '@/lib/planner/dates';
 import { isModuleEffectivelyDisabled } from '@/lib/persistence-types';
+import type { CircleEntity } from '@/lib/persistence-types';
 import { dueOffsetForSeries, expandSeriesForRange, isOccurrence, isSeriesTemplate } from '@/lib/recurrence/engine';
 import { formatDateRangeTitle, formatMonthTitle, formatWeekNumber, formatWeekSpan } from '@/lib/planner/format';
 import { getDefaultFilters, validateFilters, mergeViewFilters, taskMatchesFilters } from '@/lib/filter-merge';
@@ -63,8 +65,12 @@ function resolveLayout(
   return plannerDisabled ? 'month' : 'planner';
 }
 
-function matchesDisplayFilters(task: Task, filters: Filters): boolean {
-  return taskMatchesFilters(task, filters);
+function matchesDisplayFilters(
+  task: Task,
+  filters: Filters,
+  circles: readonly CircleEntity[],
+): boolean {
+  return taskMatchesFilters(task, filters, { circles });
 }
 
 type ProgramViewProps = {
@@ -77,6 +83,7 @@ const ProgramView: React.FC<ProgramViewProps> = ({ focusHeaderRightContent }) =>
   const { isFocusMode } = useFocusMode();
 
   const { settings } = useSettingsContext();
+  const { circles } = useCircles();
   const weekStartsOn = settings.weekStartDay;
   const defaultPlanView = settings.defaultPlanView || 'month';
   const plannerDisabled = isModuleEffectivelyDisabled(settings.disabledModules, 'program.planner');
@@ -207,8 +214,8 @@ const ProgramView: React.FC<ProgramViewProps> = ({ focusHeaderRightContent }) =>
     // The calendar is unmounted in the planner layout; skip its derivations on
     // every planner mutation.
     if (layout === 'planner') return [];
-    return baseParentTasks.filter(task => matchesDisplayFilters(task, displayFilters));
-  }, [baseParentTasks, displayFilters, layout]);
+    return baseParentTasks.filter(task => matchesDisplayFilters(task, displayFilters, circles));
+  }, [baseParentTasks, circles, displayFilters, layout]);
 
   const recurrenceExceptions = useMemo(
     () => layout === 'planner' ? [] : tasks.filter((task) => isOccurrence(task)),
@@ -396,8 +403,8 @@ const ProgramView: React.FC<ProgramViewProps> = ({ focusHeaderRightContent }) =>
   }, [calendarMode, exceptionsBySeries, layout, recurrenceRange, seriesTemplates]);
 
   const recurringEvents = useMemo(
-    () => expandedRecurringEvents.filter((event) => matchesDisplayFilters(event.resource, displayFilters)),
-    [expandedRecurringEvents, displayFilters],
+    () => expandedRecurringEvents.filter((event) => matchesDisplayFilters(event.resource, displayFilters, circles)),
+    [circles, expandedRecurringEvents, displayFilters],
   );
 
   const events = useMemo(() => {

@@ -21,6 +21,7 @@ import type { Task } from '@/hooks/useTasks';
 import { useTasks } from '@/hooks/useTasks';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { useUsersContext } from '@/context/UsersContext';
+import { useCirclesSnapshot } from '@/hooks/useCircles';
 import { useToday } from '@/hooks/useToday';
 import { useToast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
@@ -128,6 +129,7 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     setRecurrence,
   } = useTasks();
   const { users } = useUsersContext();
+  const circles = useCirclesSnapshot();
   const { toast } = useToast();
   const today = useToday();
 
@@ -176,9 +178,9 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
   const seriesTemplates = React.useMemo(
     () => rawRootTasks.filter(
-      (task) => isSeriesTemplate(task) && taskMatchesFilters(task, displayFilters, { searchComments: true }),
+      (task) => isSeriesTemplate(task) && taskMatchesFilters(task, displayFilters, { searchComments: true, circles }),
     ),
-    [rawRootTasks, displayFilters],
+    [circles, rawRootTasks, displayFilters],
   );
 
   const recurrenceExceptions = React.useMemo(
@@ -199,9 +201,9 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
   const plainRootTasks = React.useMemo(
     () => rawRootTasks.filter(
-      (task) => !isSeriesTemplate(task) && taskMatchesFilters(task, displayFilters, { searchComments: true }),
+      (task) => !isSeriesTemplate(task) && taskMatchesFilters(task, displayFilters, { searchComments: true, circles }),
     ),
-    [rawRootTasks, displayFilters],
+    [circles, rawRootTasks, displayFilters],
   );
 
   const tasksByDay = React.useMemo(() => {

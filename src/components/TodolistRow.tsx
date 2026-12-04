@@ -34,6 +34,7 @@ import {
 import { Task, Category, TriageStatus } from "@/hooks/useTasks";
 import { TaskStatusSelect } from "./TaskStatusSelect";
 import { CategorySelect } from "./CategorySelect";
+import { RoleLinkBadge } from "./RoleLinkBadge";
 import { UserSelector } from "./UserSelector";
 import { cn } from "@/lib/utils";
 import { formatDuration } from "@/lib/format-utils";
@@ -362,6 +363,12 @@ export const TodolistRow: React.FC<TodolistRowProps> = React.memo(({
                 <Crosshair className="h-2 w-2 mr-0.5" />
                 {t('todolist.badge.sprint')}
               </Badge>
+            )}
+            {task.roleId && (
+              <RoleLinkBadge
+                roleId={task.roleId}
+                className="max-w-[8rem] text-[9px] px-1 py-0 h-4 leading-none"
+              />
             )}
           </div>
         </div>

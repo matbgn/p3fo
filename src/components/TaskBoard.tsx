@@ -11,7 +11,9 @@ import { useAllTasks } from "@/hooks/useAllTasks";
 import { useUserSettings } from "@/hooks/useUserSettings";
 import { aStarTextSearch } from "@/lib/a-star-search";
 import { loadFiltersFromSessionStorage } from "@/lib/filter-storage";
-import { mergeViewFilters } from "@/lib/filter-merge";
+import { mergeViewFilters, matchesRoleFilters, subtaskMatchesRoleFilters, hasActiveTaskFilters } from "@/lib/filter-merge";
+import { getCircleRoleIds } from "@/lib/role-path";
+import { useCircles } from "@/hooks/useCircles";
 import { sortTasks } from "@/utils/taskSorting";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
@@ -64,6 +66,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
   const { t } = useTranslation();
   const { isFocusMode } = useFocusMode();
   const { view, pendingSubView, clearPendingSubView } = useViewNavigation();
+  const { circles } = useCircles();
   const [focusView, setFocusView] = React.useState<FocusBoardView>(loadViewPreference);
   // Track the previous view to detect cross-view jumps (instant scroll) vs
   // in-board clicks (smooth scroll).
@@ -225,6 +228,11 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
       defaultActiveStatuses: true
     });
   }, [storedFilters]);
+
+  const circleRoleIds = React.useMemo(
+    () => getCircleRoleIds(displayFilters.circleId, circles),
+    [circles, displayFilters.circleId],
+  );
 
   // A forced jump must never become a silent no-op: keep the jumped-to task
   // and its ancestor chain visible even if the active filters would hide
@@ -611,16 +619,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
     };
   }, [recomputeLines]);
 
-  const hasActiveFilters =
-    !!storedFilters.searchText?.trim() ||
-    !!storedFilters.selectedUserId ||
-    (storedFilters.difficulty?.length || 0) > 0 ||
-    (storedFilters.category?.length || 0) > 0 ||
-    (storedFilters.status?.length || 0) > 0 ||
-    storedFilters.showUrgent ||
-    storedFilters.showImpact ||
-    storedFilters.showMajorIncident ||
-    storedFilters.showSprintTarget;
+  const hasActiveFilters = hasActiveTaskFilters(storedFilters);
 
   const viewToggle = (
     <ToggleGroup type="single" value={focusView} onValueChange={handleFocusViewChange} aria-label={t('taskboard.flowViewAria')}>
@@ -879,10 +878,15 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
                       }
 
                       // For subtasks, we want them to be visible when their parent task matches the filters
-                      // Subtasks themselves don't have tags, so we only apply status filtering to them
+                      // Subtasks themselves don't have tags, so we only apply status filtering to them.
+                      // A subtask that carries its own role link must still obey the role/circle
+                      // filters; subtasks without one inherit their parent's visibility.
                       if (task.parentId) {
                         // For subtasks, we only apply the status filter.
                         if (displayFilters.status && Array.isArray(displayFilters.status) && displayFilters.status.length > 0 && !displayFilters.status.includes(task.triageStatus)) {
+                          return false;
+                        }
+                        if (!subtaskMatchesRoleFilters(task, displayFilters, circleRoleIds)) {
                           return false;
                         }
                         // Subtasks pass all other filters (urgent, impact, etc.)
@@ -906,6 +910,11 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
 
                       // Apply sprint target filter
                       if (displayFilters.showSprintTarget && !task.sprintTarget) {
+                        return false;
+                      }
+
+                      // Apply role/circle link filters
+                      if (!matchesRoleFilters(task, displayFilters, circleRoleIds)) {
                         return false;
                       }
 
