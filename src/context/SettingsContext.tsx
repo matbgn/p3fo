@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import * as Y from 'yjs';
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { usePersistence } from "@/hooks/usePersistence";
-import { AppSettingsEntity } from '@/lib/persistence-types';
+import { AppSettingsEntity, UserSettingsEntity } from '@/lib/persistence-types';
 import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG, PomodoroConfig, FocusModeConfig } from '@/lib/pomodoro-types';
 import { DEFAULT_TRAVELER_CONFIG, TravelerConfig } from '@/lib/traveler-types';
 import { DEFAULT_CATEGORIES, type ColorLabels } from '@/lib/workspace-taxonomy';
@@ -89,6 +89,92 @@ const defaultCombinedSettings: CombinedSettings = {
     nonActionPeriodHours: 5,
 };
 
+/**
+ * Overlay the current user's per-user settings onto global app values, then run
+ * the legacy pomodoro -> focus-mode migration.
+ *
+ * App settings are global, but these keys can be overridden per user. Keeping
+ * the merge in one place makes the initial load and the global-settings reload
+ * agree on which per-user keys survive a workspace refresh (another tab editing
+ * a setting, a Yjs app-settings sync, ...).
+ */
+function applyUserSettingsOverrides(
+    base: Partial<CombinedSettings>,
+    user: UserSettingsEntity | null | undefined,
+): Partial<CombinedSettings> {
+    const merged: Partial<CombinedSettings> = { ...base };
+
+    if (user) {
+        if (user.splitTime) merged.splitTime = user.splitTime;
+        if (user.workload !== undefined) merged.userWorkloadPercentage = user.workload;
+        if (user.trigram) merged.trigram = user.trigram;
+
+        if (user.timezone) {
+            merged.timezone = user.timezone;
+        } else {
+            const local = localStorage.getItem('timezone');
+            if (local) merged.timezone = local;
+        }
+
+        if (user.weekStartDay !== undefined) {
+            merged.weekStartDay = user.weekStartDay;
+        } else {
+            const local = localStorage.getItem('weekStartDay');
+            if (local) merged.weekStartDay = parseInt(local) as 0 | 1;
+        }
+
+        const storedPlannerDefault = user.plannerDefault === true;
+        if (storedPlannerDefault) {
+            merged.defaultPlanView = 'planner';
+        } else if (user.defaultPlanView) {
+            merged.defaultPlanView = user.defaultPlanView;
+        } else {
+            // Legacy key: older bundles only understand week/month, so the
+            // planner default lives under its own key.
+            const localPlanner = localStorage.getItem('plannerDefault');
+            if (localPlanner === 'true') {
+                merged.defaultPlanView = 'planner';
+            } else {
+                const local = localStorage.getItem('defaultPlanView');
+                if (local === 'week' || local === 'month') merged.defaultPlanView = local;
+            }
+        }
+
+        if (user.preferredWorkingDays) {
+            const normalized = normalizePreferredDays(user.preferredWorkingDays);
+            const stringKeyed: Record<string, number> = {};
+            Object.entries(normalized).forEach(([k, v]) => { stringKeyed[k] = v; });
+            merged.preferredWorkingDays = stringKeyed;
+        }
+
+        if (user.pomodoroConfig) merged.pomodoroConfig = user.pomodoroConfig;
+        if (user.focusModeConfig) merged.focusModeConfig = user.focusModeConfig;
+        if (user.travelerConfig) merged.travelerConfig = user.travelerConfig;
+        if (user.nonActionPeriodHours !== undefined) {
+            merged.nonActionPeriodHours = user.nonActionPeriodHours;
+        }
+    }
+
+    // Migration: move autoStartBreak/autoStartWork from pomodoroConfig to focusModeConfig
+    const storedPomodoro = merged.pomodoroConfig as unknown as Record<string, unknown> | undefined;
+    if (storedPomodoro && ('autoStartBreak' in storedPomodoro || 'autoStartWork' in storedPomodoro)) {
+        const fc = { ...merged.focusModeConfig };
+        if ('autoStartBreak' in storedPomodoro && typeof storedPomodoro.autoStartBreak === 'boolean') {
+            fc.autoStartBreak = storedPomodoro.autoStartBreak as boolean;
+        }
+        if ('autoStartWork' in storedPomodoro && typeof storedPomodoro.autoStartWork === 'boolean') {
+            fc.autoStartWork = storedPomodoro.autoStartWork as boolean;
+        }
+        merged.focusModeConfig = fc;
+        const cleaned = { ...storedPomodoro };
+        delete cleaned.autoStartBreak;
+        delete cleaned.autoStartWork;
+        merged.pomodoroConfig = cleaned as unknown as typeof merged.pomodoroConfig;
+    }
+
+    return merged;
+}
+
 interface SettingsContextType {
     settings: CombinedSettings;
     loading: boolean;
@@ -107,6 +193,12 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     const lastUpdateTimestampRef = useRef<Record<string, number>>({});
     const pendingValuesRef = useRef<Record<string, unknown>>({});
     const hasMigratedRef = useRef(false);
+    // Latest user settings for callbacks that must not be re-created on every
+    // user-settings change (e.g. reloadAppSettings subscriptions).
+    const userSettingsRef = useRef(userSettings);
+    useEffect(() => {
+        userSettingsRef.current = userSettings;
+    }, [userSettings]);
 
     // Sync WIP limit to the cached value used by useTasks.updateStatus
     useEffect(() => {
@@ -117,7 +209,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     const loadSettings = useCallback(async () => {
         try {
             const appSettings = await persistence.getAppSettings();
-            const merged: CombinedSettings = {
+            const baseValues: CombinedSettings = {
                 splitTime: appSplitTimeToString(appSettings.splitTime || 40),
                 userWorkloadPercentage: appSettings.userWorkloadPercentage || 60,
                 weeksComputation: appSettings.weeksComputation || 4,
@@ -144,81 +236,10 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
                 travelerConfig: appSettings.travelerConfig ?? DEFAULT_TRAVELER_CONFIG,
                 categories: appSettings.categories ?? [...DEFAULT_CATEGORIES],
                 colorLabels: appSettings.colorLabels ?? {},
-                nonActionPeriodHours: (userSettings?.nonActionPeriodHours as number | undefined) ?? 5,
+                nonActionPeriodHours: 5,
             };
 
-            if (userSettings) {
-                if (userSettings.splitTime) merged.splitTime = userSettings.splitTime;
-                if (userSettings.workload !== undefined) merged.userWorkloadPercentage = userSettings.workload;
-                if (userSettings.trigram) merged.trigram = userSettings.trigram;
-
-                if (userSettings.timezone) {
-                    merged.timezone = userSettings.timezone;
-                } else {
-                    const local = localStorage.getItem('timezone');
-                    if (local) merged.timezone = local;
-                }
-
-                if (userSettings.weekStartDay !== undefined) {
-                    merged.weekStartDay = userSettings.weekStartDay;
-                } else {
-                    const local = localStorage.getItem('weekStartDay');
-                    if (local) merged.weekStartDay = parseInt(local) as 0 | 1;
-                }
-
-                const storedPlannerDefault = userSettings.plannerDefault === true;
-                if (storedPlannerDefault) {
-                    merged.defaultPlanView = 'planner';
-                } else if (userSettings.defaultPlanView) {
-                    merged.defaultPlanView = userSettings.defaultPlanView;
-                } else {
-                    // Legacy key: older bundles only understand week/month, so
-                    // the planner default lives under its own key.
-                    const localPlanner = localStorage.getItem('plannerDefault');
-                    if (localPlanner === 'true') {
-                        merged.defaultPlanView = 'planner';
-                    } else {
-                        const local = localStorage.getItem('defaultPlanView');
-                        if (local === 'week' || local === 'month') merged.defaultPlanView = local;
-                    }
-                }
-
-                if (userSettings.preferredWorkingDays) {
-                    const normalized = normalizePreferredDays(userSettings.preferredWorkingDays);
-                    const stringKeyed: Record<string, number> = {};
-                    Object.entries(normalized).forEach(([k, v]) => { stringKeyed[k] = v; });
-                    merged.preferredWorkingDays = stringKeyed;
-                }
-
-                if (userSettings.pomodoroConfig) {
-                    merged.pomodoroConfig = userSettings.pomodoroConfig;
-                }
-
-                if (userSettings.focusModeConfig) {
-                    merged.focusModeConfig = userSettings.focusModeConfig;
-                }
-
-                if (userSettings.travelerConfig) {
-                    merged.travelerConfig = userSettings.travelerConfig;
-                }
-            }
-
-            // Migration: move autoStartBreak/autoStartWork from pomodoroConfig to focusModeConfig
-            const storedPomodoro = merged.pomodoroConfig as unknown as Record<string, unknown> | undefined;
-            if (storedPomodoro && ('autoStartBreak' in storedPomodoro || 'autoStartWork' in storedPomodoro)) {
-                const fc = { ...merged.focusModeConfig };
-                if ('autoStartBreak' in storedPomodoro && typeof storedPomodoro.autoStartBreak === 'boolean') {
-                    fc.autoStartBreak = storedPomodoro.autoStartBreak as boolean;
-                }
-                if ('autoStartWork' in storedPomodoro && typeof storedPomodoro.autoStartWork === 'boolean') {
-                    fc.autoStartWork = storedPomodoro.autoStartWork as boolean;
-                }
-                merged.focusModeConfig = fc;
-                const cleaned = { ...storedPomodoro };
-                delete cleaned.autoStartBreak;
-                delete cleaned.autoStartWork;
-                merged.pomodoroConfig = cleaned as unknown as typeof merged.pomodoroConfig;
-            }
+            const merged = applyUserSettingsOverrides(baseValues, userSettings);
 
             setSettings(prev => {
                 const next = { ...prev };
@@ -329,29 +350,17 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
     nonActionPeriodHours: 5,
             };
 
-            // Migration: move autoStartBreak/autoStartWork from pomodoroConfig to focusModeConfig
-            const storedPomodoro2 = freshAppValues.pomodoroConfig as unknown as Record<string, unknown> | undefined;
-            if (storedPomodoro2 && ('autoStartBreak' in storedPomodoro2 || 'autoStartWork' in storedPomodoro2)) {
-                const fc = { ...freshAppValues.focusModeConfig };
-                if ('autoStartBreak' in storedPomodoro2 && typeof storedPomodoro2.autoStartBreak === 'boolean') {
-                    fc.autoStartBreak = storedPomodoro2.autoStartBreak as boolean;
-                }
-                if ('autoStartWork' in storedPomodoro2 && typeof storedPomodoro2.autoStartWork === 'boolean') {
-                    fc.autoStartWork = storedPomodoro2.autoStartWork as boolean;
-                }
-                freshAppValues.focusModeConfig = fc;
-                const cleaned = { ...storedPomodoro2 };
-                delete cleaned.autoStartBreak;
-                delete cleaned.autoStartWork;
-                freshAppValues.pomodoroConfig = cleaned as unknown as typeof freshAppValues.pomodoroConfig;
-            }
+            // Re-apply per-user overrides so a global refresh (another tab editing
+            // a workspace setting, a Yjs app-settings sync, ...) cannot reset the
+            // user's personal settings. Shared with the initial load above.
+            const merged = applyUserSettingsOverrides(freshAppValues, userSettingsRef.current);
 
             setSettings(prev => {
                 const next = { ...prev };
-                Object.keys(freshAppValues).forEach((key) => {
+                Object.keys(merged).forEach((key) => {
                     const k = key as keyof CombinedSettings;
                     if (!pendingUpdatesRef.current.has(k)) {
-                        (next as Record<string, unknown>)[k] = freshAppValues[k];
+                        (next as Record<string, unknown>)[k] = merged[k];
                     }
                 });
                 return next;

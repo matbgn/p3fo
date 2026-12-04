@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { CompactnessSelector } from '@/components/CompactnessSelector';
 import { DaySelector } from '@/components/ui/day-selector';
-import { Clock } from 'lucide-react';
+import { Clock, Compass } from 'lucide-react';
 import { TimePickerDialog } from '@/components/ui/time-picker-dialog';
 import { Switch } from '@/components/ui/switch';
 import { useState } from 'react';
@@ -25,6 +25,7 @@ import TravelerSettings from '@/components/TravelerSettings';
 import FocusModeSettings from '@/components/FocusModeSettings';
 import { TemplateManager } from '@/components/TemplateManager';
 import { WorkspaceLabelsSettings } from '@/components/settings/WorkspaceLabelsSettings';
+import { useTour } from '@/context/TourContext';
 
 const ALL_MODULES: { id: ModuleId; isTopLevel: boolean }[] = [
   { id: 'celebration', isTopLevel: true },
@@ -58,6 +59,7 @@ const SettingsPage: React.FC = () => {
   const { t } = useTranslation();
   const { clearAllTasks, clearAllUsers } = useTasks();
   const { settings, updateSettings } = useSettingsContext();
+  const { startTour } = useTour();
   const [timePickerOpen, setTimePickerOpen] = useState(false);
 
   // Helper to convert "HH:mm" string to timestamp for time picker
@@ -262,6 +264,20 @@ const SettingsPage: React.FC = () => {
                   </p>
                 </div>
               </div>
+            </div>
+
+            <div className="pt-6 border-t">
+              <h2 className="text-xl font-semibold mb-4">{t('tour.replayTitle')}</h2>
+              <p className="text-sm text-muted-foreground mb-4">
+                {t('tour.replayHelp')}
+              </p>
+              <Button
+                variant="outline"
+                onClick={() => { void startTour({ view: 'focus' }); }}
+              >
+                <Compass className="mr-2 h-4 w-4" />
+                {t('tour.replay')}
+              </Button>
             </div>
 
             <div className="pt-6 border-t">

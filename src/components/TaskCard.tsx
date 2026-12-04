@@ -474,6 +474,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
         reparent(dragId, task.id);
       }}
       data-active-card={isActive ? "true" : undefined}
+      data-tour="task-card"
     >
       {colorBar && (
         <span

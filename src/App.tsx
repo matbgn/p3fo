@@ -30,6 +30,7 @@ const PublicVotePage = lazy(() => import("./pages/PublicVotePage"));
 const ModerationPopout = lazy(() => import("./components/voting/ModerationPopout"));
 import { useReminderStore } from "./hooks/useReminders";
 import { ViewProvider } from "@/context/ViewContext";
+import { TourProvider } from "@/context/TourContext";
 import { DEFAULT_TASKS_INITIALIZED_KEY } from "./hooks/useTasks";
 import { destroyTravelerIdleState } from "@/lib/traveler-idle-state";
 import { useSettingsContext } from "@/context/SettingsContext";
@@ -109,6 +110,7 @@ const App = () => {
                           <TrackingPresencePublisher />
                           <TimerOverlays />
                           <ViewProvider>
+                            <TourProvider>
                             <Toaster />
                             <Sonner />
                             <CursorOverlay />
@@ -133,6 +135,7 @@ const App = () => {
                                 </LazyErrorBoundary>
                               </BrowserRouter>
                             </div>
+                            </TourProvider>
                           </ViewProvider>
                         </TravelerProvider>
                       </PomodoroProvider>

@@ -2247,5 +2247,45 @@
     },
     "customColor": "Custom color",
     "labelSuggestions": "Categories"
+  },
+  "tour": {
+    "progress": "Step {{current}} of {{total}}",
+    "next": "Next",
+    "prev": "Back",
+    "done": "Finish",
+    "close": "Close tour",
+    "replayTitle": "Product tour",
+    "replayHelp": "Take the guided tour again to rediscover how the main parts of P3FO fit together.",
+    "replay": "Replay tour",
+    "steps": {
+      "welcome": {
+        "title": "Welcome to P3FO",
+        "description": "This quick tour shows where things live. Use Next to continue, or close it at any time — you can replay it from Settings."
+      },
+      "navigation": {
+        "title": "Switch views",
+        "description": "Use these views to move between the focus board, projects, plan, celebrations and more. The pills show where you are."
+      },
+      "quick-timer": {
+        "title": "Focus timer",
+        "description": "Start a focus session directly from the header, optionally attached to a task."
+      },
+      "notifications": {
+        "title": "Notifications",
+        "description": "Reminders, aging tasks and blocked work show up here. Open the bell to review them."
+      },
+      "next-task": {
+        "title": "Your next task",
+        "description": "P3FO suggests what to do next based on priority, energy and aging. Start it from here."
+      },
+      "task-card": {
+        "title": "A task",
+        "description": "Click a task to edit it or start its timer. This is where your work lives, whichever board layout you use."
+      },
+      "settings": {
+        "title": "Settings",
+        "description": "Open Settings to tune your profile, modules, data and integrations. You can also replay this tour there."
+      }
+    }
   }
 }

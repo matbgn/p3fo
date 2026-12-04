@@ -279,3 +279,58 @@
     display: none !important;
   }
 }
+
+/* Product tour (driver.js) — inherit the shadcn theme tokens. */
+.p3fo-tour-popover.driver-popover {
+  background-color: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  box-shadow: 0 10px 30px hsl(var(--foreground) / 0.15);
+}
+
+.p3fo-tour-popover .driver-popover-title {
+  color: hsl(var(--foreground));
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.p3fo-tour-popover .driver-popover-description,
+.p3fo-tour-popover .driver-popover-progress-text {
+  color: hsl(var(--muted-foreground));
+}
+
+.p3fo-tour-popover .driver-popover-footer-btn {
+  background-color: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  border: 1px solid hsl(var(--border));
+  border-radius: calc(var(--radius) - 2px);
+  padding: 0.35rem 0.75rem;
+}
+
+.p3fo-tour-popover .driver-popover-footer-btn:hover,
+.p3fo-tour-popover .driver-popover-footer-btn:focus-visible {
+  background-color: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+
+.p3fo-tour-popover .driver-popover-next-btn {
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border-color: transparent;
+}
+
+.p3fo-tour-popover .driver-popover-next-btn:hover,
+.p3fo-tour-popover .driver-popover-next-btn:focus-visible {
+  background-color: hsl(var(--primary) / 0.9);
+  color: hsl(var(--primary-foreground));
+}
+
+.p3fo-tour-popover .driver-popover-close-btn {
+  color: hsl(var(--muted-foreground));
+}
+
+.p3fo-tour-popover .driver-popover-close-btn:hover,
+.p3fo-tour-popover .driver-popover-close-btn:focus-visible {
+  color: hsl(var(--foreground));
+}

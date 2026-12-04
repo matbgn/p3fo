@@ -2247,5 +2247,45 @@
     },
     "customColor": "Eigene Farbe",
     "labelSuggestions": "Kategorien"
+  },
+  "tour": {
+    "progress": "Schritt {{current}} von {{total}}",
+    "next": "Weiter",
+    "prev": "Zurück",
+    "done": "Fertig",
+    "close": "Tour schließen",
+    "replayTitle": "Produkttour",
+    "replayHelp": "Starten Sie die geführte Tour erneut, um zu sehen, wie die wichtigsten Teile von P3FO zusammenspielen.",
+    "replay": "Tour erneut starten",
+    "steps": {
+      "welcome": {
+        "title": "Willkommen bei P3FO",
+        "description": "Diese kurze Tour zeigt Ihnen, wo alles zu finden ist. Klicken Sie auf Weiter oder schließen Sie sie jederzeit — Sie können sie in den Einstellungen erneut starten."
+      },
+      "navigation": {
+        "title": "Ansichten wechseln",
+        "description": "Wechseln Sie zwischen Fokus-Board, Projekten, Plan, Feiern und mehr. Die Pillen zeigen Ihnen, wo Sie sich befinden."
+      },
+      "quick-timer": {
+        "title": "Fokus-Timer",
+        "description": "Starten Sie eine Fokussitzung direkt aus der Kopfzeile, optional mit einer Aufgabe verknüpft."
+      },
+      "notifications": {
+        "title": "Benachrichtigungen",
+        "description": "Erinnerungen, alternde Aufgaben und blockierte Arbeit erscheinen hier. Öffnen Sie die Glocke, um sie zu prüfen."
+      },
+      "next-task": {
+        "title": "Ihre nächste Aufgabe",
+        "description": "P3FO schlägt anhand von Priorität, Energie und Alter vor, was als Nächstes zu tun ist. Starten Sie sie hier."
+      },
+      "task-card": {
+        "title": "Eine Aufgabe",
+        "description": "Klicken Sie auf eine Aufgabe, um sie zu bearbeiten oder ihren Timer zu starten. Hier wird Ihre Arbeit sichtbar — unabhängig von der gewählten Board-Ansicht."
+      },
+      "settings": {
+        "title": "Einstellungen",
+        "description": "Öffnen Sie die Einstellungen, um Profil, Module, Daten und Integrationen anzupassen. Dort können Sie diese Tour auch erneut starten."
+      }
+    }
   }
 }

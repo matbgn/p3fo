@@ -189,6 +189,12 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
     overflowViews = [lastVisible, ...overflowViews.filter(v => v.id !== value)];
   }
 
+  // The tour target must resolve regardless of layout width. Settings is the
+  // last utility view, so on narrow screens it lives in the "⋯" overflow menu
+  // whose items only mount while the popover is open. Anchor the overflow
+  // trigger itself in that case instead of silently dropping the tour step.
+  const settingsInOverflow = overflowViews.some(v => v.id === 'settings');
+
   const renderPillButton = (view: ViewOption, forceCompact = false) => {
     const isActive = value === view.id;
     const isCompact = forceCompact || displayMode !== 'full' || view.isUtility;
@@ -207,6 +213,7 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
         key={view.id}
         variant="ghost"
         size={isCompact ? 'icon' : 'sm'}
+        data-tour={view.id === 'settings' ? 'settings-entry' : undefined}
         className={cn(
           "relative",
           isCompact ? 'h-8 w-8' : 'flex items-center gap-2',
@@ -318,7 +325,7 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
       </div>
 
       {/* Pill bar: view buttons only */}
-      <div className="flex space-x-1 p-1 bg-gray-100 rounded-lg items-center">
+      <div data-tour="view-switcher" className="flex space-x-1 p-1 bg-gray-100 rounded-lg items-center">
         {visibleMainViews.map(view => renderPillButton(view))}
 
         {/* Divider between main and utility views */}
@@ -336,6 +343,7 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
               <Button
                 variant="ghost"
                 size="icon"
+                data-tour={settingsInOverflow ? 'settings-entry' : undefined}
                 className="h-8 w-8 text-muted-foreground hover:bg-gray-200"
               >
                 <MoreHorizontal className="w-4 h-4" />

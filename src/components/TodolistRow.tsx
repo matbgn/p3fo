@@ -284,6 +284,7 @@ export const TodolistRow: React.FC<TodolistRowProps> = React.memo(({
     >
       <div
         ref={rowRef}
+        data-tour="task-card"
         className={cn(
           "todolist-row grid items-center gap-2 px-2 py-3.5 border-b border-border transition-colors hover:bg-accent/30",
           depth > 0 && "border-l-2 border-l-muted-foreground/30",

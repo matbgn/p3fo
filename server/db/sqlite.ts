@@ -83,6 +83,8 @@ interface UserSettingsDbRow {
   pomodoroConfig: string | null;
   focusModeConfig: string | null;
   travelerConfig: string | null;
+  hasSeenProductTour: number | null;
+  productTourVersion: number | null;
 }
 
 interface AppSettingsDbRow {
@@ -373,7 +375,9 @@ class SqliteClient implements DbClient {
         "defaultPlanView" TEXT,
         "plannerDefault" INTEGER,
         "preferredWorkingDays" TEXT, -- JSON string
-        "trigram" TEXT
+        "trigram" TEXT,
+        "hasSeenProductTour" BOOLEAN DEFAULT 0,
+        "productTourVersion" INTEGER DEFAULT 0
       )
     `);
 
@@ -803,6 +807,8 @@ class SqliteClient implements DbClient {
     addColumn('userSettings', 'focusModeConfig', 'TEXT');
     addColumn('userSettings', 'travelerConfig', 'TEXT');
     addColumn('userSettings', 'nonActionPeriodHours', 'REAL DEFAULT 3');
+    addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT 0');
+    addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
 
     // AppSettings columns
     runMigration('appSettings', 'split_time', 'splitTime');
@@ -1511,6 +1517,8 @@ class SqliteClient implements DbClient {
       pomodoroConfig: row.pomodoroConfig ? JSON.parse(row.pomodoroConfig) : undefined,
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
+      hasSeenProductTour: Boolean(row.hasSeenProductTour),
+      productTourVersion: row.productTourVersion ?? 0,
     };
   }
 
@@ -1536,11 +1544,13 @@ class SqliteClient implements DbClient {
       pomodoroConfig: updated.pomodoroConfig ? JSON.stringify(updated.pomodoroConfig) : null,
       focusModeConfig: updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       travelerConfig: updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
+      hasSeenProductTour: updated.hasSeenProductTour ? 1 : 0,
+      productTourVersion: updated.productTourVersion ?? 0,
     };
 
     this.db.prepare(`
-      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig")
-      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig)
+      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "hasSeenProductTour", "productTourVersion")
+      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @hasSeenProductTour, @productTourVersion)
       ON CONFLICT("userId") DO UPDATE SET
       "username" = excluded."username",
         "logo" = excluded."logo",
@@ -1557,7 +1567,9 @@ class SqliteClient implements DbClient {
         "trigram" = excluded."trigram",
         "pomodoroConfig" = excluded."pomodoroConfig",
         "focusModeConfig" = excluded."focusModeConfig",
-        "travelerConfig" = excluded."travelerConfig"
+        "travelerConfig" = excluded."travelerConfig",
+        "hasSeenProductTour" = excluded."hasSeenProductTour",
+        "productTourVersion" = excluded."productTourVersion"
           `).run(params);
 
     return updated;
@@ -1577,6 +1589,8 @@ class SqliteClient implements DbClient {
       pomodoroConfig: row.pomodoroConfig ? JSON.parse(row.pomodoroConfig) : undefined,
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
+      hasSeenProductTour: Boolean(row.hasSeenProductTour),
+      productTourVersion: row.productTourVersion ?? 0,
     }));
   }
 

@@ -2247,5 +2247,45 @@
     },
     "customColor": "Couleur personnalisée",
     "labelSuggestions": "Catégories"
+  },
+  "tour": {
+    "progress": "Étape {{current}} sur {{total}}",
+    "next": "Suivant",
+    "prev": "Retour",
+    "done": "Terminer",
+    "close": "Fermer la visite",
+    "replayTitle": "Visite guidée",
+    "replayHelp": "Relancez la visite guidée pour redécouvrir comment les principales parties de P3FO s'articulent.",
+    "replay": "Rejouer la visite",
+    "steps": {
+      "welcome": {
+        "title": "Bienvenue dans P3FO",
+        "description": "Cette courte visite vous montre où se trouvent les choses. Utilisez Suivant pour continuer ou fermez-la à tout moment — vous pouvez la rejouer depuis les Paramètres."
+      },
+      "navigation": {
+        "title": "Changer de vue",
+        "description": "Utilisez ces vues pour passer du tableau de concentration aux projets, au plan, aux célébrations et plus encore. Les pastilles indiquent où vous êtes."
+      },
+      "quick-timer": {
+        "title": "Minuteur de concentration",
+        "description": "Lancez une session de concentration directement depuis l'en-tête, éventuellement liée à une tâche."
+      },
+      "notifications": {
+        "title": "Notifications",
+        "description": "Les rappels, les tâches vieillissantes et les tâches bloquées apparaissent ici. Ouvrez la cloche pour les consulter."
+      },
+      "next-task": {
+        "title": "Votre prochaine tâche",
+        "description": "P3FO suggère quoi faire ensuite selon la priorité, l'énergie et l'ancienneté. Démarrez-la depuis ici."
+      },
+      "task-card": {
+        "title": "Une tâche",
+        "description": "Cliquez sur une tâche pour la modifier ou lancer son minuteur. C'est là que votre travail prend vie, quel que soit l'affichage choisi."
+      },
+      "settings": {
+        "title": "Paramètres",
+        "description": "Ouvrez les Paramètres pour ajuster votre profil, les modules, les données et les intégrations. Vous pouvez aussi y rejouer cette visite."
+      }
+    }
   }
 }

@@ -11,6 +11,8 @@ const VotingPage = React.lazy(() => import("./VotingPage"));
 
 
 import { useUserSettingsContext } from "@/context/UserSettingsContext";
+import { useTour } from "@/context/TourContext";
+import { PRODUCT_TOUR_VERSION } from "@/components/tour/tour-steps";
 const PlanView = React.lazy(() => import("@/components/PlanView"));
 const CelebrationView = React.lazy(() => import("@/components/CelebrationView"));
 const DreamTopView = React.lazy(() => import("@/components/DreamTopView"));
@@ -70,6 +72,7 @@ const Index: React.FC = () => {
     navigateTo('metrics', 'focus-sessions');
   }, [navigateTo]);
   const { userSettings, loading: userSettingsLoading, userId } = useUserSettingsContext();
+  const { startTour } = useTour();
   const hasTasks = useHasTasks();
 
   // Track which views have been mounted (lazy-mount on first visit, keep-alive after)
@@ -88,13 +91,25 @@ const Index: React.FC = () => {
   // workspace has been emptied again (clear-all, DB reset), the empty
   // data-check wins and the prompt is offered once more.
   const [exampleModalOpen, setExampleModalOpen] = useState(false);
+  // Whether the async example-data gate has finished deciding. The tour must
+  // not start until this settles, or it can race the modal (start on top of it
+  // when the check is slow) or be skipped (when the gate only mutates
+  // localStorage and triggers no re-render).
+  const [exampleGateSettled, setExampleGateSettled] = useState(false);
   React.useEffect(() => {
     if (userSettingsLoading) return;
-    if (userSettings.hasCompletedOnboarding) return;
+    if (userSettings.hasCompletedOnboarding) {
+      setExampleGateSettled(true);
+      return;
+    }
     // Defer until tasks have been loaded so we don't flash the modal over
     // data that's still hydrating from persistence.
-    if (hasTasks) return;
+    if (hasTasks) {
+      setExampleGateSettled(true);
+      return;
+    }
     let cancelled = false;
+    setExampleGateSettled(false);
     import("@/lib/persistence-factory").then(async m => {
       const adapter = await m.getPersistenceAdapter();
       const hasData = await hasAnyWorkspaceData(adapter, userId || null);
@@ -102,12 +117,59 @@ const Index: React.FC = () => {
       if (hasData) {
         // Mark as prompted so this real data set is not proposed over
         localStorage.setItem(EXAMPLE_DATA_PROMPTED_KEY, 'true');
+        setExampleGateSettled(true);
         return;
       }
       setExampleModalOpen(true);
-    }).catch(err => console.error('Example data gate check failed:', err));
+      setExampleGateSettled(true);
+    }).catch(err => {
+      console.error('Example data gate check failed:', err);
+      if (!cancelled) setExampleGateSettled(true);
+    });
     return () => { cancelled = true; };
   }, [userSettingsLoading, userSettings.hasCompletedOnboarding, userId, hasTasks]);
+
+  // Product tour: start once after onboarding is complete and the example-data
+  // prompt has been answered. Keep this last in the first-run flow so a modal
+  // never competes with the tour overlay.
+  const autoTourStartedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (userSettingsLoading) return;
+    // Wait for the example-data gate so the tour never races the onboarding
+    // modal (and is not skipped by a localStorage-only gate result).
+    if (!exampleGateSettled) return;
+    if (exampleModalOpen) return;
+    // Onboarding flips to true only once a task exists. Users who answer the
+    // example-data prompt by starting empty never flip it, so also honour an
+    // answered prompt — otherwise the first-run tour never starts for them.
+    const onboardingSettled =
+      userSettings.hasCompletedOnboarding ||
+      localStorage.getItem(EXAMPLE_DATA_PROMPTED_KEY) === 'true';
+    if (!onboardingSettled) return;
+    if (
+      userSettings.hasSeenProductTour &&
+      (userSettings.productTourVersion ?? 0) >= PRODUCT_TOUR_VERSION
+    ) {
+      return;
+    }
+    if (autoTourStartedRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      autoTourStartedRef.current = true;
+      // Start on the view the user is already on: forcing the focus board here
+      // would mount TaskBoard during first load and regress the render budget.
+      void startTour();
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [
+    userSettingsLoading,
+    exampleGateSettled,
+    userSettings.hasCompletedOnboarding,
+    userSettings.hasSeenProductTour,
+    userSettings.productTourVersion,
+    exampleModalOpen,
+    startTour,
+  ]);
 
   const toggleUmbrella = useCallback(() => {
     setUmbrellaOpen(prev => !prev);
@@ -234,7 +296,9 @@ const Index: React.FC = () => {
             }
           />
           <div className="mt-2 relative flex flex-wrap items-center gap-2 lg:justify-center">
-            <QuickTimer onJumpToTask={handleFocusOnTask} />
+            <div data-tour="quick-timer" className="shrink-0">
+              <QuickTimer onJumpToTask={handleFocusOnTask} />
+            </div>
             {/* Slider + focus: shown on the QuickTimer row only on sm+ */}
             <div className="hidden sm:flex items-center gap-2 ml-auto shrink-0 lg:absolute lg:right-0 lg:ml-0">
               <CompactnessSelector />
@@ -254,7 +318,7 @@ const Index: React.FC = () => {
 
       <main className={`flex flex-col px-4 sm:px-8 md:px-12 py-4 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0 h-screen' : 'h-[calc(100vh-4rem)] min-h-0'}`}>
         {!isGlobalFocusMode && (
-          <div className="mb-3 space-y-2">
+          <div data-tour="next-task" className="mb-3 space-y-2">
             <NextTaskSpotlight onFocusOnTask={handleFocusOnTask} onNavigateToFocusSessions={handleNavigateToFocusSessions} />
           </div>
         )}

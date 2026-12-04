@@ -62,6 +62,8 @@ export interface ImportedUserSettings {
   preferredWorkingDays?: number[];
   trigram?: string;
   nonActionPeriodHours?: number;
+  hasSeenProductTour?: boolean;
+  productTourVersion?: number;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -202,25 +204,28 @@ export async function applyImportedData(
         preferredWorkingDays: settings.preferredWorkingDays,
         trigram: settings.trigram,
         nonActionPeriodHours: settings.nonActionPeriodHours,
+        // Only carry the product-tour state when the backup actually has it.
+        // A pre-tour backup must not reset a persisted "tour seen" state.
+        ...(settings.hasSeenProductTour !== undefined
+          ? { hasSeenProductTour: settings.hasSeenProductTour }
+          : {}),
+        ...(settings.productTourVersion !== undefined
+          ? { productTourVersion: settings.productTourVersion }
+          : {}),
       };
-      await adapter.updateUserSettings(userId, normalizedSettings);
+      // The adapter merges the sparse import payload onto the stored row, so
+      // `savedSettings` is the full merged entity. `yUserSettings.set` replaces
+      // the whole per-user value, so mirror that entity instead of
+      // re-enumerating fields by hand (which dropped
+      // pomodoroConfig/focusModeConfig/travelerConfig and would drift again as
+      // the schema grows). Only coerce the two values Yjs consumers assume are
+      // always populated; a pre-tour backup must not drop the tour state.
+      const savedSettings = await adapter.updateUserSettings(userId, normalizedSettings);
       if (isCollaborationEnabled()) {
         yUserSettings.set(userId, {
-          userId,
-          username: normalizedSettings.username,
-          logo: normalizedSettings.logo,
-          hasCompletedOnboarding: normalizedSettings.hasCompletedOnboarding,
-          workload: normalizedSettings.workload,
-          monthlyBalances: normalizedSettings.monthlyBalances || {},
-          cardCompactness: normalizedSettings.cardCompactness ?? 0,
-          splitTime: normalizedSettings.splitTime,
-          timezone: normalizedSettings.timezone,
-          weekStartDay: normalizedSettings.weekStartDay,
-          defaultPlanView: normalizedSettings.defaultPlanView,
-          plannerDefault: normalizedSettings.plannerDefault,
-          preferredWorkingDays: normalizedSettings.preferredWorkingDays,
-          trigram: normalizedSettings.trigram,
-          nonActionPeriodHours: normalizedSettings.nonActionPeriodHours,
+          ...savedSettings,
+          monthlyBalances: savedSettings.monthlyBalances || {},
+          cardCompactness: savedSettings.cardCompactness ?? 0,
         });
       }
     };

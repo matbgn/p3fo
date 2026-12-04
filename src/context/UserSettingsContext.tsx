@@ -21,6 +21,8 @@ const entityToUserSettings = (settings: UserSettingsEntity): UserSettings => ({
     defaultPlanView: settings.defaultPlanView,
     preferredWorkingDays: settings.preferredWorkingDays as number[] | undefined,
     trigram: settings.trigram,
+    hasSeenProductTour: settings.hasSeenProductTour,
+    productTourVersion: settings.productTourVersion,
 });
 
 export interface UserSettings {
@@ -38,6 +40,8 @@ export interface UserSettings {
     defaultPlanView?: 'week' | 'month';
     preferredWorkingDays?: number[];
     trigram?: string;
+    hasSeenProductTour?: boolean;
+    productTourVersion?: number;
 }
 
 const defaultUserSettings: UserSettings = {
@@ -47,6 +51,8 @@ const defaultUserSettings: UserSettings = {
     monthlyBalances: {},
     cardCompactness: 0,
     trigram: undefined,
+    hasSeenProductTour: false,
+    productTourVersion: 0,
     // Defaults for new fields are undefined to fall back to global settings
 };
 
@@ -67,21 +73,7 @@ const loadUserSettings = async (userId: string): Promise<UserSettings> => {
             return newSettings;
         }
 
-        // Map UserSettingsEntity to UserSettings
-        return {
-            username: settings.username,
-            logo: settings.logo,
-            hasCompletedOnboarding: settings.hasCompletedOnboarding,
-            monthlyBalances: settings.monthlyBalances || {},
-            cardCompactness: settings.cardCompactness ?? 0,
-            workload: settings.workload,
-            splitTime: settings.splitTime,
-            timezone: settings.timezone,
-            weekStartDay: settings.weekStartDay,
-            defaultPlanView: settings.defaultPlanView,
-            preferredWorkingDays: settings.preferredWorkingDays as number[] | undefined,
-            trigram: settings.trigram,
-        };
+        return entityToUserSettings(settings);
     } catch (error) {
         console.error('Error loading user settings from persistence:', error);
         return defaultUserSettings;
@@ -99,6 +91,7 @@ interface UserSettingsContextType {
     updateCardCompactness: (compactness: number) => void;
     updatePreferredWorkingDays: (days: number[]) => void;
     updateTrigram: (trigram: string) => Promise<void>;
+    completeProductTour: (version: number) => void;
 }
 
 const UserSettingsContext = createContext<UserSettingsContextType | undefined>(undefined);
@@ -184,39 +177,18 @@ export const UserSettingsProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
             if (yjsSettings) {
                 const currentSettings = userSettingsRef.current;
-                const monthlyBalancesChanged = JSON.stringify(yjsSettings.monthlyBalances || {}) !== JSON.stringify(currentSettings.monthlyBalances);
+                // Map the remote entity through the same single mapping used on
+                // load, then compare the mapped keys. Deriving the field list
+                // from the mapper means a newly added setting cannot be silently
+                // dropped from remote updates.
+                const incoming = entityToUserSettings(yjsSettings as unknown as UserSettingsEntity);
+                const changed = (Object.keys(incoming) as (keyof UserSettings)[]).some(
+                    (key) => JSON.stringify(incoming[key]) !== JSON.stringify(currentSettings[key]),
+                );
 
-                const preferredWorkingDaysChanged = JSON.stringify(yjsSettings.preferredWorkingDays || {}) !== JSON.stringify(currentSettings.preferredWorkingDays || {});
-
-                if (yjsSettings.username !== currentSettings.username ||
-                    yjsSettings.logo !== currentSettings.logo ||
-                    yjsSettings.hasCompletedOnboarding !== currentSettings.hasCompletedOnboarding ||
-                    yjsSettings.cardCompactness !== currentSettings.cardCompactness ||
-                    yjsSettings.timezone !== currentSettings.timezone ||
-                    yjsSettings.trigram !== currentSettings.trigram ||
-                    yjsSettings.weekStartDay !== currentSettings.weekStartDay ||
-                    yjsSettings.defaultPlanView !== currentSettings.defaultPlanView ||
-                    yjsSettings.splitTime !== currentSettings.splitTime ||
-                    yjsSettings.workload !== currentSettings.workload ||
-                    monthlyBalancesChanged ||
-                    preferredWorkingDaysChanged) {
-
+                if (changed) {
                     console.log('Received user settings update from Yjs:', yjsSettings);
-
-                    setUserSettings({
-                        username: yjsSettings.username as string,
-                        logo: yjsSettings.logo as string,
-                        hasCompletedOnboarding: yjsSettings.hasCompletedOnboarding as boolean,
-                        monthlyBalances: (yjsSettings.monthlyBalances || {}) as Record<string, MonthlyBalanceData>,
-                        cardCompactness: (yjsSettings.cardCompactness ?? 0) as number,
-                        workload: yjsSettings.workload as number,
-                        splitTime: yjsSettings.splitTime as string,
-                        timezone: yjsSettings.timezone as string,
-                        weekStartDay: yjsSettings.weekStartDay as 0 | 1,
-                        defaultPlanView: yjsSettings.defaultPlanView as 'week' | 'month',
-                        preferredWorkingDays: yjsSettings.preferredWorkingDays as number[],
-                        trigram: yjsSettings.trigram as string,
-                    });
+                    setUserSettings(incoming);
                 }
             } else {
                 // Settings were deleted remotely (e.g. Clear All Data)
@@ -292,6 +264,10 @@ export const UserSettingsProvider: React.FC<{ children: React.ReactNode }> = ({ 
         performUpdate({ hasCompletedOnboarding: true });
     };
 
+    const completeProductTour = (version: number) => {
+        performUpdate({ hasSeenProductTour: true, productTourVersion: version });
+    };
+
     const regenerateUsername = () => {
         performUpdate({ username: getRandomUsername() });
     };
@@ -319,7 +295,8 @@ export const UserSettingsProvider: React.FC<{ children: React.ReactNode }> = ({ 
             regenerateUsername,
             updateCardCompactness,
             updatePreferredWorkingDays,
-            updateTrigram
+            updateTrigram,
+            completeProductTour
         }}>
             {children}
         </UserSettingsContext.Provider>
