@@ -466,6 +466,9 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
             if (updates.preferredWorkingDays !== undefined) {
                 if (userSettings) addToUser('preferredWorkingDays', updates.preferredWorkingDays);
             }
+            if (updates.nonActionPeriodHours !== undefined) {
+                if (userSettings) addToUser('nonActionPeriodHours', updates.nonActionPeriodHours);
+            }
 
             // Global-only settings
             if (updates.weeksComputation !== undefined) addToApp('weeksComputation', updates.weeksComputation);

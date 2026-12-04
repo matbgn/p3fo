@@ -83,6 +83,7 @@ interface UserSettingsDbRow {
   pomodoroConfig: string | null;
   focusModeConfig: string | null;
   travelerConfig: string | null;
+  nonActionPeriodHours: number | null;
   hasSeenProductTour: number | null;
   productTourVersion: number | null;
 }
@@ -1517,6 +1518,7 @@ class SqliteClient implements DbClient {
       pomodoroConfig: row.pomodoroConfig ? JSON.parse(row.pomodoroConfig) : undefined,
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
+      nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
     };
@@ -1544,13 +1546,14 @@ class SqliteClient implements DbClient {
       pomodoroConfig: updated.pomodoroConfig ? JSON.stringify(updated.pomodoroConfig) : null,
       focusModeConfig: updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       travelerConfig: updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
+      nonActionPeriodHours: updated.nonActionPeriodHours ?? null,
       hasSeenProductTour: updated.hasSeenProductTour ? 1 : 0,
       productTourVersion: updated.productTourVersion ?? 0,
     };
 
     this.db.prepare(`
-      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "hasSeenProductTour", "productTourVersion")
-      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @hasSeenProductTour, @productTourVersion)
+      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "hasSeenProductTour", "productTourVersion")
+      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @hasSeenProductTour, @productTourVersion)
       ON CONFLICT("userId") DO UPDATE SET
       "username" = excluded."username",
         "logo" = excluded."logo",
@@ -1568,6 +1571,7 @@ class SqliteClient implements DbClient {
         "pomodoroConfig" = excluded."pomodoroConfig",
         "focusModeConfig" = excluded."focusModeConfig",
         "travelerConfig" = excluded."travelerConfig",
+        "nonActionPeriodHours" = excluded."nonActionPeriodHours",
         "hasSeenProductTour" = excluded."hasSeenProductTour",
         "productTourVersion" = excluded."productTourVersion"
           `).run(params);
@@ -1589,6 +1593,7 @@ class SqliteClient implements DbClient {
       pomodoroConfig: row.pomodoroConfig ? JSON.parse(row.pomodoroConfig) : undefined,
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
+      nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
     }));
