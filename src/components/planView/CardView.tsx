@@ -443,7 +443,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                 {t('board.myself', { name: userSettings.username })}
                             </DropdownMenuItem>
                             <DropdownMenuSeparator />
-                            {users.filter(u => u.userId !== currentUserId).map(user => (
+                            {users.filter(u => u.userId !== currentUserId && (!u.archived || u.userId === card.authorId)).map(user => (
                                 <DropdownMenuItem key={user.userId} onClick={(e) => { e.stopPropagation(); onUpdateAuthor(user.userId); }}>
                                     <UserAvatar
                                         username={user.username}

@@ -524,7 +524,7 @@
     "workloadUpdateFailed": "Failed to update workload. Please try again.",
     "loading": "Loading users...",
     "title": "User Management",
-    "help": "Manage users stored in the application context. You can delete users that have no assigned tasks.",
+    "help": "Manage users stored in the application context. Archive users to hide them from new assignments while keeping their history, or delete users that have no assigned tasks.",
     "colUser": "User",
     "colTrigram": "Trigram",
     "colWorkload": "Workload",
@@ -535,7 +535,14 @@
     "doubleClickEdit": "Double-click to edit",
     "noTrigram": "???",
     "deleteUser": "Delete User",
-    "cannotDelete": "Cannot delete"
+    "cannotDelete": "Cannot delete",
+    "archiveUser": "Archive User",
+    "restoreUser": "Restore User",
+    "archiveConfirm": "Archive user \"{{name}}\"? Their data is kept, but they will be hidden from new assignments and active user lists.",
+    "restoreConfirm": "Restore user \"{{name}}\" to active user lists?",
+    "archiveFailed": "Failed to archive user. Please try again.",
+    "restoreFailed": "Failed to restore user. Please try again.",
+    "archived": "Archived"
   },
   "template": {
     "defaultStep": "New step",

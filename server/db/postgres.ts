@@ -85,6 +85,7 @@ interface UserSettingsDbRow {
   focusModeConfig: Record<string, unknown> | null;
   travelerConfig: Record<string, unknown> | null;
   nonActionPeriodHours: number | null;
+  archived: boolean | null;
   hasSeenProductTour: boolean | null;
   productTourVersion: number | null;
 }
@@ -285,6 +286,7 @@ class PostgresClient implements DbClient {
          "pomodoroConfig" JSONB,
          "focusModeConfig" JSONB,
          "travelerConfig" JSONB,
+         "archived" BOOLEAN DEFAULT false,
          "hasSeenProductTour" BOOLEAN DEFAULT false,
          "productTourVersion" INTEGER DEFAULT 0
       )
@@ -764,6 +766,7 @@ class PostgresClient implements DbClient {
     await addColumn('userSettings', 'focusModeConfig', 'JSONB');
     await addColumn('userSettings', 'travelerConfig', 'JSONB');
     await addColumn('userSettings', 'nonActionPeriodHours', 'REAL DEFAULT 3');
+    await addColumn('userSettings', 'archived', 'BOOLEAN DEFAULT false');
     await addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT false');
     await addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
 
@@ -1347,8 +1350,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     const updated = { ...current, ...data, userId };
 
     await this.pool.query(`
-      INSERT INTO "userSettings" ("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "hasSeenProductTour", "productTourVersion")
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+      INSERT INTO "userSettings" ("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion")
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
       ON CONFLICT ("userId") DO UPDATE SET
         "username" = EXCLUDED."username",
         "logo" = EXCLUDED."logo",
@@ -1367,6 +1370,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         "focusModeConfig" = EXCLUDED."focusModeConfig",
         "travelerConfig" = EXCLUDED."travelerConfig",
         "nonActionPeriodHours" = EXCLUDED."nonActionPeriodHours",
+        "archived" = EXCLUDED."archived",
         "hasSeenProductTour" = EXCLUDED."hasSeenProductTour",
         "productTourVersion" = EXCLUDED."productTourVersion"
     `, [
@@ -1388,6 +1392,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
       updated.nonActionPeriodHours ?? null,
+      updated.archived ?? false,
       updated.hasSeenProductTour ?? false,
       updated.productTourVersion ?? 0,
     ]);
@@ -3433,6 +3438,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       focusModeConfig: row.focusModeConfig ? (typeof row.focusModeConfig === 'string' ? JSON.parse(row.focusModeConfig) : row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? (typeof row.travelerConfig === 'string' ? JSON.parse(row.travelerConfig) : row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
     };

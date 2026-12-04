@@ -47,6 +47,7 @@ const DEFAULT_USER_SETTINGS: UserSettingsEntity = {
   workload: 60,
   splitTime: '13:00',
   cardCompactness: 0,
+  archived: false,
   hasSeenProductTour: false,
   productTourVersion: 0,
 };

@@ -524,7 +524,7 @@
     "workloadUpdateFailed": "Échec de la mise à jour de la charge. Veuillez réessayer.",
     "loading": "Chargement des utilisateur·rices...",
     "title": "Gestion des utilisateur·rices",
-    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Vous pouvez supprimer les utilisateur·rices sans tâches assignées.",
+    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Archivez-les pour les retirer des nouvelles assignations tout en conservant leur historique, ou supprimez ceux·celles sans tâches assignées.",
     "colUser": "Utilisateur·rice",
     "colTrigram": "Trigramme",
     "colWorkload": "Charge",
@@ -535,7 +535,14 @@
     "doubleClickEdit": "Double-cliquez pour modifier",
     "noTrigram": "???",
     "deleteUser": "Supprimer l'utilisateur·rice",
-    "cannotDelete": "Suppression impossible"
+    "cannotDelete": "Suppression impossible",
+    "archiveUser": "Archiver l'utilisateur·rice",
+    "restoreUser": "Restaurer l'utilisateur·rice",
+    "archiveConfirm": "Archiver l'utilisateur·rice \"{{name}}\" ? Ses données sont conservées, mais il·elle n'apparaîtra plus dans les nouvelles assignations ni les listes actives.",
+    "restoreConfirm": "Restaurer l'utilisateur·rice \"{{name}}\" dans les listes actives ?",
+    "archiveFailed": "Échec de l'archivage de l'utilisateur·rice. Veuillez réessayer.",
+    "restoreFailed": "Échec de la restauration de l'utilisateur·rice. Veuillez réessayer.",
+    "archived": "Archivé·e"
   },
   "template": {
     "defaultStep": "Nouvelle étape",

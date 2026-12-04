@@ -665,7 +665,7 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
   const { t } = useTranslation();
   const persistence = usePersistence();
   const { toast } = useToast();
-  const { users } = useUsersContext();
+  const { activeUsers } = useUsersContext();
   const { updateSettings } = useSettingsContext();
   const [board, setBoard] = useState<SalaryBoardEntity | null>(null);
   const [loading, setLoading] = useState(true);
@@ -820,7 +820,7 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
   const seedFromUsers = () => {
     if (!board) return;
     const existingNames = new Set(board.employees.map(e => e.name.toLowerCase()));
-    const toAdd: SalaryEmployee[] = users
+    const toAdd: SalaryEmployee[] = activeUsers
       .filter(u => u.username && !existingNames.has(u.username.toLowerCase()))
       .map(u => ({
         id: newId(),

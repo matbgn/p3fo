@@ -62,6 +62,7 @@ export interface ImportedUserSettings {
   preferredWorkingDays?: number[];
   trigram?: string;
   nonActionPeriodHours?: number;
+  archived?: boolean;
   hasSeenProductTour?: boolean;
   productTourVersion?: number;
 }
@@ -204,6 +205,9 @@ export async function applyImportedData(
         preferredWorkingDays: settings.preferredWorkingDays,
         trigram: settings.trigram,
         nonActionPeriodHours: settings.nonActionPeriodHours,
+        // Only carry the archive state when the backup actually has it, so a
+        // pre-archive backup does not reactivate or archive existing users.
+        ...(settings.archived !== undefined ? { archived: settings.archived } : {}),
         // Only carry the product-tour state when the backup actually has it.
         // A pre-tour backup must not reset a persisted "tour seen" state.
         ...(settings.hasSeenProductTour !== undefined

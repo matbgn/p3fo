@@ -1753,7 +1753,7 @@ const CirclesView = forwardRef<CirclesViewHandle, CirclesViewProps>(({ onFocusOn
                                 </SelectValue>
                               </SelectTrigger>
                               <SelectContent>
-                                {users.map((u) => (
+                                {users.filter((u) => !u.archived || u.userId === assignment.userId).map((u) => (
                                   <SelectItem key={u.userId} value={u.userId}>
                                     <div className="flex items-center gap-2">
                                       <UserAvatar

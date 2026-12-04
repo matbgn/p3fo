@@ -10,12 +10,12 @@ const HighImpactTaskMetric: React.FC = () => {
   const { t } = useTranslation();
   const { tasks, taskMap, highImpactMap } = useTaskMetrics();
   const { settings } = useSettingsContext();
-  const { users } = useUsersContext();
+  const { activeUsers } = useUsersContext();
 
   const weeksComputation = settings.weeksComputation;
   const highImpactTaskGoal = settings.highImpactTaskGoal;
 
-  const userWorkloads: UserWorkload[] = users.map(u => ({
+  const userWorkloads: UserWorkload[] = activeUsers.map(u => ({
     userId: u.userId,
     workload: u.workload ?? 0,
   }));

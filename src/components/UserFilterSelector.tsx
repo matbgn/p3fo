@@ -63,7 +63,7 @@ export const UserFilterSelector: React.FC<UserFilterSelectorProps> = ({
                 <SelectContent>
                     <SelectItem value={ALL_USERS_VALUE}>All Users</SelectItem>
                     <SelectItem value={UNASSIGNED_VALUE}>Unassigned</SelectItem>
-                    {users.map((user) => (
+                    {users.filter((user) => !user.archived || user.userId === selectedUserId).map((user) => (
                         <SelectItem key={user.userId} value={user.userId}>
                             {user.username}
                         </SelectItem>

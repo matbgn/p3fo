@@ -4,13 +4,17 @@ import { UserSettingsEntity } from '@/lib/persistence-types';
 import { eventBus } from '@/lib/events';
 import { yUserSettings, isCollaborationEnabled, doc } from '@/lib/collaboration';
 import { assignTrigrams } from '@/utils/userTrigrams';
+import { filterActiveUsers } from '@/lib/user-archive';
 
 export interface UserWithTrigram extends UserSettingsEntity {
     trigram: string;
 }
 
 interface UsersContextType {
+    /** All users, including archived ones, so historical data can resolve names. */
     users: UserWithTrigram[];
+    /** Users available for new assignments and active planning. */
+    activeUsers: UserWithTrigram[];
     loading: boolean;
     refreshUsers: () => Promise<void>;
     deleteUser: (userId: string) => Promise<void>;
@@ -172,9 +176,12 @@ export const UsersProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         })) as UserWithTrigram[];
     }, [users]);
 
+    const activeUsers = useMemo(() => filterActiveUsers(usersWithTrigrams), [usersWithTrigrams]);
+
     return (
         <UsersContext.Provider value={{
             users: usersWithTrigrams,
+            activeUsers,
             loading,
             refreshUsers: fetchUsers,
             deleteUser,

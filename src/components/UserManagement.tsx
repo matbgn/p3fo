@@ -4,7 +4,7 @@ import { useUsersContext, UserWithTrigram } from '@/context/UsersContext';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Trash2, User, Check, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Trash2, Check, X } from 'lucide-react';
 import {
     Table,
     TableBody,
@@ -44,6 +44,11 @@ export const UserManagement: React.FC = () => {
         return counts;
     }, [users, tasks]);
 
+    const sortedUsers = useMemo(
+        () => [...users].sort((a, b) => Number(Boolean(a.archived)) - Number(Boolean(b.archived))),
+        [users],
+    );
+
     const handleDeleteUser = async (userId: string, username: string) => {
         if (window.confirm(t('userManagement.deleteConfirm', { name: username }))) {
             try {
@@ -51,6 +56,28 @@ export const UserManagement: React.FC = () => {
             } catch (error) {
                 console.error('Failed to delete user:', error);
                 alert(t('userManagement.deleteFailed'));
+            }
+        }
+    };
+
+    const handleArchiveUser = async (userId: string, username: string) => {
+        if (window.confirm(t('userManagement.archiveConfirm', { name: username }))) {
+            try {
+                await updateUser(userId, { archived: true });
+            } catch (error) {
+                console.error('Failed to archive user:', error);
+                alert(t('userManagement.archiveFailed'));
+            }
+        }
+    };
+
+    const handleRestoreUser = async (userId: string, username: string) => {
+        if (window.confirm(t('userManagement.restoreConfirm', { name: username }))) {
+            try {
+                await updateUser(userId, { archived: false });
+            } catch (error) {
+                console.error('Failed to restore user:', error);
+                alert(t('userManagement.restoreFailed'));
             }
         }
     };
@@ -126,17 +153,17 @@ export const UserManagement: React.FC = () => {
                     <TableBody>
                         {users.length === 0 ? (
                             <TableRow>
-                                <TableCell colSpan={4} className="text-center py-8 text-muted-foreground">
+                                <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">
                                     {t('userManagement.noUsers')}
                                 </TableCell>
                             </TableRow>
                         ) : (
-                            users.map((user) => {
+                            sortedUsers.map((user) => {
                                 const taskCount = userTaskCounts[user.userId] || 0;
                                 const isDangling = taskCount === 0;
 
                                 return (
-                                    <TableRow key={user.userId}>
+                                    <TableRow key={user.userId} className={user.archived ? 'opacity-60' : undefined}>
                                         <TableCell>
                                             <div className="flex items-center gap-3">
                                                 <Avatar className="h-8 w-8">
@@ -146,6 +173,9 @@ export const UserManagement: React.FC = () => {
                                                     </AvatarFallback>
                                                 </Avatar>
                                                 <span className="font-medium">{user.username}</span>
+                                                {user.archived && (
+                                                    <Badge variant="outline">{t('userManagement.archived')}</Badge>
+                                                )}
                                             </div>
                                         </TableCell>
                                         <TableCell>
@@ -222,21 +252,43 @@ export const UserManagement: React.FC = () => {
                                             </Badge>
                                         </TableCell>
                                         <TableCell className="text-right">
-                                            {isDangling ? (
-                                                <Button
-                                                    variant="ghost"
-                                                    size="icon"
-                                                    className="text-destructive hover:text-destructive/90 hover:bg-destructive/10"
-                                                    onClick={() => handleDeleteUser(user.userId, user.username)}
-                                                    title={t('userManagement.deleteUser')}
-                                                >
-                                                    <Trash2 className="h-4 w-4" />
-                                                </Button>
-                                            ) : (
-                                                <span className="text-xs text-muted-foreground italic px-2">
-                                                    {t('userManagement.cannotDelete')}
-                                                </span>
-                                            )}
+                                            <div className="flex items-center justify-end gap-1">
+                                                {user.archived ? (
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        className="text-green-600 hover:text-green-700 hover:bg-green-600/10"
+                                                        onClick={() => handleRestoreUser(user.userId, user.username)}
+                                                        title={t('userManagement.restoreUser')}
+                                                    >
+                                                        <ArchiveRestore className="h-4 w-4" />
+                                                    </Button>
+                                                ) : (
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        onClick={() => handleArchiveUser(user.userId, user.username)}
+                                                        title={t('userManagement.archiveUser')}
+                                                    >
+                                                        <Archive className="h-4 w-4" />
+                                                    </Button>
+                                                )}
+                                                {isDangling ? (
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        className="text-destructive hover:text-destructive/90 hover:bg-destructive/10"
+                                                        onClick={() => handleDeleteUser(user.userId, user.username)}
+                                                        title={t('userManagement.deleteUser')}
+                                                    >
+                                                        <Trash2 className="h-4 w-4" />
+                                                    </Button>
+                                                ) : (
+                                                    <span className="text-xs text-muted-foreground italic px-2">
+                                                        {t('userManagement.cannotDelete')}
+                                                    </span>
+                                                )}
+                                            </div>
                                         </TableCell>
                                     </TableRow>
                                 );

@@ -84,6 +84,7 @@ interface UserSettingsDbRow {
   focusModeConfig: string | null;
   travelerConfig: string | null;
   nonActionPeriodHours: number | null;
+  archived: number | null;
   hasSeenProductTour: number | null;
   productTourVersion: number | null;
 }
@@ -377,6 +378,7 @@ class SqliteClient implements DbClient {
         "plannerDefault" INTEGER,
         "preferredWorkingDays" TEXT, -- JSON string
         "trigram" TEXT,
+        "archived" BOOLEAN DEFAULT 0,
         "hasSeenProductTour" BOOLEAN DEFAULT 0,
         "productTourVersion" INTEGER DEFAULT 0
       )
@@ -808,6 +810,7 @@ class SqliteClient implements DbClient {
     addColumn('userSettings', 'focusModeConfig', 'TEXT');
     addColumn('userSettings', 'travelerConfig', 'TEXT');
     addColumn('userSettings', 'nonActionPeriodHours', 'REAL DEFAULT 3');
+    addColumn('userSettings', 'archived', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
 
@@ -1519,6 +1522,7 @@ class SqliteClient implements DbClient {
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
     };
@@ -1547,13 +1551,14 @@ class SqliteClient implements DbClient {
       focusModeConfig: updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       travelerConfig: updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
       nonActionPeriodHours: updated.nonActionPeriodHours ?? null,
+      archived: updated.archived ? 1 : 0,
       hasSeenProductTour: updated.hasSeenProductTour ? 1 : 0,
       productTourVersion: updated.productTourVersion ?? 0,
     };
 
     this.db.prepare(`
-      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "hasSeenProductTour", "productTourVersion")
-      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @hasSeenProductTour, @productTourVersion)
+      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion")
+      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @archived, @hasSeenProductTour, @productTourVersion)
       ON CONFLICT("userId") DO UPDATE SET
       "username" = excluded."username",
         "logo" = excluded."logo",
@@ -1572,6 +1577,7 @@ class SqliteClient implements DbClient {
         "focusModeConfig" = excluded."focusModeConfig",
         "travelerConfig" = excluded."travelerConfig",
         "nonActionPeriodHours" = excluded."nonActionPeriodHours",
+        "archived" = excluded."archived",
         "hasSeenProductTour" = excluded."hasSeenProductTour",
         "productTourVersion" = excluded."productTourVersion"
           `).run(params);
@@ -1594,6 +1600,7 @@ class SqliteClient implements DbClient {
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
     }));

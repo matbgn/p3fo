@@ -186,6 +186,8 @@ export interface UserSettingsEntity {
   focusModeConfig?: FocusModeConfig;
   travelerConfig?: TravelerConfig;
   nonActionPeriodHours?: number;
+  /** Archived users keep their data but are hidden from active user lists. */
+  archived?: boolean;
   /** Whether the user has completed or skipped the product tour. */
   hasSeenProductTour?: boolean;
   /** Version of the product tour the user has seen; lets a newer tour re-run. */

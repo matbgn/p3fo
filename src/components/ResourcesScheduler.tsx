@@ -39,7 +39,7 @@ const SIDEBAR_WIDTH = 250;
 const ResourcesScheduler: React.FC<ResourcesSchedulerProps> = ({ onOpenTask }) => {
     const { t } = useTranslation();
     const { tasks } = useAllTasks();
-    const { users, updateUser } = useUsersContext();
+    const { activeUsers, updateUser } = useUsersContext();
     const [viewStartDate, setViewStartDate] = useState(moment().startOf('day'));
 
     // 1. Filter Tasks
@@ -54,7 +54,7 @@ const ResourcesScheduler: React.FC<ResourcesSchedulerProps> = ({ onOpenTask }) =
 
     // 2. Prepare Resources (Users)
     const resources = useMemo(() => {
-        const list = users.map(u => ({
+        const list = activeUsers.map(u => ({
             id: u.userId,
             name: u.username || 'Unknown User',
             avatar: u.logo,
@@ -65,7 +65,7 @@ const ResourcesScheduler: React.FC<ResourcesSchedulerProps> = ({ onOpenTask }) =
             preferredWorkingDays: u.preferredWorkingDays || [1, 2, 3, 4, 5]
         }));
         return list;
-    }, [users]);
+    }, [activeUsers]);
 
     // 2.5 Pre-calculate all total difficulties
     const totalDifficulties = useMemo(() => {

@@ -193,7 +193,7 @@ export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, on
   const { createTask, updateCategory, updateColor } = useTasks();
   const { userId: currentUserId } = useUserSettings();
   const { categories, colorLabels } = useWorkspaceTaxonomy();
-  const { users } = useUsersContext();
+  const { activeUsers } = useUsersContext();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -201,8 +201,8 @@ export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, on
   // `@trigram` and `#category` are quick commands: search and compare the
   // title without them, then apply them to the created task.
   const taxonomy = useMemo(
-    () => ({ categories, colorLabels, users }),
-    [categories, colorLabels, users],
+    () => ({ categories, colorLabels, users: activeUsers }),
+    [categories, colorLabels, activeUsers],
   );
   const parsedQuery = useMemo(
     () => parseTaskInput(query, taxonomy, { parseTime: false }),

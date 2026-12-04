@@ -66,7 +66,7 @@ export const QuickAddTaskDialog: React.FC<QuickAddTaskDialogProps> = ({
 }) => {
   const { t } = useTranslation();
   const { categories, colorLabels, labelForColor } = useWorkspaceTaxonomy();
-  const { users } = useUsersContext();
+  const { activeUsers } = useUsersContext();
   const [title, setTitle] = React.useState('');
   const [plannedDate, setPlannedDate] = React.useState('');
   const [plannedTime, setPlannedTime] = React.useState('');
@@ -82,8 +82,8 @@ export const QuickAddTaskDialog: React.FC<QuickAddTaskDialogProps> = ({
   const titleRef = React.useRef<HTMLInputElement>(null);
 
   const taxonomy = React.useMemo(
-    () => ({ categories, colorLabels, users }),
-    [categories, colorLabels, users],
+    () => ({ categories, colorLabels, users: activeUsers }),
+    [categories, colorLabels, activeUsers],
   );
   const parsed = React.useMemo(() => parseTaskInput(title, taxonomy), [title, taxonomy]);
   const suggestions = React.useMemo(
@@ -212,7 +212,7 @@ export const QuickAddTaskDialog: React.FC<QuickAddTaskDialogProps> = ({
   const labelName = parsed.category ?? labelForColor(parsed.color);
   const labelStyle = parsed.color ? resolveTaskColorStyle(parsed.color) : null;
   const assignee = parsed.assigneeId
-    ? users.find((user) => user.userId === parsed.assigneeId) ?? null
+    ? activeUsers.find((user) => user.userId === parsed.assigneeId) ?? null
     : null;
 
   return (

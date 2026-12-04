@@ -181,7 +181,7 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
       </SelectTrigger>
       <SelectContent>
         <SelectItem value="unassigned">{t('common.unassigned')}</SelectItem>
-        {users.map((user) => (
+        {users.filter((user) => !user.archived || user.userId === selectedUserId).map((user) => (
           <SelectItem key={user.userId} value={user.userId}>
             {user.username}
           </SelectItem>

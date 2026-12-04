@@ -23,7 +23,7 @@ const UserSelectorInner: React.FC<UserSelectorProps> = ({
   className
 }) => {
   const { userSettings, userId: currentUserId } = useUserSettings();
-  const { users, loading } = useUsersContext();
+  const { users, activeUsers, loading } = useUsersContext();
 
   const isCurrentUser = value && value === currentUserId;
 
@@ -34,6 +34,17 @@ const UserSelectorInner: React.FC<UserSelectorProps> = ({
 
   const otherUser = value && !isCurrentUser ? getUserById(value) : null;
   const currentUserFromList = users.find(u => u.userId === currentUserId);
+
+  // Archived users stay resolvable for existing tasks, but are only offered
+  // when they are the currently assigned user (so editing keeps their value).
+  const selectableUsers = React.useMemo(() => {
+    let candidates = activeUsers.filter(u => u.userId !== currentUserId);
+    if (value && value !== currentUserId && !candidates.some(u => u.userId === value)) {
+      const selected = users.find(u => u.userId === value);
+      if (selected) candidates = [...candidates, selected];
+    }
+    return candidates;
+  }, [activeUsers, currentUserId, users, value]);
 
   return (
     <Select value={value || 'unassigned'} onValueChange={(val) => onChange(val === 'unassigned' ? undefined : val)}>
@@ -90,8 +101,8 @@ const UserSelectorInner: React.FC<UserSelectorProps> = ({
             </div>
           </SelectItem>
         )}
-        {/* Show other users from the users list */}
-        {users.filter(u => u.userId !== currentUserId).map((user) => (
+        {/* Show active users; archived users only when currently selected */}
+        {selectableUsers.map((user) => (
           <SelectItem key={user.userId} value={user.userId}>
             <div className="flex items-center gap-2">
               <UserAvatar

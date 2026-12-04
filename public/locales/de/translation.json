@@ -524,7 +524,7 @@
     "workloadUpdateFailed": "Pensum konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "loading": "Benutzer werden geladen...",
     "title": "Benutzerverwaltung",
-    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Sie können Benutzer ohne zugewiesene Aufgaben löschen.",
+    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Archivieren Sie Benutzer, um sie aus neuen Zuweisungen auszublenden und ihren Verlauf zu behalten, oder löschen Sie Benutzer ohne zugewiesene Aufgaben.",
     "colUser": "Benutzer",
     "colTrigram": "Trigramm",
     "colWorkload": "Pensum",
@@ -535,7 +535,14 @@
     "doubleClickEdit": "Doppelklick zum Bearbeiten",
     "noTrigram": "???",
     "deleteUser": "Benutzer löschen",
-    "cannotDelete": "Löschen nicht möglich"
+    "cannotDelete": "Löschen nicht möglich",
+    "archiveUser": "Benutzer archivieren",
+    "restoreUser": "Benutzer wiederherstellen",
+    "archiveConfirm": "Benutzer \"{{name}}\" archivieren? Die Daten bleiben erhalten, der Benutzer wird aber aus neuen Zuweisungen und aktiven Listen ausgeblendet.",
+    "restoreConfirm": "Benutzer \"{{name}}\" in aktiven Listen wiederherstellen?",
+    "archiveFailed": "Benutzer konnte nicht archiviert werden. Bitte versuchen Sie es erneut.",
+    "restoreFailed": "Benutzer konnte nicht wiederhergestellt werden. Bitte versuchen Sie es erneut.",
+    "archived": "Archiviert"
   },
   "template": {
     "defaultStep": "Neuer Schritt",

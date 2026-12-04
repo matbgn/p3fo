@@ -48,7 +48,7 @@ export const QuickAddTask: React.FC<QuickAddTaskProps> = ({
   const { t } = useTranslation();
   const { createTask, createTasksBatch, updateTasksBatch } = useTasks();
   const { categories, colorLabels } = useWorkspaceTaxonomy();
-  const { users } = useUsersContext();
+  const { activeUsers } = useUsersContext();
   const { tasks: allTasks } = useAllTasks();
   const { toast } = useToast();
   const [input, setInput] = useState('');
@@ -73,8 +73,8 @@ export const QuickAddTask: React.FC<QuickAddTaskProps> = ({
   const hasTemplates = templates.length > 0;
 
   const taxonomy = useMemo(
-    () => ({ categories, colorLabels, users }),
-    [categories, colorLabels, users],
+    () => ({ categories, colorLabels, users: activeUsers }),
+    [categories, colorLabels, activeUsers],
   );
 
   /**
