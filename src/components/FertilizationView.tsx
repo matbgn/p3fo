@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useUserSettings } from '@/hooks/useUserSettings';
-import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag } from '@/lib/persistence-types';
+import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag, CardGroup } from '@/lib/persistence-types';
+import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
+import { useCardGroupActions } from '@/hooks/useCardGroupActions';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -41,6 +43,7 @@ import { BoardLayout } from './planView/BoardLayout';
 import { BoardHeader, FilterState, ColumnOption } from './planView/BoardHeader';
 import { BoardColumn } from './planView/BoardColumn';
 import { CardView } from './planView/CardView';
+import { CardGroupView } from './planView/CardGroupView';
 
 // Imports for collaboration
 import { doc, isCollaborationEnabled, initializeCollaboration, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
@@ -82,12 +85,14 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const { t } = useTranslation();
     const persistence = usePersistence();
     const { userId: currentUserId, userSettings } = useUserSettings();
-    const { createTask } = useTasks();
+    const { createTask, createTasksBatch } = useTasks();
     const { users } = useUsersContext();
 
     const [boardState, setBoardState] = useState<FertilizationBoardEntity | null>(null);
     const [loading, setLoading] = useState(true);
     const [activeColumnId, setActiveColumnId] = useState<string | null>(null);
+    const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
+    const selectedCardIdSet = useMemo(() => new Set(selectedCardIds), [selectedCardIds]);
 
     // Filter state
     const [filterState, setFilterState] = useState<FilterState>({
@@ -296,6 +301,14 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         return cards;
     }, [boardState, filterState]);
 
+    // Build the card index and group resolution once per board render. Passing
+    // it to every column's buildColumnItems avoids re-indexing the whole board
+    // inside the per-column render loop.
+    const boardGroupIndex = useMemo(
+        () => buildBoardGroupIndex(filteredCards, boardState?.groups || []),
+        [filteredCards, boardState?.groups]
+    );
+
     // Initialize collaboration
     useEffect(() => {
         if (!PERSISTENCE_CONFIG.FORCE_BROWSER) {
@@ -320,6 +333,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             if (state.maxPointsPerUser !== undefined) yFertilizationState.set('maxPointsPerUser', state.maxPointsPerUser);
             if (state.mjLabels !== undefined) yFertilizationState.set('mjLabels', state.mjLabels);
             if (state.showOfflineVotesPanel !== undefined) yFertilizationState.set('showOfflineVotesPanel', state.showOfflineVotesPanel);
+            yFertilizationState.set('groups', state.groups || []);
 
             // Sync Columns
             state.columns.forEach(col => {
@@ -365,6 +379,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             const maxPointsPerUser = yFertilizationState.get('maxPointsPerUser') as number | undefined;
             const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
             const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
+            const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
 
             const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
             const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
@@ -387,7 +402,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                     mjLabels,
                     showOfflineVotesPanel,
                     columns: sortedColumns,
-                    cards: cards
+                    cards: cards,
+                    groups: groups || []
                 };
                 setBoardState(newState);
             }
@@ -423,6 +439,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         areCursorsVisible: true,
                         showAllLinks: false,
                         showOfflineVotesPanel: false,
+                        groups: [],
                     };
                     await persistence.updateFertilizationBoardState(savedState);
                 }
@@ -443,6 +460,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         const maxPointsPerUser = yFertilizationState.get('maxPointsPerUser') as number | undefined;
                         const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
                         const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
+                        const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
                         const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
                         const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
                             columns.find(c => c.id === defCol.id) || defCol
@@ -462,7 +480,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             mjLabels,
                             showOfflineVotesPanel,
                             columns: sortedColumns,
-                            cards: cards
+                            cards: cards,
+                            groups: groups || []
                         };
                         setBoardState(newState);
                         // Sync back to local persistence
@@ -520,6 +539,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             isSessionActive: false,
             moderatorId: null,
             cards: [],
+            groups: [],
             columns: DEFAULT_COLUMNS,
             timer: null,
             hiddenEdition: true,
@@ -529,6 +549,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             showAllLinks: false,
             showOfflineVotesPanel: false,
         };
+        setSelectedCardIds([]);
         await saveBoard(newState);
     };
 
@@ -622,9 +643,11 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                 return c;
             });
 
+        setSelectedCardIds(prev => prev.filter(id => id !== cardId));
         await saveBoard({
             ...boardState,
             cards: cleanedCards,
+            groups: removeCardFromGroups(boardState.groups || [], cardId),
         });
     };
 
@@ -667,6 +690,47 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         });
         await saveBoard({ ...boardState, cards: newCards });
     };
+
+    // ---- Grouping ----
+    const relocateGroupMembers = useCallback(
+        (board: FertilizationBoardEntity, cardIds: string[], columnId: string) => {
+            const ids = new Set(cardIds);
+            return board.cards.map(card =>
+                ids.has(card.id) ? { ...card, columnId } : card
+            );
+        },
+        []
+    );
+
+    // Cards a group operation moves into Priorities are promoted to tasks, so
+    // grouping/merging enforces the same rule as dragging a card or group.
+    const promoteGroupCards = useCallback(
+        async (cards: FertilizationCard[], columnId: string) => {
+            if (columnId !== 'priorities' || cards.length === 0) return;
+            await createTasksBatch(cards.map(c => ({ title: c.content })), null, currentUserId);
+        },
+        [createTasksBatch, currentUserId]
+    );
+
+    const {
+        toggleCardSelection,
+        toggleGroupSelection,
+        groupHereFromCard,
+        mergeSelectionIntoGroup,
+        ungroupCards,
+        popCardFromGroupById,
+        toggleGroupPinById,
+        moveGroupToColumnById,
+    } = useCardGroupActions<FertilizationCard, FertilizationBoardEntity>({
+        boardState,
+        isModerator: !!isModerator,
+        saveBoard,
+        selectedCardIds,
+        setSelectedCardIds,
+        getColumnId: card => card.columnId,
+        relocateCards: relocateGroupMembers,
+        promoteCards: promoteGroupCards,
+    });
 
     const toggleLinkCards = async (cardId1: string, cardId2: string) => {
         if (!boardState || cardId1 === cardId2) return;
@@ -970,21 +1034,45 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const handleDragStart = (e: React.DragEvent, cardId: string) => e.dataTransfer.setData('cardId', cardId);
 
+    const handleGroupDragStart = (e: React.DragEvent, groupId: string) =>
+        writeGroupDragData(e.dataTransfer, groupId);
+
     const handleDragOver = (e: React.DragEvent) => e.preventDefault();
 
     const handleDrop = async (e: React.DragEvent, targetColumnId: string) => {
         e.preventDefault();
+        if (!boardState) return;
+
+        const groupId = e.dataTransfer.getData('groupId');
+        if (groupId) {
+            const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
+            if (targetColumn?.isLocked) return;
+            // Group lookup, same-column guard, relocation and Priorities
+            // promotion all live in the shared hook so grouping and dragging
+            // cannot diverge.
+            await moveGroupToColumnById(groupId, targetColumnId);
+            return;
+        }
+
         const cardId = e.dataTransfer.getData('cardId');
-        if (!boardState || !cardId) return;
+        if (!cardId) return;
         const card = boardState.cards.find(c => c.id === cardId);
         if (!card) return;
         if (card.columnId === targetColumnId) return;
 
         if (targetColumnId === 'priorities') {
-            createTask(card.content, null, currentUserId);
+            await promoteGroupCards([card], targetColumnId);
         }
-        const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, columnId: targetColumnId } : c);
-        await saveBoard({ ...boardState, cards: newCards });
+        await saveBoard({
+            ...boardState,
+            // Reuse the shared relocation mapping so a single-card drop and a
+            // group move stay one source of truth.
+            cards: relocateGroupMembers(boardState, [cardId], targetColumnId),
+            // Dropping a card individually detaches it from any group, so a card
+            // that a filter exposed outside its group cannot remain a hidden
+            // member (which would otherwise pull it back on the next render).
+            groups: removeCardFromGroups(boardState.groups || [], cardId),
+        });
     };
 
     const onTimerExpire = useCallback(async () => {
@@ -1309,31 +1397,136 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                     const colPhase = getColumnVotingPhase(column.id);
                     const colMaxPoints = column.maxPointsPerUser ?? boardState.maxPointsPerUser;
                     const colPointsUsed = calculateColumnUserUsedPoints(column.id, currentUserId);
+                    const sortedColumnCards = filteredCards.filter(c => c.columnId === column.id);
+                    const sortOrder = columnSortOrder[column.id];
+                    // Facts order by tag priority here; this is the only column
+                    // with a bespoke order. Vote-score and pin ordering for every
+                    // column (including pins within facts) are owned by
+                    // `buildColumnItems` so the rule has a single implementation.
+                    if (sortOrder && sortOrder !== 'none' && column.id === 'facts') {
+                        const tagPriority: Record<string, number> = { K: 0, A: 1, P: 2, N: 3 };
+                        sortedColumnCards.sort((a, b) => {
+                            const aRank = a.factTag && tagPriority[a.factTag] !== undefined ? tagPriority[a.factTag] : 99;
+                            const bRank = b.factTag && tagPriority[b.factTag] !== undefined ? tagPriority[b.factTag] : 99;
+                            if (aRank !== bRank) {
+                                return sortOrder === 'desc' ? bRank - aRank : aRank - bRank;
+                            }
+                            // Same tag rank: fall back to the vote score so ordering
+                            // within a tag bucket still matches the other columns.
+                            const scoreA = calculateCardVoteScore(a, column.id);
+                            const scoreB = calculateCardVoteScore(b, column.id);
+                            return sortOrder === 'desc' ? scoreB - scoreA : scoreA - scoreB;
+                        });
+                    }
+
+                    const activeSort = columnSortOrder[column.id];
+                    const itemSortComparator = activeSort && activeSort !== 'none' && column.id !== 'facts'
+                        ? createVoteScoreComparator(
+                            (card: FertilizationCard) => calculateCardVoteScore(card, column.id),
+                            activeSort
+                        )
+                        : undefined;
+                    const columnItems = buildColumnItems(
+                        filteredCards,
+                        sortedColumnCards,
+                        boardState.groups || [],
+                        column.id,
+                        itemSortComparator,
+                        boardGroupIndex
+                    );
+                    const colMaxScore = Math.max(1, ...sortedColumnCards.map(c => Math.abs(calculateCardVoteScore(c, column.id))));
+
+                    const renderCardView = (card: FertilizationCard, inGroup = false) => {
+                        const cardFactTag = card.factTag;
+                        return (
+                            <CardView
+                                card={card}
+                                tags={column.id !== 'facts' && cardFactTag ? [{
+                                    label: FACT_TAG_OPTIONS.find(o => o.value === cardFactTag)?.label || cardFactTag,
+                                    className: FACT_TAG_OPTIONS.find(o => o.value === cardFactTag)?.className || 'bg-secondary text-secondary-foreground',
+                                }] : []}
+                                isModerator={!!isModerator}
+                                currentUserId={currentUserId}
+                                users={users}
+                                userSettings={userSettings}
+                                hiddenEdition={boardState.hiddenEdition}
+                                votingMode={colMode}
+                                votingPhase={colPhase}
+                                maxPoints={colMaxPoints}
+                                userPointsUsed={colPointsUsed}
+                                isEditing={editingCardId === card.id}
+                                onEditStart={() => {
+                                    setEditingCardId(card.id);
+                                    setEditingCardContent(card.content);
+                                }}
+                                onEditEnd={() => setEditingCardId(null)}
+                                linkingCardId={linkingCardId}
+                                isLinkedToLinkingCard={!!linkingCardId && card.id !== linkingCardId && getLinkedCardIds(linkingCardId).has(card.id)}
+                                isDirectlyLinked={!!linkingCardId && card.id !== linkingCardId && (boardState.cards.find(c => c.id === linkingCardId)?.linkedCardIds?.includes(card.id) || false)}
+                                onUpdateContent={(content) => updateCardContent(card.id, content)}
+                                onUpdateAuthor={(authorId) => updateCardAuthor(card.id, authorId)}
+                                onDelete={() => deleteCard(card.id)}
+                                onPromote={() => openPromoteDialog(card)}
+                                onTogglePin={inGroup ? undefined : () => togglePinCard(card.id)}
+                                onVote={(value) => {
+                                    if (colMode === 'POINTS') {
+                                        voteColumnPoints(card.id, value, column.id);
+                                    } else {
+                                        voteColumnCard(card.id, value, column.id);
+                                    }
+                                }}
+                                onToggleLink={() => {
+                                    if (linkingCardId && card.id !== linkingCardId) {
+                                        toggleLinkCards(linkingCardId, card.id);
+                                    } else {
+                                        setLinkingCardId(linkingCardId === card.id ? null : card.id);
+                                    }
+                                }}
+                                onOfflineVotesChange={updateOfflineVotes}
+                                showOfflineVotesPanel={boardState.showOfflineVotesPanel ?? false}
+                                isSelected={!inGroup && selectedCardIdSet.has(card.id)}
+                                selectedCardCount={inGroup ? 0 : selectedCardIds.length}
+                                onToggleSelect={inGroup ? undefined : () => toggleCardSelection(card.id)}
+                                onGroupHere={inGroup ? undefined : () => groupHereFromCard(card.id)}
+                                onDragStart={(e) => handleDragStart(e, card.id)}
+                                isDraggable={!column.isLocked && !linkingCardId && !inGroup}
+                                columnMaxScore={colMaxScore}
+                                mjLabels={column.mjLabels}
+                                factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}
+                                onUpdateFactTag={(tag) => updateCardFactTag(card.id, tag as FactTag)}
+                            />
+                        );
+                    };
+
                     return (
                         <BoardColumn
                             key={column.id}
                             column={{ ...column, title: fertilizationColumnTitle(t, column) }}
-                            cards={filteredCards.filter(c => c.columnId === column.id).sort((a, b) => {
-                                const aPinned = a.pinnedAt != null ? 1 : 0;
-                                const bPinned = b.pinnedAt != null ? 1 : 0;
-                                if (aPinned !== bPinned) return bPinned - aPinned;
-                                if (aPinned && bPinned && a.pinnedAt !== b.pinnedAt) {
-                                    return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
-                                }
-                                const sortOrder = columnSortOrder[column.id];
-                                if (!sortOrder || sortOrder === 'none') return 0;
-                                if (column.id === 'facts') {
-                                    const tagPriority: Record<string, number> = { K: 0, A: 1, P: 2, N: 3 };
-                                    const aRank = a.factTag && tagPriority[a.factTag] !== undefined ? tagPriority[a.factTag] : 99;
-                                    const bRank = b.factTag && tagPriority[b.factTag] !== undefined ? tagPriority[b.factTag] : 99;
-                                    if (aRank !== bRank) {
-                                        return sortOrder === 'desc' ? bRank - aRank : aRank - bRank;
-                                    }
-                                }
-                                const scoreA = calculateCardVoteScore(a, column.id);
-                                const scoreB = calculateCardVoteScore(b, column.id);
-                                return sortOrder === 'desc' ? scoreB - scoreA : scoreA - scoreB;
-                            })}
+                            cards={sortedColumnCards}
+                            cardCount={columnItems.length}
+                            renderCardList={() => columnItems.map(item =>
+                                item.kind === 'group' ? (
+                                    <CardGroupView
+                                        key={item.key}
+                                        group={item.group}
+                                        cards={item.cards}
+                                        columnColor={column.color}
+                                        isModerator={!!isModerator}
+                                        isDraggable={!!isModerator && !column.isLocked}
+                                        isSelected={item.cards.every(c => selectedCardIdSet.has(c.id))}
+                                        selectedCardIds={selectedCardIds}
+                                        onTogglePin={() => toggleGroupPinById(item.group.id)}
+                                        onUngroup={() => ungroupCards(item.group.id)}
+                                        onPopout={(cardId) => popCardFromGroupById(item.group.id, cardId)}
+                                        onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
+                                        onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
+                                        onDragStart={(e) => handleGroupDragStart(e, item.group.id)}
+                                        renderCard={(card) => renderCardView(card, true)}
+                                    />
+                                ) : (
+                                    <React.Fragment key={item.key}>{renderCardView(item.card)}</React.Fragment>
+                                )
+                            )}
                             activeColumnId={activeColumnId}
                             onSetActiveColumnId={setActiveColumnId}
                             onAddCard={(content, anonymous, tag) => {
@@ -1402,66 +1595,6 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                     {colPhase === 'IDLE' && <span className="text-[10px] text-muted-foreground">{t('fertilization.closed')}</span>}
                                 </div>
                             )}
-                            renderCard={(card) => {
-                                const colCards = filteredCards.filter(c => c.columnId === column.id);
-                                const colMaxScore = Math.max(1, ...colCards.map(c => Math.abs(calculateCardVoteScore(c, column.id))));
-                                const factTag = card.factTag;
-                                return (
-                                <CardView
-                                    key={card.id}
-                                    card={card}
-                                    tags={column.id !== 'facts' && factTag ? [{
-                                        label: FACT_TAG_OPTIONS.find(o => o.value === factTag)?.label || factTag,
-                                        className: FACT_TAG_OPTIONS.find(o => o.value === factTag)?.className || 'bg-secondary text-secondary-foreground',
-                                    }] : []}
-                                    isModerator={!!isModerator}
-                                    currentUserId={currentUserId}
-                                    users={users}
-                                    userSettings={userSettings}
-                                    hiddenEdition={boardState.hiddenEdition}
-                                    votingMode={colMode}
-                                    votingPhase={colPhase}
-                                    maxPoints={colMaxPoints}
-                                    userPointsUsed={colPointsUsed}
-                                    isEditing={editingCardId === card.id}
-                                    onEditStart={() => {
-                                        setEditingCardId(card.id);
-                                        setEditingCardContent(card.content);
-                                    }}
-                                    onEditEnd={() => setEditingCardId(null)}
-                                    linkingCardId={linkingCardId}
-                                    isLinkedToLinkingCard={!!linkingCardId && card.id !== linkingCardId && getLinkedCardIds(linkingCardId).has(card.id)}
-                                    isDirectlyLinked={!!linkingCardId && card.id !== linkingCardId && (boardState.cards.find(c => c.id === linkingCardId)?.linkedCardIds?.includes(card.id) || false)}
-                                    onUpdateContent={(content) => updateCardContent(card.id, content)}
-                                    onUpdateAuthor={(authorId) => updateCardAuthor(card.id, authorId)}
-                                    onDelete={() => deleteCard(card.id)}
-                                    onPromote={() => openPromoteDialog(card)}
-                                    onTogglePin={() => togglePinCard(card.id)}
-                                    onVote={(value) => {
-                                        if (colMode === 'POINTS') {
-                                            voteColumnPoints(card.id, value, column.id);
-                                        } else {
-                                            voteColumnCard(card.id, value, column.id);
-                                        }
-                                    }}
-                                    onToggleLink={() => {
-                                        if (linkingCardId && card.id !== linkingCardId) {
-                                            toggleLinkCards(linkingCardId, card.id);
-                                        } else {
-                                            setLinkingCardId(linkingCardId === card.id ? null : card.id);
-                                        }
-                                    }}
-                                    onOfflineVotesChange={updateOfflineVotes}
-                                    showOfflineVotesPanel={boardState.showOfflineVotesPanel ?? false}
-                                    onDragStart={(e) => handleDragStart(e, card.id)}
-                                    isDraggable={!column.isLocked && !linkingCardId}
-                                    columnMaxScore={colMaxScore}
-                                    mjLabels={column.mjLabels}
-                                    factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}
-                                    onUpdateFactTag={(tag) => updateCardFactTag(card.id, tag as FactTag)}
-                                />
-                                );
-                            }}
                         />
                     );
                 })}

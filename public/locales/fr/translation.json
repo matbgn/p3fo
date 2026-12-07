@@ -1689,6 +1689,19 @@
     "promoteToBacklog": "Promouvoir au backlog",
     "pinCard": "Épingler en haut",
     "unpinCard": "Désépingler",
+    "group": {
+      "select": "Sélectionner la carte",
+      "deselect": "Désélectionner la carte",
+      "create": "Grouper ici",
+      "cardsCount": "{{count}} cartes",
+      "cardsCount_one": "{{count}} carte",
+      "selectGroup": "Sélectionner le groupe",
+      "deselectGroup": "Désélectionner le groupe",
+      "ungroup": "Dégrouper",
+      "popOut": "Retirer du groupe",
+      "pin": "Épingler le groupe en haut",
+      "unpin": "Désépingler le groupe"
+    },
     "difficultyLabel": "Difficulté : {{level}}"
   },
   "storyboard": {

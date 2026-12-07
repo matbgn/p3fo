@@ -100,6 +100,7 @@ async function syncFertilizationToYjs({ board }: SyncFertilizationArgs) {
     yFertilizationState.set('showAllLinks', board.showAllLinks ?? false);
     if (board.maxPointsPerUser !== undefined) yFertilizationState.set('maxPointsPerUser', board.maxPointsPerUser);
     if (board.showOfflineVotesPanel !== undefined) yFertilizationState.set('showOfflineVotesPanel', board.showOfflineVotesPanel);
+    yFertilizationState.set('groups', board.groups ?? []);
     yFertilizationColumns.clear();
     board.columns?.forEach((col: AnyBoard) => yFertilizationColumns.set(col.id, col));
     yFertilizationCards.clear();
@@ -128,6 +129,7 @@ async function syncDreamToYjs({ board }: SyncDreamArgs) {
     if (board.showOfflineVotesPanel !== undefined) yDreamState.set('showOfflineVotesPanel', board.showOfflineVotesPanel);
     yDreamState.set('isTimelineExpanded', board.isTimelineExpanded ?? false);
     yDreamState.set('timeSortDirection', board.timeSortDirection ?? 'nearest');
+    yDreamState.set('groups', board.groups ?? []);
     yDreamColumns.clear();
     board.columns?.forEach((col: AnyBoard) => yDreamColumns.set(col.id, col));
     yDreamCards.clear();

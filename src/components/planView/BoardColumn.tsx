@@ -24,7 +24,10 @@ interface BoardColumnProps<T> {
     activeColumnId: string | null;
     onSetActiveColumnId: (id: string | null) => void;
     onAddCard: (content: string, anonymous: boolean, tag?: string) => void;
-    renderCard: (card: T) => React.ReactNode;
+    /** Custom renderer for the whole card list (e.g. cards + groups). */
+    renderCardList?: () => React.ReactNode;
+    /** Override the header counter when groups collapse multiple cards. */
+    cardCount?: number;
 
     // Optional tag selector for add input (e.g. fact tags)
     tagOptions?: { value: string; label: string; letter: string; className?: string }[];
@@ -64,7 +67,8 @@ export function BoardColumn<T extends { id: string }>({
     activeColumnId,
     onSetActiveColumnId,
     onAddCard,
-    renderCard,
+    renderCardList,
+    cardCount,
     onDragOver,
     onDrop,
     sortOrder,
@@ -135,7 +139,7 @@ export function BoardColumn<T extends { id: string }>({
 
                 <div className="flex items-center space-x-1">
                     <span className="text-xs text-muted-foreground">
-                        {cards.length}
+                        {cardCount ?? cards.length}
                     </span>
 
                     {/* Custom Actions (e.g. Timeline toggle) */}
@@ -274,17 +278,13 @@ export function BoardColumn<T extends { id: string }>({
                 )}
 
                 {/* Render Cards */}
-                {cards.length === 0 && activeColumnId !== column.id && (
+                {cards.length === 0 && (cardCount ?? 0) === 0 && activeColumnId !== column.id && (
                     <div className="text-center text-sm text-muted-foreground py-4">
                         {t('board.noCards')}
                     </div>
                 )}
 
-                {cards.map(card => (
-                    <React.Fragment key={card.id}>
-                        {renderCard(card)}
-                    </React.Fragment>
-                ))}
+                {renderCardList?.()}
             </div>
         </div>
     );

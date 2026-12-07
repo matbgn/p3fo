@@ -424,6 +424,24 @@ export interface FertilizationColumn {
 
 export type DreamColumn = FertilizationColumn;
 
+/**
+ * A group of two or more board cards that render as a single column item.
+ *
+ * Groups are a client-side presentation concern persisted alongside the board
+ * JSON blob. `columnId` is the *display* column the group belongs to, which for
+ * the Dream board may be a time-frame column while its member cards keep their
+ * native category (their `timeFrame` is updated to match). `position` is a
+ * fallback insertion index used only when none of a group's members appear in
+ * the rendered column (for example when filters hide every member).
+ */
+export interface CardGroup {
+  id: string;
+  cardIds: string[];
+  columnId: string;
+  position: number;
+  pinnedAt?: number | null;
+}
+
 export type TimeFrame = '3mo' | '6mo' | '1y' | '2y' | '4y';
 export type VotingMode = 'THUMBS_UP' | 'THUMBS_UD_NEUTRAL' | 'POINTS' | 'MAJORITY_JUDGMENT';
 export type VotingPhase = 'IDLE' | 'VOTING' | 'REVEALED';
@@ -764,6 +782,7 @@ export interface FertilizationBoardEntity {
   isSessionActive: boolean;
   columns: FertilizationColumn[];
   cards: FertilizationCard[];
+  groups?: CardGroup[];
   timer: {
     isRunning: boolean;
     startTime: number | null;
@@ -784,6 +803,7 @@ export interface DreamBoardEntity {
   isSessionActive: boolean;
   columns: DreamColumn[];
   cards: DreamCard[];
+  groups?: CardGroup[];
   timer: {
     isRunning: boolean;
     startTime: number | null;

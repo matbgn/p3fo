@@ -1689,6 +1689,19 @@
     "promoteToBacklog": "Zum Backlog befördern",
     "pinCard": "Oben anheften",
     "unpinCard": "Lösen",
+    "group": {
+      "select": "Karte auswählen",
+      "deselect": "Karte abwählen",
+      "create": "Hier gruppieren",
+      "cardsCount": "{{count}} Karten",
+      "cardsCount_one": "{{count}} Karte",
+      "selectGroup": "Gruppe auswählen",
+      "deselectGroup": "Gruppe abwählen",
+      "ungroup": "Gruppierung aufheben",
+      "popOut": "Aus Gruppe entfernen",
+      "pin": "Gruppe oben anheften",
+      "unpin": "Gruppe lösen"
+    },
     "difficultyLabel": "Schwierigkeit: {{level}}"
   },
   "storyboard": {

@@ -1689,6 +1689,19 @@
     "promoteToBacklog": "Promote to backlog",
     "pinCard": "Pin to top",
     "unpinCard": "Unpin",
+    "group": {
+      "select": "Select card",
+      "deselect": "Deselect card",
+      "create": "Group here",
+      "cardsCount": "{{count}} cards",
+      "cardsCount_one": "{{count}} card",
+      "selectGroup": "Select group",
+      "deselectGroup": "Deselect group",
+      "ungroup": "Ungroup",
+      "popOut": "Remove from group",
+      "pin": "Pin group to top",
+      "unpin": "Unpin group"
+    },
     "difficultyLabel": "Difficulty: {{level}}"
   },
   "storyboard": {
