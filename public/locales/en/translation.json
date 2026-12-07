@@ -2296,11 +2296,15 @@
     "steps": {
       "welcome": {
         "title": "Welcome to P3FO",
-        "description": "This quick tour shows where things live. Use Next to continue, or close it at any time — you can replay it from Settings."
+        "description": "This quick tour shows where things live, how P3FO helps you, and how to move through its four faces. Use Next to continue, or close it at any time — you can replay it from Settings."
       },
       "navigation": {
         "title": "Switch views",
         "description": "Use these views to move between the focus board, projects, plan, celebrations and more. The pills show where you are."
+      },
+      "umbrella": {
+        "title": "The umbrella: Dream → Plan → Action → Celebration",
+        "description": "P3FO is organised around Dragon Dreaming's four faces: Dream (vision), Plan (structure), Action (doing) and Celebration (learning). Open the umbrella from anywhere with Ctrl+K (Cmd+K on Mac), or with a three-finger tap on a touch device, then choose the face you need."
       },
       "quick-timer": {
         "title": "Focus timer",
@@ -2311,8 +2315,8 @@
         "description": "Reminders, aging tasks and blocked work show up here. Open the bell to review them."
       },
       "next-task": {
-        "title": "Your next task",
-        "description": "P3FO suggests what to do next based on priority, energy and aging. Start it from here."
+        "title": "Your next task — and why P3FO asks about mood",
+        "description": "This card proposes one action at a time. After a pause it first asks how you feel: green keeps your normal next task, orange offers something easier, red shows the smallest possible step. It never blocks you; it adapts the recommendation to your capacity so you can start without having to feel ready. That is how P3FO unloads the burden."
       },
       "task-card": {
         "title": "A task",

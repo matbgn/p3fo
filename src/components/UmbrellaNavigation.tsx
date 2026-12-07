@@ -37,6 +37,13 @@ interface UmbrellaNavigationProps {
   open: boolean;
   onClose: () => void;
   onFocusOnTask?: (taskId: string) => void;
+  /** Focus the scratch search when the overlay opens. Disabled while the
+   *  product tour demonstrates the umbrella so it cannot steal focus from
+   *  the tour popover. */
+  autoFocusSearch?: boolean;
+  /** Render above the product tour dimmer so the whole umbrella is visible,
+   *  and make it non-interactive so the demonstration stays stable. */
+  elevatedForTour?: boolean;
 }
 
 interface SubView {
@@ -182,7 +189,13 @@ const QUARTER_CONFIG: Record<QuarterKey, QuarterConfig> = {
   },
 };
 
-export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, onClose, onFocusOnTask }) => {
+export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({
+  open,
+  onClose,
+  onFocusOnTask,
+  autoFocusSearch = true,
+  elevatedForTour = false,
+}) => {
   const { t } = useTranslation();
   const { navigateTo, disabledModules } = useViewNavigation();
   const [hovered, setHovered] = useState<string | null>(null);
@@ -318,7 +331,9 @@ export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, on
       setHovered(null);
       setQuery('');
       setActiveIndex(0);
-      setTimeout(() => searchInputRef.current?.focus(), 50);
+      if (autoFocusSearch) {
+        setTimeout(() => searchInputRef.current?.focus(), 50);
+      }
       document.body.style.overflow = 'hidden';
     } else {
       document.body.style.overflow = '';
@@ -326,7 +341,7 @@ export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, on
     return () => {
       document.body.style.overflow = '';
     };
-  }, [open]);
+  }, [open, autoFocusSearch]);
 
   const handleNavigate = (view: string, subView?: string) => {
     navigateTo(view as ViewType, subView);
@@ -344,7 +359,10 @@ export const UmbrellaNavigation: React.FC<UmbrellaNavigationProps> = ({ open, on
       role="dialog"
       aria-label={t('nav.navigationMenu')}
       tabIndex={-1}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 transition-opacity duration-300"
+      className={cn(
+        'fixed inset-0 flex items-center justify-center bg-black/60 transition-opacity duration-300',
+        elevatedForTour ? 'pointer-events-none z-[100000]' : 'z-[100]',
+      )}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

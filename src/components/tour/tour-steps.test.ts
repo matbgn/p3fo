@@ -36,11 +36,12 @@ describe('product tour step registry', () => {
     }
   });
 
-  it('always includes the centered welcome step', () => {
+  it('always includes the centered steps', () => {
     document.body.innerHTML = '';
     const steps = buildTourSteps({ translate });
-    expect(steps).toHaveLength(1);
-    expect(steps[0].element).toBeUndefined();
+    const centeredSteps = TOUR_STEPS.filter((step) => !step.target).length;
+    expect(steps).toHaveLength(centeredSteps);
+    expect(steps.every((step) => step.element === undefined)).toBe(true);
     expect(steps[0].popover?.title).toBe('tour.steps.welcome.title');
   });
 
@@ -80,8 +81,31 @@ describe('product tour step registry', () => {
   it('skips targets reported as hidden', () => {
     document.body.innerHTML = '<div data-tour="view-switcher"></div>';
     const steps = buildTourSteps({ translate, isVisible: () => false });
-    expect(steps).toHaveLength(1);
-    expect(steps[0].element).toBeUndefined();
+    const centeredSteps = TOUR_STEPS.filter((step) => !step.target).length;
+    expect(steps).toHaveLength(centeredSteps);
+    expect(steps.every((step) => step.element === undefined)).toBe(true);
+  });
+
+  it('wires the umbrella step to its action hooks', () => {
+    document.body.innerHTML = '<div data-tour="umbrella-anchor"></div>';
+    const started: string[] = [];
+    const ended: string[] = [];
+    const steps = buildTourSteps({
+      translate,
+      onActionStart: (action) => started.push(action),
+      onActionEnd: (action) => ended.push(action),
+    });
+    const umbrella = steps.find((step) => step.popover?.title === 'tour.steps.umbrella.title');
+
+    expect(umbrella).toBeDefined();
+    expect(typeof umbrella?.onHighlightStarted).toBe('function');
+    expect(typeof umbrella?.onDeselected).toBe('function');
+
+    umbrella?.onHighlightStarted?.(undefined, umbrella, {} as never);
+    umbrella?.onDeselected?.(undefined, umbrella, {} as never);
+
+    expect(started).toEqual(['show-umbrella']);
+    expect(ended).toEqual(['show-umbrella']);
   });
 
   it('exposes a positive tour version', () => {

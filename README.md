@@ -14,6 +14,8 @@ P3Fo isn't just another task manager. It's designed as an **executive-function p
 
 If you've ever known exactly what you should work on but couldn't start, lost the thread between intention and execution, or found that traditional productivity tools feel useful for a week and then get abandoned — P3Fo was built with you in mind.
 
+In short, **P3Fo is a tool to unload burden**: it carries as much of the executive overhead as possible — deciding, starting, remembering, and closing — so your energy can go into the work itself. Its main design goal is to **support task achievement**, not to measure or judge how much you do.
+
 People with ADHD traits, burnout, depression, anxiety, perfectionism, or simply overloaded executive functions don't need more willpower. They need **systems that make the right action happen by default**, so those abilities are needed as little as possible. P3Fo addresses this across eight dimensions:
 
 ### The Eight Dimensions
@@ -71,6 +73,19 @@ P3Fo is designed to be a comprehensive productivity tool that support a wide ran
 - **Time Tracking**: Built-in start/stop timer per task with multi-entry time logs
 - **Metrics & Tools**: Enhance team Quality of Life and decision making with metrics and tools
 - **Notification & Reminders**: Persistent reminders with real-time notification center
+
+### The Umbrella — Dragon Dreaming's Four Faces
+
+P3Fo's navigation is shaped by [Dragon Dreaming](https://dragon-dreaming.com/), the four-phase cycle also used by Ecocracy: **Dream → Plan → Action → Celebration**.
+
+| Face | What it holds |
+|------|---------------|
+| **Dream** | Vision, intention, long-term goals, the Dream Board and storyboard |
+| **Plan** | Structure, policies, circles, roles, resources and the program calendar |
+| **Action** | Projects (Kanban) and the Focus board for doing the work |
+| **Celebration** | Recognition, learning and closing the loop on what was achieved |
+
+The umbrella is the quick navigator that gathers all four faces — plus tools such as timetable, voting, metrics and settings — in one overlay. Open it **from anywhere** with `Ctrl+K` (`Cmd+K` on macOS) or with a **three-finger tap** on a touch device, then pick the face you need. It also includes a scratch bar to search or capture a task instantly.
 
 ### Advanced Features
 - **Fertilization Board**: Collaborative brainstorming board with anonymous (or not) contributions, card linking, voting (Thumbs Up, Up/Down/Neutral, Points, Majority Judgment), moderator controls, hidden edition mode, and promote-to-backlog

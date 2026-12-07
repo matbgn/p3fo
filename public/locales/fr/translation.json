@@ -2296,11 +2296,15 @@
     "steps": {
       "welcome": {
         "title": "Bienvenue dans P3FO",
-        "description": "Cette courte visite vous montre où se trouvent les choses. Utilisez Suivant pour continuer ou fermez-la à tout moment — vous pouvez la rejouer depuis les Paramètres."
+        "description": "Cette courte visite vous montre où se trouvent les choses, comment P3FO vous aide et comment parcourir ses quatre facettes. Utilisez Suivant pour continuer ou fermez-la à tout moment — vous pouvez la rejouer depuis les Paramètres."
       },
       "navigation": {
         "title": "Changer de vue",
         "description": "Utilisez ces vues pour passer du tableau de concentration aux projets, au plan, aux célébrations et plus encore. Les pastilles indiquent où vous êtes."
+      },
+      "umbrella": {
+        "title": "Le parapluie : Dream → Plan → Action → Celebration",
+        "description": "P3FO s'organise autour des quatre visages du Dragon Dreaming : Dream (vision), Plan (structure), Action (faire) et Celebration (apprendre). Ouvrez le parapluie depuis n'importe où avec Ctrl+K (Cmd+K sur Mac), ou par un toucher à trois doigts sur un appareil tactile, puis choisissez la facette dont vous avez besoin."
       },
       "quick-timer": {
         "title": "Minuteur de concentration",
@@ -2311,8 +2315,8 @@
         "description": "Les rappels, les tâches vieillissantes et les tâches bloquées apparaissent ici. Ouvrez la cloche pour les consulter."
       },
       "next-task": {
-        "title": "Votre prochaine tâche",
-        "description": "P3FO suggère quoi faire ensuite selon la priorité, l'énergie et l'ancienneté. Démarrez-la depuis ici."
+        "title": "Votre prochaine tâche — et pourquoi P3FO demande votre humeur",
+        "description": "Cette carte propose une seule action à la fois. Après une pause, elle demande d'abord comment vous vous sentez : vert conserve la tâche prévue, orange propose plus facile, rouge montre le plus petit pas possible. Elle ne vous bloque jamais : elle adapte la recommandation à votre capacité pour que vous puissiez démarrer sans devoir vous sentir prêt. C'est ainsi que P3FO allège la charge."
       },
       "task-card": {
         "title": "Une tâche",

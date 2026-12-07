@@ -179,6 +179,16 @@ export const TourProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const steps = buildTourSteps({
         translate: (key) => translateRef.current(key),
         isVisible,
+        onActionStart: (action) => {
+          if (action === 'show-umbrella') {
+            window.dispatchEvent(new CustomEvent('p3fo:tour-umbrella', { detail: { open: true } }));
+          }
+        },
+        onActionEnd: (action) => {
+          if (action === 'show-umbrella') {
+            window.dispatchEvent(new CustomEvent('p3fo:tour-umbrella', { detail: { open: false } }));
+          }
+        },
       });
 
       const instance = driver({

@@ -2296,11 +2296,15 @@
     "steps": {
       "welcome": {
         "title": "Willkommen bei P3FO",
-        "description": "Diese kurze Tour zeigt Ihnen, wo alles zu finden ist. Klicken Sie auf Weiter oder schließen Sie sie jederzeit — Sie können sie in den Einstellungen erneut starten."
+        "description": "Diese kurze Tour zeigt Ihnen, wo alles zu finden ist, wie P3FO Sie unterstützt und wie Sie sich durch seine vier Gesichter bewegen. Klicken Sie auf Weiter oder schließen Sie sie jederzeit — Sie können sie in den Einstellungen erneut starten."
       },
       "navigation": {
         "title": "Ansichten wechseln",
         "description": "Wechseln Sie zwischen Fokus-Board, Projekten, Plan, Feiern und mehr. Die Pillen zeigen Ihnen, wo Sie sich befinden."
+      },
+      "umbrella": {
+        "title": "Der Schirm: Dream → Plan → Action → Celebration",
+        "description": "P3FO ist um die vier Gesichter des Dragon Dreaming herum aufgebaut: Dream (Vision), Plan (Struktur), Action (Handeln) und Celebration (Lernen). Öffnen Sie den Schirm von überall mit Strg+K (Cmd+K auf dem Mac) oder mit einem Drei-Finger-Tipp auf Touch-Geräten und wählen Sie dann das Gesicht, das Sie brauchen."
       },
       "quick-timer": {
         "title": "Fokus-Timer",
@@ -2311,8 +2315,8 @@
         "description": "Erinnerungen, alternde Aufgaben und blockierte Arbeit erscheinen hier. Öffnen Sie die Glocke, um sie zu prüfen."
       },
       "next-task": {
-        "title": "Ihre nächste Aufgabe",
-        "description": "P3FO schlägt anhand von Priorität, Energie und Alter vor, was als Nächstes zu tun ist. Starten Sie sie hier."
+        "title": "Ihre nächste Aufgabe — und warum P3FO nach der Stimmung fragt",
+        "description": "Diese Karte schlägt jeweils eine Aktion vor. Nach einer Pause fragt sie zuerst, wie Sie sich fühlen: Grün behält die nächste Aufgabe bei, Orange bietet etwas Leichteres an, Rot zeigt den kleinstmöglichen Schritt. Sie blockiert Sie nie, sondern passt die Empfehlung an Ihre Kapazität an — damit Sie starten können, ohne sich bereit fühlen zu müssen. So entlastet P3FO."
       },
       "task-card": {
         "title": "Eine Aufgabe",

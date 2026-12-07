@@ -83,6 +83,10 @@ const Index: React.FC = () => {
 
   // Umbrella overlay open state
   const [umbrellaOpen, setUmbrellaOpen] = useState(false);
+  // The product tour opens the umbrella to demonstrate it; in that case the
+  // overlay is shown above the tour dimmer and must not steal keyboard focus
+  // from the tour popover.
+  const [tourUmbrella, setTourUmbrella] = useState(false);
 
   // Example-data onboarding modal: show only when the user has not completed
   // onboarding and the workspace holds no data at all (no tasks, no other
@@ -173,6 +177,19 @@ const Index: React.FC = () => {
 
   const toggleUmbrella = useCallback(() => {
     setUmbrellaOpen(prev => !prev);
+  }, []);
+
+  // The product tour opens the umbrella for its "umbrella" step so the user
+  // sees the real navigation overlay instead of only reading about it.
+  React.useEffect(() => {
+    const onTourUmbrella = (event: Event) => {
+      const detail = (event as CustomEvent<{ open?: boolean }>).detail;
+      const open = Boolean(detail?.open);
+      setTourUmbrella(open);
+      setUmbrellaOpen(open);
+    };
+    window.addEventListener('p3fo:tour-umbrella', onTourUmbrella as EventListener);
+    return () => window.removeEventListener('p3fo:tour-umbrella', onTourUmbrella as EventListener);
   }, []);
 
   React.useEffect(() => {
@@ -377,7 +394,21 @@ const Index: React.FC = () => {
         )}
       </main>
 
-      <UmbrellaNavigation open={umbrellaOpen} onClose={() => setUmbrellaOpen(false)} onFocusOnTask={handleFocusOnTask} />
+      {/* Invisible anchor used by the product tour to frame the umbrella
+          overlay; it mirrors the circular menu's position even while closed. */}
+      <div
+        data-tour="umbrella-anchor"
+        aria-hidden="true"
+        style={{ top: 'calc(50% + 1.875rem)' }}
+        className="pointer-events-none fixed left-1/2 h-96 w-96 -translate-x-1/2 -translate-y-1/2"
+      />
+      <UmbrellaNavigation
+        open={umbrellaOpen}
+        onClose={() => setUmbrellaOpen(false)}
+        onFocusOnTask={handleFocusOnTask}
+        autoFocusSearch={!tourUmbrella}
+        elevatedForTour={tourUmbrella}
+      />
       <ExampleDataModal open={exampleModalOpen} onOpenChange={setExampleModalOpen} />
       <ConfirmModalHost />
     </div>
