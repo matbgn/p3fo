@@ -57,6 +57,8 @@ type VotingPhase = 'IDLE' | 'VOTING' | 'REVEALED';
 
 import { MJ_SCALE, votingModeLabel, mjGradeLabel } from './planView/constants';
 import { BoardOptions, BoardTypeConfig } from './planView/BoardOptions';
+import { BoardHistoryButton } from './boardSnapshot/BoardHistoryDialog';
+import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
 
 const FERTILIZATION_COLUMN_IDS = ['facts', 'satisfactions', 'discomfort', 'levers', 'priorities'];
 
@@ -241,7 +243,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     // Linking mode state
     const [linkingCardId, setLinkingCardId] = useState<string | null>(null);
-
+    const [restartDialogOpen, setRestartDialogOpen] = useState(false);
     // Sort state for each column
     const [columnSortOrder, setColumnSortOrder] = useState<Record<string, 'none' | 'asc' | 'desc'>>({});
 
@@ -533,7 +535,6 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const restartSession = async () => {
         if (!boardState) return;
-        if (!confirm('Are you sure you want to restart the session? This will clear all cards.')) return;
         const newState: FertilizationBoardEntity = {
             ...boardState,
             isSessionActive: false,
@@ -568,6 +569,14 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     };
 
     const isModerator = boardState?.moderatorId === currentUserId;
+    const currentUserLabel = userSettings?.username?.trim() || currentUserId;
+
+    const handleRestoreBoard = useCallback(async (next: FertilizationBoardEntity) => {
+        setSelectedCardIds([]);
+        setLinkingCardId(null);
+        setActiveColumnId(null);
+        await saveBoard(next);
+    }, [saveBoard]);
 
     const boardConfig: BoardTypeConfig = {
         type: 'fertilization',
@@ -1272,7 +1281,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                     {boardState.hiddenEdition ? <EyeOff className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                                     {boardState.hiddenEdition ? t('fertilization.hiddenMode') : t('fertilization.visibleMode')}
                                 </Button>
-                                <Button variant="destructive" size="sm" onClick={restartSession}>
+                                <Button variant="destructive" size="sm" onClick={() => setRestartDialogOpen(true)}>
                                     <RotateCcw className="mr-2 h-4 w-4" /> {t('fertilization.restartSession')}
                                 </Button>
                                 <Button variant="outline" size="sm" onClick={() => saveBoard({ ...boardState, areCursorsVisible: !boardState.areCursorsVisible })}>
@@ -1306,6 +1315,24 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             onToggleOfflineVotesPanel={(show) => saveBoard({ ...boardState, showOfflineVotesPanel: show })}
                             boardConfig={boardConfig}
                             isModerator={!!isModerator}
+                        />
+
+                        <BoardHistoryButton
+                            boardType="fertilization"
+                            currentBoard={boardState}
+                            isModerator={!!isModerator}
+                            currentUserId={currentUserId}
+                            currentUserLabel={currentUserLabel}
+                            onRestore={handleRestoreBoard}
+                        />
+                        <RestartSessionDialog
+                            open={restartDialogOpen}
+                            onOpenChange={setRestartDialogOpen}
+                            boardType="fertilization"
+                            currentBoard={boardState}
+                            currentUserId={currentUserId}
+                            currentUserLabel={currentUserLabel}
+                            onRestart={restartSession}
                         />
 
                         {!isModerator && boardState.isSessionActive && (

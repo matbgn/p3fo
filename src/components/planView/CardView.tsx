@@ -56,6 +56,7 @@ import {
 } from 'lucide-react';
 import { MJ_SCALE } from './constants';
 import { shouldShowGroupHere } from '@/lib/board-groups';
+import { isCardHiddenFromViewer } from '@/lib/board-snapshots';
 import { UserWithTrigram } from '@/context/UsersContext';
 
 export interface CardViewProps {
@@ -166,7 +167,7 @@ export const CardView: React.FC<CardViewProps> = ({
 
     const offlineVoterCount = Object.keys(card.offlineVotes || {}).length;
 
-    const isHiddenFromUser = hiddenEdition && !card.isRevealed && (card.authorId === null || card.authorId !== currentUserId);
+    const isHiddenFromUser = isCardHiddenFromViewer(hiddenEdition, card, currentUserId);
     const isLinkingSource = linkingCardId === card.id;
     const hasLinkedCards = (card.linkedCardIds?.length || 0) > 0;
 

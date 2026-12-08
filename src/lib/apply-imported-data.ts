@@ -20,8 +20,10 @@ import { useReminderStore } from '@/hooks/useReminders';
 import { tasksToEntities, convertEntitiesToTasks } from '@/lib/task-conversions';
 import type { Task } from '@/hooks/useTasks';
 import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonomy';
+import { migrateOfflineVotes } from '@/lib/board-migrations';
+import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export { CURRENT_SCHEMA_VERSION };
 
 export function extractImportErrorMessage(
   error: unknown,
@@ -69,18 +71,6 @@ export interface ImportedUserSettings {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyBoard = Record<string, any>;
-
-function migrateOfflineVotes(cards: AnyBoard['cards']): AnyBoard['cards'] {
-  return (cards || []).map((c: { offlineVotes?: number | Record<string, number>; [key: string]: unknown }) => ({
-    ...c,
-    offlineVotes:
-      typeof c.offlineVotes === 'number'
-        ? c.offlineVotes > 0
-          ? { offline_1: c.offlineVotes }
-          : {}
-        : c.offlineVotes || {},
-  }));
-}
 
 interface SyncFertilizationArgs {
   board: AnyBoard;
@@ -308,6 +298,29 @@ export async function applyImportedData(
     const migratedBoard = { ...board, cards: migratedCards };
     await adapter.updateDreamBoardState(migratedBoard);
     await syncDreamToYjs({ board });
+  }
+
+  // ---- Board snapshot history (optional; absent keys are left untouched) ----
+  if (importedData.boardSnapshots && typeof importedData.boardSnapshots === 'object') {
+    const snapshotData = importedData.boardSnapshots as {
+      dream?: unknown;
+      fertilization?: unknown;
+    };
+    for (const boardType of ['dream', 'fertilization'] as const) {
+      if (!(boardType in snapshotData)) continue;
+      const list = snapshotData[boardType];
+      if (!Array.isArray(list)) continue;
+      const valid = list.filter(
+        snapshot =>
+          snapshot &&
+          typeof snapshot === 'object' &&
+          (snapshot as { boardType?: unknown }).boardType === boardType,
+      );
+      await adapter.importBoardSnapshots(
+        boardType,
+        valid as Parameters<typeof adapter.importBoardSnapshots>[1],
+      );
+    }
   }
 
   // ---- Salary board ----

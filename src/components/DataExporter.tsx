@@ -9,7 +9,7 @@ import { convertEntitiesToTasks } from '@/lib/task-conversions';
 import { getAllTemplates } from '@/lib/task-templates';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/apply-imported-data';
 import { areRankingResultsVisible, isVoteAnonymous, pokerResponseValueIsHidden, redactRankingSubmissionForBackup } from '@/lib/vote-ranking';
-import { VoteEntity, VoteResponseEntity, VoteLoop, VoteModerator, VoteRankingSubmission } from '@/lib/persistence-types';
+import { VoteEntity, VoteResponseEntity, VoteLoop, VoteModerator, VoteRankingSubmission, BoardSnapshot, BoardSnapshotType } from '@/lib/persistence-types';
 
 const DataExporter: React.FC = () => {
   const { t } = useTranslation();
@@ -179,6 +179,56 @@ const DataExporter: React.FC = () => {
       // Fetch task templates (workspace + user scopes, localStorage-backed)
       const taskTemplates = getAllTemplates();
 
+      // Fetch board snapshot history for both board types. A snapshot that
+      // cannot be read is skipped with a warning instead of aborting the whole
+      // export. When a board's history is only partially read, omit that board
+      // type from the backup entirely: restore replaces a board's whole snapshot
+      // history, so including a partial list would delete the snapshots that
+      // failed to export (same class as `incompleteRankingVoteIds`). An absent
+      // key leaves the stored history untouched on restore.
+      const snapshotExportWarnings: string[] = [];
+      const loadSnapshots = async (
+        boardType: BoardSnapshotType,
+      ): Promise<{ snapshots: BoardSnapshot[]; complete: boolean }> => {
+        let summaries;
+        try {
+          summaries = await adapter.listBoardSnapshots(boardType);
+        } catch (error) {
+          snapshotExportWarnings.push(`${boardType}: ${error instanceof Error ? error.message : String(error)}`);
+          return { snapshots: [], complete: false };
+        }
+        const loaded = await Promise.all(
+          summaries.map(async summary => {
+            try {
+              return await adapter.getBoardSnapshot(summary.id);
+            } catch (error) {
+              snapshotExportWarnings.push(
+                `${boardType}/${summary.id}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+              return null;
+            }
+          }),
+        );
+        const snapshots = loaded.filter((snapshot): snapshot is BoardSnapshot => snapshot !== null);
+        return { snapshots, complete: snapshots.length === loaded.length };
+      };
+
+      const [dreamSnapshots, fertilizationSnapshots] = await Promise.all([
+        loadSnapshots('dream'),
+        loadSnapshots('fertilization'),
+      ]);
+      const boardSnapshots: { dream?: BoardSnapshot[]; fertilization?: BoardSnapshot[] } = {};
+      if (dreamSnapshots.complete) boardSnapshots.dream = dreamSnapshots.snapshots;
+      if (fertilizationSnapshots.complete) {
+        boardSnapshots.fertilization = fertilizationSnapshots.snapshots;
+      }
+
+      if (snapshotExportWarnings.length > 0) {
+        alert(
+          `Warning: ${snapshotExportWarnings.length} board snapshot(s) could not be exported. Restore will leave the affected board's stored snapshot history untouched rather than deleting snapshots that are missing from this backup.\n${snapshotExportWarnings.join('\n')}`,
+        );
+      }
+
       const exportData = {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         tasks: allTasks,
@@ -204,6 +254,7 @@ salaryBoard: salaryBoardState,
         voteModerators: allVoteModerators,
         pomodoroSessions: allPomodoroSessions,
         taskTemplates,
+        boardSnapshots,
       };
 
       const data = JSON.stringify(exportData, null, 2);

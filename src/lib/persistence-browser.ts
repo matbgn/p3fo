@@ -1,4 +1,13 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession } from './persistence-types';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from './persistence-types';
+import {
+  BoardSnapshotNotFoundError,
+  MAX_SNAPSHOT_TITLE_LENGTH,
+  MAX_SNAPSHOT_TOTAL_BYTES,
+  MAX_SNAPSHOTS_PER_BOARD,
+  nextSnapshotCreatedAt,
+  snapshotRowToSummary,
+  withSnapshotMetrics,
+} from './board-snapshots';
 import type { SprintStateEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
 import {
   applyClose,
@@ -34,9 +43,127 @@ const VOTE_RANKING_SUBMISSIONS_STORAGE_KEY = 'p3fo_vote_ranking_submissions_v1';
 const VOTE_LOOPS_STORAGE_KEY = 'p3fo_vote_loops_v1';
 const VOTE_MODERATORS_STORAGE_KEY = 'p3fo_vote_moderators_v1';
 const POMODORO_SESSIONS_STORAGE_KEY = 'p3fo_pomodoro_sessions_v1';
+const BOARD_SNAPSHOTS_STORAGE_KEY = 'boardSnapshots';
 const NOTIFIED_KEYS_STORAGE_KEY = 'p3fo_notified_keys_v1';
 
 export { NOTIFIED_KEYS_STORAGE_KEY };
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: string; code?: number };
+  return (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    candidate.code === 22 ||
+    candidate.code === 1014
+  );
+}
+
+function sortSnapshotsNewestFirst<T extends { createdAt: string; id: string }>(list: T[]): T[] {
+  return [...list].sort((a, b) => {
+    const byCreated = b.createdAt.localeCompare(a.createdAt);
+    if (byCreated !== 0) return byCreated;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+function toSnapshotSummary(snapshot: BoardSnapshot): BoardSnapshotSummary {
+  // Delegate to the shared projection so the browser and server adapters
+  // cannot drift on the summary shape.
+  return snapshotRowToSummary(snapshot as unknown as Record<string, unknown>);
+}
+
+/**
+ * Keep at most `MAX_SNAPSHOTS_PER_BOARD` snapshots per board type, newest
+ * first, without touching the browser byte budget.
+ */
+function capSnapshotsPerBoard(list: BoardSnapshot[]): BoardSnapshot[] {
+  const sorted = sortSnapshotsNewestFirst(list);
+  const perBoardCount = new Map<BoardSnapshotType, number>();
+  const kept: BoardSnapshot[] = [];
+  for (const snapshot of sorted) {
+    const count = perBoardCount.get(snapshot.boardType) ?? 0;
+    if (count >= MAX_SNAPSHOTS_PER_BOARD) continue;
+    perBoardCount.set(snapshot.boardType, count + 1);
+    kept.push(snapshot);
+  }
+  return kept;
+}
+
+/**
+ * Enforce the per-board count cap and the browser byte budget, keeping the
+ * newest snapshots and pruning the oldest first.
+ */
+function pruneSnapshots(list: BoardSnapshot[]): BoardSnapshot[] {
+  const kept = capSnapshotsPerBoard(list);
+  let totalBytes = kept.reduce((sum, snapshot) => sum + snapshot.sizeBytes, 0);
+  while (totalBytes > MAX_SNAPSHOT_TOTAL_BYTES && kept.length > 0) {
+    const removed = kept.pop();
+    if (!removed) break;
+    totalBytes -= removed.sizeBytes;
+  }
+  return kept;
+}
+
+function readSnapshotsFromStorage(): BoardSnapshot[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const stored = localStorage.getItem(BOARD_SNAPSHOTS_STORAGE_KEY);
+    if (!stored) return [];
+    const parsed = JSON.parse(stored);
+    return Array.isArray(parsed) ? (parsed as BoardSnapshot[]) : [];
+  } catch (error) {
+    console.error('Error reading board snapshots from localStorage:', error);
+    return [];
+  }
+}
+
+/**
+ * Write snapshots, pruning the oldest and retrying once when the browser
+ * quota is exceeded.
+ */
+function writeSnapshotsToStorage(snapshots: BoardSnapshot[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(BOARD_SNAPSHOTS_STORAGE_KEY, JSON.stringify(snapshots));
+    return;
+  } catch (error) {
+    if (!isQuotaExceededError(error)) {
+      throw error;
+    }
+  }
+  // Retry once after pruning the oldest snapshot. With a single snapshot there
+  // is nothing cheaper to write, so retry the same payload to surface the quota
+  // error instead of silently dropping the new snapshot.
+  const reduced = snapshots.length > 1 ? snapshots.slice(0, -1) : snapshots;
+  try {
+    localStorage.setItem(BOARD_SNAPSHOTS_STORAGE_KEY, JSON.stringify(reduced));
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      throw new Error('Unable to store board snapshot: browser storage is full.');
+    }
+    throw error;
+  }
+}
+
+function normalizeSnapshotTitle(title: string): string {
+  const trimmed = (title || '').trim();
+  if (trimmed.length === 0) {
+    throw new Error('Snapshot title cannot be empty.');
+  }
+  if (trimmed.length > MAX_SNAPSHOT_TITLE_LENGTH) {
+    throw new Error(`Snapshot title must be at most ${MAX_SNAPSHOT_TITLE_LENGTH} characters.`);
+  }
+  return trimmed;
+}
+
+function newSnapshotId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `snap_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 
 // Default values
 const DEFAULT_USER_SETTINGS: UserSettingsEntity = {
@@ -599,6 +726,108 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
   }
 
+  // Board snapshots
+  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+    return sortSnapshotsNewestFirst(
+      readSnapshotsFromStorage().filter(snapshot => snapshot.boardType === boardType),
+    ).map(toSnapshotSummary);
+  }
+
+  async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
+    return readSnapshotsFromStorage().find(snapshot => snapshot.id === id) ?? null;
+  }
+
+  async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
+    const title = normalizeSnapshotTitle(input.title);
+    const existing = readSnapshotsFromStorage();
+    // Keep createdAt strictly increasing so rapid consecutive saves still sort
+    // newest-first and the new snapshot is never pruned as a same-millisecond
+    // tie-break loser.
+    const latestCreatedAt = existing.reduce(
+      (latest, snapshot) =>
+        snapshot.boardType === input.boardType
+          ? Math.max(latest, Date.parse(snapshot.createdAt) || 0)
+          : latest,
+      0,
+    );
+    const createdAt = nextSnapshotCreatedAt(latestCreatedAt);
+    const snapshot = withSnapshotMetrics({
+      id: newSnapshotId(),
+      boardType: input.boardType,
+      title,
+      createdAt,
+      createdBy: input.createdBy,
+      createdByLabel: input.createdByLabel,
+      trigger: input.trigger,
+      schemaVersion: input.schemaVersion,
+      content: input.content,
+    } as BoardSnapshot);
+    if (snapshot.sizeBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+      throw new Error('Board snapshot is too large to store in the browser.');
+    }
+
+    const next = pruneSnapshots([...existing, snapshot]);
+    writeSnapshotsToStorage(next);
+    return toSnapshotSummary(snapshot);
+  }
+
+  async renameBoardSnapshot(id: string, title: string): Promise<void> {
+    const normalized = normalizeSnapshotTitle(title);
+    const snapshots = readSnapshotsFromStorage();
+    const index = snapshots.findIndex(snapshot => snapshot.id === id);
+    if (index === -1) {
+      throw new BoardSnapshotNotFoundError();
+    }
+    snapshots[index] = { ...snapshots[index], title: normalized };
+    writeSnapshotsToStorage(snapshots);
+  }
+
+  async deleteBoardSnapshot(id: string): Promise<void> {
+    const snapshots = readSnapshotsFromStorage();
+    const next = snapshots.filter(snapshot => snapshot.id !== id);
+    if (next.length === snapshots.length) {
+      throw new BoardSnapshotNotFoundError();
+    }
+    writeSnapshotsToStorage(next);
+  }
+
+  async importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+  ): Promise<void> {
+    const incoming: BoardSnapshot[] = [];
+    for (const snapshot of snapshots) {
+      if (snapshot.boardType !== boardType) continue;
+      const measured = withSnapshotMetrics({
+        ...snapshot,
+        title: normalizeSnapshotTitle(snapshot.title),
+      } as BoardSnapshot);
+      // Reject an oversized snapshot up front. Pruning would otherwise drop it
+      // (and possibly every other imported snapshot) while the import still
+      // resolved successfully, silently deleting restored history.
+      if (measured.sizeBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+        throw new Error('Board snapshot is too large to store in the browser.');
+      }
+      incoming.push(measured);
+    }
+    const remaining = readSnapshotsFromStorage().filter(
+      snapshot => snapshot.boardType !== boardType,
+    );
+    // Only the imported board's history is replaced, matching the server
+    // adapter. Enforce the per-board count cap (newest win, like the server)
+    // but never let the global byte budget silently prune imported or
+    // other-board snapshots: import must not resolve while dropping restored
+    // history, so fail loudly when the combined size cannot be stored.
+    const capped = capSnapshotsPerBoard([...remaining, ...incoming]);
+    const totalBytes = capped.reduce((sum, snapshot) => sum + snapshot.sizeBytes, 0);
+    if (totalBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+      throw new Error(
+        'Board snapshot import exceeds the browser storage budget; reduce the backup size and retry.',
+      );
+    }
+    writeSnapshotsToStorage(capped);
+  }
+
   async getSalaryBoardState(): Promise<SalaryBoardEntity | null> {
     if (typeof window === 'undefined') {
       return null;
@@ -947,6 +1176,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       localStorage.removeItem(APP_SETTINGS_STORAGE_KEY);
       localStorage.removeItem(FERTILIZATION_BOARD_STORAGE_KEY);
       localStorage.removeItem(DREAM_BOARD_STORAGE_KEY);
+      localStorage.removeItem(BOARD_SNAPSHOTS_STORAGE_KEY);
       localStorage.removeItem(SALARY_BOARD_STORAGE_KEY);
       localStorage.removeItem(SPRINT_STATE_STORAGE_KEY);
       localStorage.removeItem(SPRINT_WELLBEING_STORAGE_KEY);

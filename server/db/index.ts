@@ -1,5 +1,5 @@
 // Database client interface and factory
-import { TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, CircleEntity, ReminderEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession } from '../../src/lib/persistence-types.js';
+import { TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, CircleEntity, ReminderEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from '../../src/lib/persistence-types.js';
 import type { VoteRankingBallot } from '../../src/lib/persistence-types.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
@@ -205,6 +205,14 @@ export interface DbClient {
   // Salary Board
   getSalaryBoardState(): Promise<SalaryBoardEntity | null>;
   updateSalaryBoardState(state: SalaryBoardEntity): Promise<void>;
+
+  // Board snapshots (content history for the Dream and Fertilization boards)
+  listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]>;
+  getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
+  createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
+  renameBoardSnapshot(id: string, title: string): Promise<void>;
+  deleteBoardSnapshot(id: string): Promise<void>;
+  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
 
   // Sprint ceremony
   getSprintState(): Promise<SprintStateEntity | null>;

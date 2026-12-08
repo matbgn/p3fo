@@ -270,6 +270,15 @@ export interface PersistenceAdapter {
   getDreamBoardState(): Promise<DreamBoardEntity | null>;
   updateDreamBoardState(state: DreamBoardEntity): Promise<void>;
 
+  // Board snapshots (content history for the Dream and Fertilization boards)
+  listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]>;
+  getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
+  createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
+  renameBoardSnapshot(id: string, title: string): Promise<void>;
+  deleteBoardSnapshot(id: string): Promise<void>;
+  /** Backup restore: replaces one board type, preserving provided ids/timestamps. */
+  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+
   // Salary Board (transparent salary system)
   getSalaryBoardState(): Promise<SalaryBoardEntity | null>;
   updateSalaryBoardState(state: SalaryBoardEntity): Promise<void>;
@@ -819,6 +828,67 @@ export interface DreamBoardEntity {
   showAllLinks?: boolean;
   mjLabels?: Record<number, string>;
   showOfflineVotesPanel?: boolean;
+}
+
+export type BoardSnapshotType = 'dream' | 'fertilization';
+export type BoardSnapshotTrigger = 'manual' | 'before-restart' | 'before-restore';
+
+export interface DreamSnapshotContent {
+  columns: DreamColumn[];
+  cards: DreamCard[];
+  groups: CardGroup[];
+  hiddenEdition: boolean;
+  votingMode: VotingMode;
+  votingPhase: VotingPhase;
+  maxPointsPerUser?: number;
+  isTimelineExpanded: boolean;
+  timeSortDirection: 'nearest' | 'farthest';
+  showAllLinks?: boolean;
+  showOfflineVotesPanel?: boolean;
+  mjLabels?: Record<number, string>;
+}
+
+export interface FertilizationSnapshotContent {
+  columns: FertilizationColumn[];
+  cards: FertilizationCard[];
+  groups: CardGroup[];
+  hiddenEdition: boolean;
+  votingMode: VotingMode;
+  votingPhase: VotingPhase;
+  maxPointsPerUser?: number;
+  showAllLinks?: boolean;
+  showOfflineVotesPanel?: boolean;
+  mjLabels?: Record<number, string>;
+}
+
+export interface BoardSnapshotSummary {
+  id: string;
+  boardType: BoardSnapshotType;
+  title: string;
+  /** ISO timestamp; server-assigned in server mode. Authoritative for ordering. */
+  createdAt: string;
+  /** Informational only; never used for authorization. */
+  createdBy: string | null;
+  createdByLabel: string | null;
+  trigger: BoardSnapshotTrigger;
+  schemaVersion: number;
+  cardCount: number;
+  groupCount: number;
+  sizeBytes: number;
+}
+
+export type BoardSnapshot =
+  | (BoardSnapshotSummary & { boardType: 'dream'; content: DreamSnapshotContent })
+  | (BoardSnapshotSummary & { boardType: 'fertilization'; content: FertilizationSnapshotContent });
+
+export interface CreateBoardSnapshotInput {
+  boardType: BoardSnapshotType;
+  title: string;
+  createdBy: string | null;
+  createdByLabel: string | null;
+  trigger: BoardSnapshotTrigger;
+  schemaVersion: number;
+  content: DreamSnapshotContent | FertilizationSnapshotContent;
 }
 
 // Salary System (transparent salary calculator)

@@ -7,7 +7,13 @@ import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
-import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult } from '../src/lib/persistence-types.js';
+import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput } from '../src/lib/persistence-types.js';
+import { CURRENT_SCHEMA_VERSION } from '../src/lib/schema-version.js';
+import {
+  BoardSnapshotNotFoundError,
+  MAX_SNAPSHOT_PAYLOAD_BYTES,
+  MAX_SNAPSHOT_TITLE_LENGTH,
+} from '../src/lib/board-snapshots.js';
 import type { SprintStateEntity } from '../src/lib/sprint-types.js';
 import {
   hasPrivateAttendeeFields,
@@ -1237,6 +1243,156 @@ app.put('/api/salary-board', async (req: Request, res: Response) => {
     console.error('Error updating salary board state:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to update salary board state', details: message });
+  }
+});
+
+// Board snapshot history (Dream + Fertilization boards)
+const boardSnapshotTypeSchema = z.enum(['dream', 'fertilization']);
+const boardSnapshotTriggerSchema = z.enum(['manual', 'before-restart', 'before-restore']);
+const boardSnapshotContentSchema = z
+  .object({
+    columns: z.array(z.unknown()),
+    cards: z.array(z.unknown()),
+    groups: z.array(z.unknown()),
+  })
+  .passthrough();
+const boardSnapshotTitleSchema = z.string().trim().min(1).max(MAX_SNAPSHOT_TITLE_LENGTH);
+
+const createBoardSnapshotSchema = z.object({
+  boardType: boardSnapshotTypeSchema,
+  title: boardSnapshotTitleSchema,
+  createdBy: z.string().nullable().optional(),
+  createdByLabel: z.string().nullable().optional(),
+  trigger: boardSnapshotTriggerSchema,
+  schemaVersion: z.number().int().nonnegative().max(CURRENT_SCHEMA_VERSION),
+  content: boardSnapshotContentSchema,
+});
+
+const importBoardSnapshotSchema = z.object({
+  id: z.string().min(1),
+  boardType: boardSnapshotTypeSchema,
+  title: boardSnapshotTitleSchema,
+  createdAt: z.string().min(1),
+  createdBy: z.string().nullable().optional(),
+  createdByLabel: z.string().nullable().optional(),
+  trigger: boardSnapshotTriggerSchema,
+  schemaVersion: z.number().int().nonnegative().max(CURRENT_SCHEMA_VERSION),
+  content: boardSnapshotContentSchema,
+  cardCount: z.number().optional(),
+  groupCount: z.number().optional(),
+  sizeBytes: z.number().optional(),
+});
+
+const importBoardSnapshotsSchema = z.object({
+  boardType: boardSnapshotTypeSchema,
+  snapshots: z.array(importBoardSnapshotSchema).max(1000),
+});
+
+app.get('/api/board-snapshots', async (req: Request, res: Response) => {
+  const parsed = boardSnapshotTypeSchema.safeParse(req.query.boardType);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid boardType' });
+  }
+  try {
+    const data = await db.listBoardSnapshots(parsed.data);
+    res.json({ data });
+  } catch (error: unknown) {
+    console.error('Error listing board snapshots:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to list board snapshots', details: message });
+  }
+});
+
+app.post('/api/board-snapshots/import', async (req: Request, res: Response) => {
+  const parsed = importBoardSnapshotsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid snapshot import payload' });
+  }
+  if (parsed.data.snapshots.some(snapshot => snapshot.boardType !== parsed.data.boardType)) {
+    return res.status(400).json({ error: 'Snapshot boardType mismatch' });
+  }
+  try {
+    await db.importBoardSnapshots(
+      parsed.data.boardType,
+      parsed.data.snapshots as unknown as BoardSnapshot[],
+    );
+    res.json({ success: true });
+  } catch (error: unknown) {
+    console.error('Error importing board snapshots:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to import board snapshots', details: message });
+  }
+});
+
+app.post('/api/board-snapshots', async (req: Request, res: Response) => {
+  const parsed = createBoardSnapshotSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid board snapshot payload' });
+  }
+  if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > MAX_SNAPSHOT_PAYLOAD_BYTES) {
+    return res.status(413).json({ error: 'Board snapshot payload too large' });
+  }
+  try {
+    const summary = await db.createBoardSnapshot({
+      boardType: parsed.data.boardType,
+      title: parsed.data.title,
+      createdBy: parsed.data.createdBy ?? null,
+      createdByLabel: parsed.data.createdByLabel ?? null,
+      trigger: parsed.data.trigger,
+      schemaVersion: parsed.data.schemaVersion,
+      content: parsed.data.content as unknown as CreateBoardSnapshotInput['content'],
+    });
+    res.status(201).json(summary);
+  } catch (error: unknown) {
+    console.error('Error creating board snapshot:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to create board snapshot', details: message });
+  }
+});
+
+app.get('/api/board-snapshots/:id', async (req: Request, res: Response) => {
+  try {
+    const snapshot = await db.getBoardSnapshot(req.params.id);
+    if (!snapshot) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
+    res.json(snapshot);
+  } catch (error: unknown) {
+    console.error('Error fetching board snapshot:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to fetch board snapshot', details: message });
+  }
+});
+
+app.patch('/api/board-snapshots/:id', async (req: Request, res: Response) => {
+  const parsed = z.object({ title: boardSnapshotTitleSchema }).safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid snapshot title' });
+  }
+  try {
+    await db.renameBoardSnapshot(req.params.id, parsed.data.title);
+    res.json({ success: true });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof BoardSnapshotNotFoundError) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
+    console.error('Error renaming board snapshot:', error);
+    res.status(500).json({ error: 'Failed to rename board snapshot', details: message });
+  }
+});
+
+app.delete('/api/board-snapshots/:id', async (req: Request, res: Response) => {
+  try {
+    await db.deleteBoardSnapshot(req.params.id);
+    res.status(204).send();
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof BoardSnapshotNotFoundError) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
+    console.error('Error deleting board snapshot:', error);
+    res.status(500).json({ error: 'Failed to delete board snapshot', details: message });
   }
 });
 

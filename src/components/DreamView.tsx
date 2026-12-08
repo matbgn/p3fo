@@ -61,6 +61,8 @@ type VotingPhase = 'IDLE' | 'VOTING' | 'REVEALED';
 
 import { MJ_SCALE, votingModeLabel, mjGradeLabel } from './planView/constants';
 import { BoardOptions, BoardTypeConfig } from './planView/BoardOptions';
+import { BoardHistoryButton } from './boardSnapshot/BoardHistoryDialog';
+import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
 
 // Default columns for Dream Board
 const DREAM_COLUMN_IDS = ['dreams', 'strengths', 'threats', 'levers', 'priorities'];
@@ -246,6 +248,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   // Linking State
   const [linkingCardId, setLinkingCardId] = useState<string | null>(null);
+  const [restartDialogOpen, setRestartDialogOpen] = useState(false);
 
   // Promotion State
   const [promoteDialogOpen, setPromoteDialogOpen] = useState(false);
@@ -592,6 +595,32 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   }, [persistence, syncBoardToYjs]);
 
   const isModerator = boardState?.moderatorId === currentUserId || boardState?.moderatorId === null;
+
+  const currentUserLabel = userSettings?.username?.trim() || currentUserId;
+
+  const handleRestoreBoard = useCallback(async (next: DreamBoardEntity) => {
+    setSelectedCardIds([]);
+    setLinkingCardId(null);
+    setActiveColumnId(null);
+    await saveBoard(next);
+  }, [saveBoard]);
+
+  const handleRestartSession = async () => {
+    if (!boardState) return;
+    const newState: DreamBoardEntity = {
+      ...boardState,
+      isSessionActive: false,
+      moderatorId: null,
+      cards: [],
+      groups: [],
+      columns: DEFAULT_DREAM_COLUMNS,
+      timer: null,
+      votingPhase: 'IDLE' as VotingPhase,
+      areCursorsVisible: true,
+    };
+    setSelectedCardIds([]);
+    await saveBoard(newState);
+  };
 
   const boardConfig: BoardTypeConfig = {
     type: 'dream',
@@ -1377,23 +1406,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     {boardState.hiddenEdition ? <EyeOff className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                     {boardState.hiddenEdition ? t('dream.hiddenMode') : t('dream.visibleMode')}
                   </Button>
-                  <Button variant="destructive" size="sm" onClick={() => {
-                    if (confirm(t('dream.restartSessionConfirm'))) {
-                      const newState = {
-                        ...boardState,
-                        isSessionActive: false,
-                        moderatorId: null,
-                        cards: [],
-                        groups: [],
-                        columns: DEFAULT_DREAM_COLUMNS,
-                        timer: null,
-                        votingPhase: 'IDLE' as VotingPhase,
-                        areCursorsVisible: true
-                      };
-                      setSelectedCardIds([]);
-                      saveBoard(newState);
-                    }
-                  }}>
+                  <Button variant="destructive" size="sm" onClick={() => setRestartDialogOpen(true)}>
                     <RotateCcw className="mr-2 h-4 w-4" /> {t('dream.restartSession')}
                   </Button>
                   <Button variant="outline" size="sm" onClick={() => {
@@ -1423,6 +1436,24 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                   />
                 </>
               )}
+
+              <BoardHistoryButton
+                boardType="dream"
+                currentBoard={boardState}
+                isModerator={!!isModerator}
+                currentUserId={currentUserId}
+                currentUserLabel={currentUserLabel}
+                onRestore={handleRestoreBoard}
+              />
+              <RestartSessionDialog
+                open={restartDialogOpen}
+                onOpenChange={setRestartDialogOpen}
+                boardType="dream"
+                currentBoard={boardState}
+                currentUserId={currentUserId}
+                currentUserLabel={currentUserLabel}
+                onRestart={handleRestartSession}
+              />
 
               {!isModerator && boardState.isSessionActive && (
                 <div className="flex items-center gap-2 border-l pl-4 ml-2">
