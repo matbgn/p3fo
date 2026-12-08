@@ -10,7 +10,7 @@
 
 import type { Task, TriageStatus, Category } from '@/hooks/useTasks';
 import type { TaskEntity } from './persistence-types';
-import { parseStoredRecurrence } from './recurrence/engine';
+import { parseStoredRecurrence, resolveSeriesAnchorDate } from './recurrence/engine';
 import { isTaskColor } from './planner/colors';
 import { normalizeDueTimestamp, resolveTaskDueFields } from './planner/dates';
 
@@ -31,6 +31,11 @@ export const convertEntitiesToTasks = (entities: TaskEntity[]): Task[] => {
         // clock instead of being flattened. Shared with useTasks so both load
         // paths cannot drift.
         const { dueDate, dueTime } = resolveTaskDueFields(entity);
+        const recurrence = parseStoredRecurrence(entity.recurrence);
+        // Repair an impossible series anchor so the series keeps expanding from
+        // a real date instead of vanishing; other rows keep their planned date
+        // untouched. Shared with useTasks so both load paths cannot drift.
+        const plannedDate = resolveSeriesAnchorDate(entity.plannedDate, entity.seriesId, recurrence);
         const task: Task = {
             id: entity.id,
             title: entity.title,
@@ -61,11 +66,11 @@ export const convertEntitiesToTasks = (entities: TaskEntity[]): Task[] => {
             updatedAt: entity.updatedAt ? new Date(entity.updatedAt).getTime() : undefined,
             linkedVoteIds: entity.linkedVoteIds || undefined,
             blockedSince: entity.blockedSince ? new Date(entity.blockedSince).getTime() : undefined,
-            plannedDate: entity.plannedDate ?? null,
+            plannedDate,
             plannedTime: entity.plannedTime ?? null,
             plannedPosition: entity.plannedPosition ?? null,
             color: isTaskColor(entity.color) ? entity.color : 'none',
-            recurrence: parseStoredRecurrence(entity.recurrence),
+            recurrence,
             seriesId: entity.seriesId ?? null,
             occurrenceDate: entity.occurrenceDate ?? null,
             deletedAt: entity.deletedAt ? new Date(entity.deletedAt).getTime() : undefined,

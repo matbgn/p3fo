@@ -1,5 +1,6 @@
 import React from "react";
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import {
     Dialog,
     DialogContent,
@@ -19,10 +20,9 @@ import {
     SelectTrigger,
     SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { Task, Category, TriageStatus } from "@/hooks/useTasks";
 import { UserSelector } from "./UserSelector";
-import { Play, Pause, Clock2, X, Plus, AlertTriangle, CircleDot, Flame, Crosshair } from "lucide-react";
+import { Play, Pause, Clock2, X, Plus, AlertTriangle, CircleDot, Flame, Crosshair, Repeat, Link2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CategorySelect } from "./CategorySelect";
 import { RoleSelect } from "./RoleSelect";
@@ -36,7 +36,9 @@ import { RepeatPicker } from "./planner/RepeatPicker";
 import { TaskColorPicker } from "./planner/TaskColorPicker";
 import { combineDateKeyAndTime, normalizeDueTime, toDateKey } from "@/lib/planner/dates";
 import { effectiveDueDate } from "@/lib/task-conversions";
+import { buildSeriesPatch } from "@/lib/recurrence/series-patch";
 import { useToday } from "@/hooks/useToday";
+import { copyTaskLink } from '@/lib/task-link';
 
 interface TaskEditModalProps {
     task: Task;
@@ -90,7 +92,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
     onDuplicate,
 }) => {
     const { t } = useTranslation();
-    const { updatePlannedDate, updatePlannedTime, updateColor, setRecurrence, createTask, toggleDone, updateTaskFields } = useTasks();
+    const { tasks: writableTasks, updatePlannedDate, updatePlannedTime, updateColor, setRecurrence, createTask, toggleDone, updateTaskFields } = useTasks({ includeRecurring: true });
 
     // Internal state to track which task is currently being edited
     // This allows "jumping" to other tasks without closing the modal
@@ -104,6 +106,24 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
     const [durationDraft, setDurationDraft] = React.useState(
         activeTask.durationInMinutes ? String(activeTask.durationInMinutes) : '',
     );
+
+    // Snapshot of the occurrence as it was when the editor opened. Changes are
+    // compared against this snapshot so the "apply to series" prompt only
+    // covers edits made in this session, not overrides set earlier.
+    const seriesBaselineRef = React.useRef<Task | null>(null);
+    const seriesBaselineIdRef = React.useRef<string | null>(null);
+    const [, bumpSeriesBaselineVersion] = React.useReducer((value: number) => value + 1, 0);
+
+    React.useEffect(() => {
+        if (!isOpen) {
+            seriesBaselineIdRef.current = null;
+            seriesBaselineRef.current = null;
+            return;
+        }
+        if (seriesBaselineIdRef.current === activeTask.id) return;
+        seriesBaselineIdRef.current = activeTask.id;
+        seriesBaselineRef.current = { ...activeTask };
+    }, [activeTask, isOpen]);
 
     // Reset active task when the prop task changes (e.g. if modal is reopened for a different task)
     React.useEffect(() => {
@@ -122,10 +142,78 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
         if (isOpen) setActiveTab(defaultTab);
     }, [defaultTab, isOpen, task.id]);
 
+    // Persist the locally edited title/comment to the active occurrence. Shared
+    // by save/close, apply-to-series, and keep-on-occurrence so every path uses
+    // one change-detection and write implementation.
+    const persistLocalEdits = async (edits: { title?: string; comment?: string }) => {
+        if (edits.title !== undefined && edits.title !== activeTask.title) {
+            await updateTitle(activeTask.id, edits.title);
+        }
+        if (edits.comment !== undefined && edits.comment !== (activeTask.comment || "")) {
+            await updateComment(activeTask.id, edits.comment);
+        }
+    };
+
+    // Move the baseline snapshot forward after the edits have been saved so the
+    // "apply to series" prompt reflects the new state instead of the values from
+    // when the editor opened.
+    const advanceSeriesBaseline = (edits: Partial<Task>) => {
+        seriesBaselineRef.current = { ...activeTask, ...edits };
+        bumpSeriesBaselineVersion();
+    };
+
     const handleSave = () => {
-        if (title !== activeTask.title) updateTitle(activeTask.id, title);
-        if (comment !== (activeTask.comment || "")) updateComment(activeTask.id, comment);
+        void persistLocalEdits({
+            title: title !== activeTask.title ? title : undefined,
+            comment: comment !== (activeTask.comment || "") ? comment : undefined,
+        });
         onClose();
+    };
+
+    // Only occurrences (they carry a seriesId) can offer "apply to series".
+    const seriesOccurrence = activeTask.seriesId ? activeTask : null;
+    // Resolve the template from the writable store: when a user filter is active
+    // the module store is a filtered subset, so a series it cannot update must
+    // not offer the prompt.
+    const seriesTemplate = activeTask.seriesId
+        ? writableTasks.find((candidate) => candidate.id === activeTask.seriesId) ?? null
+        : null;
+
+    const seriesBaseline = seriesBaselineRef.current;
+    const pendingSeriesPatch = seriesBaseline && seriesOccurrence && seriesTemplate
+        ? buildSeriesPatch(seriesOccurrence, seriesBaseline, { title, comment })
+        : {};
+    const hasPendingSeriesChange = Boolean(seriesTemplate) && Object.keys(pendingSeriesPatch).length > 0;
+
+    const handleApplyToSeries = async () => {
+        const seriesId = activeTask.seriesId;
+        if (!seriesId || Object.keys(pendingSeriesPatch).length === 0) return;
+
+        await persistLocalEdits({
+            title: pendingSeriesPatch.title,
+            comment: pendingSeriesPatch.comment,
+        });
+
+        const updatedSeries = await updateTaskFields(seriesId, pendingSeriesPatch);
+        if (!updatedSeries) {
+            toast.error(t('task.seriesChange.applyFailed'));
+            return;
+        }
+
+        // The occurrence and the template now agree on these values; advance the
+        // baseline only after the template write succeeds.
+        advanceSeriesBaseline(pendingSeriesPatch);
+        toast.success(t('task.seriesChange.applied'));
+    };
+
+    const handleKeepOnOccurrence = async () => {
+        // Persist the locally edited title/comment so "keep" survives closing
+        // with X/Cancel, matching the immediate persistence of "apply".
+        await persistLocalEdits({
+            title: pendingSeriesPatch.title,
+            comment: pendingSeriesPatch.comment,
+        });
+        advanceSeriesBaseline(pendingSeriesPatch);
     };
 
     const effectiveDue = effectiveDueDate(activeTask);
@@ -189,6 +277,24 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                 <Clock2 className="h-5 w-5 text-muted-foreground hover:text-primary" />
                             </Button>
 
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-8 w-8 p-0"
+                                type="button"
+                                title={t('task.copyLink')}
+                                aria-label={t('task.copyLink')}
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    void copyTaskLink(activeTask.id).then((copied) => {
+                                        if (copied) toast.success(t('task.linkCopied'));
+                                        else toast.error(t('task.linkCopyFailed'));
+                                    });
+                                }}
+                            >
+                                <Link2 className="h-5 w-5 text-muted-foreground hover:text-primary" />
+                            </Button>
+
                             <DialogClose asChild>
                                 <Button
                                     size="sm"
@@ -228,6 +334,26 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                     </Button>
                 </div>
 
+                {hasPendingSeriesChange && (
+                    <div className="mt-3 rounded-md border border-primary/40 bg-primary/5 p-3">
+                        <div className="flex items-start gap-2">
+                            <Repeat className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                            <div className="min-w-0 flex-1 space-y-1">
+                                <p className="text-sm font-medium">{t('task.seriesChange.title')}</p>
+                                <p className="text-xs text-muted-foreground">{t('task.seriesChange.description')}</p>
+                                <div className="flex flex-wrap gap-2 pt-1">
+                                    <Button size="sm" onClick={() => void handleApplyToSeries()}>
+                                        {t('task.seriesChange.apply')}
+                                    </Button>
+                                    <Button size="sm" variant="outline" onClick={() => void handleKeepOnOccurrence()}>
+                                        {t('task.seriesChange.keep')}
+                                    </Button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
                 {activeTab === 'card' && (
                     <div className="space-y-4 py-4 flex-1">
                         <CardScheduleFields
@@ -246,7 +372,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
 
                         {activeTask.seriesId ? (
                             <p className="text-xs text-muted-foreground">
-                                This occurrence belongs to a recurring series. Edit the series in the Recurring lane.
+                                {t('task.seriesOccurrenceHint')}
                             </p>
                         ) : !activeTask.parentId ? (
                             <RepeatPicker

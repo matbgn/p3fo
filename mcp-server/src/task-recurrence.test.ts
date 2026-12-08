@@ -23,6 +23,23 @@ describe('recurrence anchor validation', () => {
     );
   });
 
+  it('rejects a shape-valid but impossible until date', () => {
+    assert.match(
+      validateRecurrenceAnchor(
+        '2026-03-10',
+        '{"type":"daily","every":1,"until":"2026-02-30"}',
+      ) ?? '',
+      /real calendar date/,
+    );
+  });
+
+  it('rejects a shape-valid but impossible planned date', () => {
+    assert.match(
+      validateRecurrenceAnchor('2026-02-30', '{"type":"daily","every":1}') ?? '',
+      /plannedDate/,
+    );
+  });
+
   it('accepts a rule anchored on its planned date', () => {
     assert.equal(
       validateRecurrenceAnchor(

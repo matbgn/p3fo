@@ -18,7 +18,7 @@ import type { Recurrence } from "@/lib/recurrence/types";
 import { compareCarryOverOrder, isCarriedOver } from "@/lib/planner/carry-over";
 import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosition, positionBetween, positionForDrop } from "@/lib/planner/position";
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
-import { adjustSeriesForAnchorMove, dueDateForOccurrence, filterWorkflowTasks, occurrenceId, parseStoredRecurrence, uniqueTasksById } from "@/lib/recurrence/engine";
+import { adjustSeriesForAnchorMove, dueDateForOccurrence, filterWorkflowTasks, isOccurrenceDate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
 if (typeof crypto.randomUUID !== 'function') {
   crypto.randomUUID = function () {
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -127,6 +127,12 @@ const normalizeYjsTask = (raw: Task): Task => {
     dueTime: raw.dueTime,
   });
 
+  const recurrence = parseStoredRecurrence(raw.recurrence);
+  // Shared with convertEntitiesToTasks so a legacy series anchor is repaired
+  // identically on both load paths and keeps expanding instead of being hidden
+  // by read-side validation.
+  const plannedDate = resolveSeriesAnchorDate(raw.plannedDate, raw.seriesId, recurrence);
+
   return {
     ...raw,
     createdAt: toEpochMillis(raw.createdAt) ?? Date.now(),
@@ -141,7 +147,8 @@ const normalizeYjsTask = (raw: Task): Task => {
     blockedSince: toEpochMillis(raw.blockedSince),
     deletedAt: toEpochMillis(raw.deletedAt),
     color: isTaskColor(raw.color) ? raw.color : 'none',
-    recurrence: parseStoredRecurrence(raw.recurrence),
+    plannedDate,
+    recurrence,
     seriesId: raw.seriesId ?? null,
     occurrenceDate: raw.occurrenceDate ?? null,
     triageStatus,
@@ -2401,12 +2408,17 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     seriesId: string,
     date: string,
     overrides: Partial<Task> = {},
+    sourceTasks?: Task[],
   ): Promise<string | null> => {
-    const series = tasks.find((t) => t.id === seriesId);
+    // Callers that already resolved the series from a wider list (e.g. the
+    // full workspace behind a user-filtered module store) pass it here so the
+    // read and write use the same source of truth.
+    const source = sourceTasks ?? tasks;
+    const series = source.find((t) => t.id === seriesId);
     if (!series?.recurrence || !series.plannedDate) return null;
 
     const id = occurrenceId(seriesId, date);
-    const existing = tasks.find((t) => t.id === id);
+    const existing = source.find((t) => t.id === id);
 
     if (existing) {
       if (Object.keys(overrides).length > 0) {
@@ -2414,6 +2426,11 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
       }
       return id;
     }
+
+    // Occurrence ids can arrive from shared or stale links, so only materialise
+    // dates the series actually occurs on; otherwise a crafted date would
+    // persist a phantom occurrence for every workspace member.
+    if (!isOccurrenceDate(series, date)) return null;
 
     const now = Date.now();
     const occurrenceDueDate = dueDateForOccurrence(series, date);
@@ -2445,7 +2462,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     // batch. Cloning each descendant with its own full-store write was O(n·k)
     // and published a tasksChanged event per child.
     const childrenByParent = new Map<string, Task[]>();
-    for (const task of tasks) {
+    for (const task of source) {
       if (!task.parentId) continue;
       const siblings = childrenByParent.get(task.parentId);
       if (siblings) siblings.push(task);

@@ -5,7 +5,8 @@
  * same cross-field invariants so they cannot create a series that the planner
  * hides but never expands.
  */
-const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
+import { isRealDateKey } from './task-dates.js';
+
 const DAY_MS = 86_400_000;
 
 function parseDateKey(key: string): number {
@@ -57,15 +58,15 @@ export function adjustRecurrenceForAnchorMove(
 ): unknown {
   if (recurrence === undefined || recurrence === null) return recurrence;
   if (nextPlannedDate === null) return null;
-  if (typeof previousPlannedDate !== 'string' || !DATE_KEY.test(previousPlannedDate)) return recurrence;
-  if (typeof nextPlannedDate !== 'string' || !DATE_KEY.test(nextPlannedDate)) return recurrence;
+  if (typeof previousPlannedDate !== 'string' || !isRealDateKey(previousPlannedDate)) return recurrence;
+  if (typeof nextPlannedDate !== 'string' || !isRealDateKey(nextPlannedDate)) return recurrence;
 
   const parsed = parseRule(recurrence);
   if (!parsed) return recurrence;
 
   let adjusted = parsed;
   const until = parsed.until;
-  if (typeof until === 'string' && DATE_KEY.test(until)) {
+  if (typeof until === 'string' && isRealDateKey(until)) {
     const delta = daysBetween(previousPlannedDate, nextPlannedDate);
     if (delta !== 0) adjusted = { ...parsed, until: addDaysToKey(until, delta) };
   }
@@ -97,13 +98,18 @@ export function validateRecurrenceAnchor(
     return 'Expected a valid recurrence rule';
   }
 
-  if (typeof plannedDate !== 'string' || !DATE_KEY.test(plannedDate)) {
-    return 'recurrence requires plannedDate';
+  if (typeof plannedDate !== 'string' || !isRealDateKey(plannedDate)) {
+    return 'recurrence requires a real plannedDate (YYYY-MM-DD)';
   }
 
   const until = (parsed as { until?: unknown }).until;
-  if (typeof until === 'string' && until < plannedDate) {
-    return `recurrence.until (${until}) must be on or after plannedDate (${plannedDate})`;
+  if (typeof until === 'string') {
+    if (!isRealDateKey(until)) {
+      return `recurrence.until (${until}) must be a real calendar date`;
+    }
+    if (until < plannedDate) {
+      return `recurrence.until (${until}) must be on or after plannedDate (${plannedDate})`;
+    }
   }
 
   return null;

@@ -429,7 +429,24 @@
     "highImpactLabel": "Hoher Impact",
     "incidentLabel": "Vorfall",
     "sprintTargetLabel": "Sprint-Ziel",
-    "saveAndClose": "Speichern & Schliessen"
+    "saveAndClose": "Speichern & Schliessen",
+    "copyLink": "Task-Link kopieren",
+    "linkCopied": "Task-Link kopiert",
+    "linkCopyFailed": "Task-Link konnte nicht kopiert werden",
+    "seriesOccurrenceHint": "Dieses Vorkommen gehört zu einer wiederkehrenden Serie. Bearbeite die Serie in der Wiederholungsleiste.",
+    "seriesChange": {
+      "title": "Änderung auf die ganze Serie anwenden?",
+      "description": "Diese Änderung betrifft derzeit nur dieses Vorkommen. Wende sie auf die Serie an, damit künftige Vorkommen sie ebenfalls übernehmen.",
+      "apply": "Auf Serie anwenden",
+      "keep": "Nur für dieses Vorkommen",
+      "applied": "Änderung auf die Serie angewendet",
+      "applyFailed": "Serie konnte nicht aktualisiert werden"
+    },
+    "deepLink": {
+      "notFoundTitle": "Task nicht gefunden",
+      "notFoundDescription": "Dieser Task-Link verweist nicht mehr auf eine vorhandene Aufgabe oder gehört zu einem anderen Arbeitsbereich.",
+      "backToBoard": "Zurück zum Board"
+    }
   },
   "taskboard": {
     "flowViewAria": "Fluss-Ansicht",

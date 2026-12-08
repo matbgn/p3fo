@@ -429,7 +429,24 @@
     "highImpactLabel": "High Impact",
     "incidentLabel": "Incident",
     "sprintTargetLabel": "Sprint Target",
-    "saveAndClose": "Save & Close"
+    "saveAndClose": "Save & Close",
+    "copyLink": "Copy task link",
+    "linkCopied": "Task link copied",
+    "linkCopyFailed": "Could not copy the task link",
+    "seriesOccurrenceHint": "This occurrence belongs to a recurring series. Edit the series in the Recurring lane.",
+    "seriesChange": {
+      "title": "Apply change to the whole series?",
+      "description": "This edit currently affects only this occurrence. Apply it to the series so future occurrences use it too.",
+      "apply": "Apply to series",
+      "keep": "Keep on this occurrence",
+      "applied": "Change applied to the series",
+      "applyFailed": "Could not update the series"
+    },
+    "deepLink": {
+      "notFoundTitle": "Task not found",
+      "notFoundDescription": "This task link no longer points to an existing task, or it belongs to another workspace.",
+      "backToBoard": "Back to board"
+    }
   },
   "taskboard": {
     "flowViewAria": "Flow View",

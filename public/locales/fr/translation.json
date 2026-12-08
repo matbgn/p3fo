@@ -429,7 +429,24 @@
     "highImpactLabel": "Impact élevé",
     "incidentLabel": "Incident",
     "sprintTargetLabel": "Cible du sprint",
-    "saveAndClose": "Enregistrer & Fermer"
+    "saveAndClose": "Enregistrer & Fermer",
+    "copyLink": "Copier le lien de la tâche",
+    "linkCopied": "Lien de la tâche copié",
+    "linkCopyFailed": "Impossible de copier le lien de la tâche",
+    "seriesOccurrenceHint": "Cette occurrence appartient à une série récurrente. Modifiez la série dans la voie Récurrente.",
+    "seriesChange": {
+      "title": "Appliquer la modification à toute la série ?",
+      "description": "Cette modification ne concerne pour l'instant que cette occurrence. Appliquez-la à la série pour que les prochaines occurrences en bénéficient aussi.",
+      "apply": "Appliquer à la série",
+      "keep": "Garder sur cette occurrence",
+      "applied": "Modification appliquée à la série",
+      "applyFailed": "Impossible de mettre à jour la série"
+    },
+    "deepLink": {
+      "notFoundTitle": "Tâche introuvable",
+      "notFoundDescription": "Ce lien ne pointe plus vers une tâche existante, ou il appartient à un autre espace de travail.",
+      "backToBoard": "Retour au tableau"
+    }
   },
   "taskboard": {
     "flowViewAria": "Vue Flux",

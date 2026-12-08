@@ -1,6 +1,25 @@
 export const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 export const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+/**
+ * True for a well-formed key that also names a real calendar day. `DATE_KEY_PATTERN`
+ * alone accepts impossible dates such as `2026-02-30`, which the app's
+ * normalizeRecurrence rejects; MCP writes must match that so a stored rule is
+ * never silently treated as non-recurring by the planner. This is the single
+ * MCP-side definition of that rule, shared by date-input normalization and
+ * recurrence-anchor validation.
+ */
+export function isRealDateKey(key: string): boolean {
+  if (!DATE_KEY_PATTERN.test(key)) return false;
+  const [year, month, day] = key.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 export function combineDueDateAndTime(iso: string, dueTime: string | null): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -36,13 +55,9 @@ export function normalizeDateInput(value: string | number | null | undefined): s
   if (!trimmed) return null;
 
   if (DATE_KEY_PATTERN.test(trimmed)) {
+    if (!isRealDateKey(trimmed)) return value;
     const [year, month, day] = trimmed.split('-').map(Number);
-    const date = new Date(year, month - 1, day);
-    const isValid =
-      date.getFullYear() === year &&
-      date.getMonth() === month - 1 &&
-      date.getDate() === day;
-    return isValid ? date.toISOString() : value;
+    return new Date(year, month - 1, day).toISOString();
   }
 
   const parsed = Date.parse(trimmed);
