@@ -1,0 +1,165 @@
+import { describe, expect, it } from 'vitest';
+import type { CardGroup } from './persistence-types';
+import {
+  buildColumnItems,
+  createGroup,
+  groupedCardIds,
+  mergeIntoGroup,
+  moveGroupToColumn,
+  popCardFromGroup,
+  removeCardFromGroups,
+  toggleGroupPin,
+  ungroup,
+} from './board-groups';
+
+const group = (overrides: Partial<CardGroup> = {}): CardGroup => ({
+  id: 'g1',
+  cardIds: ['a', 'b'],
+  columnId: 'col',
+  position: 0,
+  pinnedAt: null,
+  ...overrides,
+});
+
+describe('board groups', () => {
+  it('reports grouped card ids', () => {
+    expect(groupedCardIds([group()])).toEqual(new Set(['a', 'b']));
+  });
+
+  it('dissolves other groups when cards are regrouped', () => {
+    const groups = [group({ id: 'g1', cardIds: ['a', 'b'] })];
+    const next = createGroup(groups, {
+      id: 'g2',
+      cardIds: ['b', 'c'],
+      columnId: 'col',
+      position: 1,
+    });
+    // g1 drops to one member and dissolves; g2 takes b and c.
+    expect(next).toHaveLength(1);
+    expect(next[0]).toMatchObject({ id: 'g2', cardIds: ['b', 'c'] });
+  });
+
+  it('merges a selection into an existing group', () => {
+    const groups = [
+      group({ id: 'g1', cardIds: ['a', 'b'] }),
+      group({ id: 'g2', cardIds: ['c', 'd'] }),
+    ];
+    const next = mergeIntoGroup(groups, 'g1', ['c']);
+    // g2 drops to a single card, so it dissolves.
+    expect(next).toHaveLength(1);
+    expect(next[0].id).toBe('g1');
+    expect(next[0].cardIds).toEqual(['a', 'b', 'c']);
+  });
+
+  it('ungroups without touching cards', () => {
+    expect(ungroup([group()], 'g1')).toEqual([]);
+  });
+
+  it('pops a card and dissolves a group that falls below two', () => {
+    expect(popCardFromGroup([group()], 'g1', 'a')).toEqual([]);
+  });
+
+  it('keeps a group when popping leaves two or more', () => {
+    const groups = [group({ id: 'g1', cardIds: ['a', 'b', 'c'] })];
+    expect(popCardFromGroup(groups, 'g1', 'a')[0].cardIds).toEqual(['b', 'c']);
+  });
+
+  it('removes deleted cards from groups', () => {
+    const groups = [group({ id: 'g1', cardIds: ['a', 'b', 'c'] })];
+    expect(removeCardFromGroups(groups, 'a')[0].cardIds).toEqual(['b', 'c']);
+    expect(removeCardFromGroups([group()], 'a')).toEqual([]);
+  });
+
+  it('moves and pins groups', () => {
+    const moved = moveGroupToColumn([group()], 'g1', 'other');
+    expect(moved[0].columnId).toBe('other');
+    const pinned = toggleGroupPin([group()], 'g1');
+    expect(pinned[0].pinnedAt).not.toBeNull();
+    expect(toggleGroupPin(pinned, 'g1')[0].pinnedAt).toBeNull();
+  });
+
+  it('orders ungrouped cards and inserts groups at their position', () => {
+    const cards = [
+      { id: 'a', columnId: 'col', pinnedAt: null },
+      { id: 'b', columnId: 'col', pinnedAt: null },
+      { id: 'c', columnId: 'col', pinnedAt: null },
+      { id: 'd', columnId: 'col', pinnedAt: null },
+    ];
+    const groups = [group({ cardIds: ['b', 'c'], position: 1 })];
+    const items = buildColumnItems(cards, cards, groups, 'col');
+    expect(items.map(i => i.kind)).toEqual(['card', 'group', 'card']);
+    expect(items[1].kind === 'group' && items[1].cards.map(c => c.id)).toEqual(['b', 'c']);
+  });
+
+  it('surfaces pinned groups above unpinned cards', () => {
+    const cards = [
+      { id: 'a', columnId: 'col', pinnedAt: null },
+      { id: 'b', columnId: 'col', pinnedAt: null },
+      { id: 'c', columnId: 'col', pinnedAt: null },
+    ];
+    const groups = [group({ cardIds: ['b', 'c'], position: 2, pinnedAt: 10 })];
+    const items = buildColumnItems(cards, cards, groups, 'col');
+    expect(items[0].kind).toBe('group');
+  });
+
+  it('interleaves multiple groups with ungrouped cards in card order', () => {
+    const cards = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(id => ({
+      id,
+      columnId: 'col',
+      pinnedAt: null,
+    }));
+    const groups = [
+      group({ id: 'g1', cardIds: ['b', 'c'], position: 1 }),
+      group({ id: 'g2', cardIds: ['e', 'f'], position: 4 }),
+    ];
+    const items = buildColumnItems(cards, cards, groups, 'col');
+    expect(items.map(item => (item.kind === 'group' ? item.group.id : item.card.id))).toEqual([
+      'a',
+      'g1',
+      'd',
+      'g2',
+      'g',
+    ]);
+  });
+
+  it('renders cards normally when a stale group has fewer than two resolvable cards', () => {
+    const cards = [
+      { id: 'a', columnId: 'col', pinnedAt: null },
+      { id: 'b', columnId: 'col', pinnedAt: null },
+    ];
+    const stale = [group({ cardIds: ['a', 'missing'], position: 0 })];
+    const items = buildColumnItems(cards, cards, stale, 'col');
+    expect(items.every(item => item.kind === 'card')).toBe(true);
+    expect(items.map(item => item.kind === 'card' && item.card.id)).toEqual(['a', 'b']);
+  });
+
+  it('applies the provided sort comparator to cards and groups together', () => {
+    const cards = [
+      { id: 'a', columnId: 'col', pinnedAt: null },
+      { id: 'b', columnId: 'col', pinnedAt: null },
+      { id: 'c', columnId: 'col', pinnedAt: null },
+    ];
+    const groups = [group({ cardIds: ['b', 'c'], position: 2 })];
+    const score = (item: ReturnType<typeof group> | (typeof cards)[number]) => {
+      if ('cardIds' in item) return item.cardIds.length;
+      return 1;
+    };
+    const items = buildColumnItems(cards, cards, groups, 'col', (a, b) => {
+      const value = (item: typeof a) =>
+        item.kind === 'group' ? score(item.group) : score(item.card);
+      return value(b) - value(a);
+    });
+    expect(items[0].kind).toBe('group');
+  });
+
+  it('resolves group members from all cards, not just the displayed column', () => {
+    const cards = [
+      { id: 'a', columnId: 'native', pinnedAt: null },
+      { id: 'b', columnId: 'native', pinnedAt: null },
+    ];
+    const groups = [group({ cardIds: ['a', 'b'], columnId: 'timeframe' })];
+    const items = buildColumnItems(cards, [], groups, 'timeframe');
+    expect(items).toHaveLength(1);
+    expect(items[0].kind === 'group' && items[0].cards).toHaveLength(2);
+  });
+});

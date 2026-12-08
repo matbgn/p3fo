@@ -49,9 +49,14 @@ import {
     BarChart3,
     UsersRound,
     Pin,
-    PinOff
+    PinOff,
+    CheckCircle2,
+    Circle,
+    Layers,
 } from 'lucide-react';
 import { MJ_SCALE } from './constants';
+import { shouldShowGroupHere } from '@/lib/board-groups';
+import { isCardHiddenFromViewer } from '@/lib/board-snapshots';
 import { UserWithTrigram } from '@/context/UsersContext';
 
 export interface CardViewProps {
@@ -88,6 +93,12 @@ export interface CardViewProps {
     onOfflineVotesChange?: (cardId: string, newValue: Record<string, number>) => void;
     showOfflineVotesPanel?: boolean;
 
+    /** Grouping controls (available to moderators on an unlocked board). */
+    isSelected?: boolean;
+    selectedCardCount?: number;
+    onToggleSelect?: () => void;
+    onGroupHere?: () => void;
+
     onDragStart: (e: React.DragEvent) => void;
     isDraggable: boolean;
 
@@ -121,6 +132,10 @@ export const CardView: React.FC<CardViewProps> = ({
     onTogglePin,
     onOfflineVotesChange,
     showOfflineVotesPanel = false,
+    isSelected = false,
+    selectedCardCount = 0,
+    onToggleSelect,
+    onGroupHere,
     onDragStart,
     isDraggable,
     tags = [],
@@ -152,7 +167,7 @@ export const CardView: React.FC<CardViewProps> = ({
 
     const offlineVoterCount = Object.keys(card.offlineVotes || {}).length;
 
-    const isHiddenFromUser = hiddenEdition && !card.isRevealed && (card.authorId === null || card.authorId !== currentUserId);
+    const isHiddenFromUser = isCardHiddenFromViewer(hiddenEdition, card, currentUserId);
     const isLinkingSource = linkingCardId === card.id;
     const hasLinkedCards = (card.linkedCardIds?.length || 0) > 0;
 
@@ -360,6 +375,9 @@ export const CardView: React.FC<CardViewProps> = ({
         />
     ) : null;
 
+    const showSelectControls = !!onToggleSelect && isModerator && isDraggable && !isHiddenFromUser;
+    const showGroupHere = !!onGroupHere && showSelectControls && shouldShowGroupHere(isSelected, selectedCardCount);
+
     return (
         <div
             data-card-id={card.id}
@@ -370,13 +388,47 @@ export const CardView: React.FC<CardViewProps> = ({
                     onToggleLink();
                 }
             }}
-            className={`p-3 rounded border bg-card shadow-sm transition-all duration-200 
+            className={`relative p-3 rounded border bg-card shadow-sm transition-all duration-200 
                 ${isHiddenFromUser ? 'blur-sm select-none pointer-events-none' : ''} 
                 ${isLinkingSource ? 'ring-2 ring-blue-500 bg-blue-50 dark:bg-blue-900/20' : ''} 
                 ${isLinkedToLinkingCard ? 'ring-2 ring-yellow-400 bg-yellow-50 dark:bg-yellow-900/20' : ''} 
                 ${linkingCardId && !isLinkingSource && !isHiddenFromUser ? 'cursor-pointer hover:ring-2 hover:ring-blue-300' : ''}
+                ${isSelected ? 'ring-2 ring-emerald-400 border-emerald-300' : ''}
             `}
         >
+            {showSelectControls && (
+                <div
+                    className="absolute -top-2 -left-2 z-10 flex items-center gap-0.5 rounded-full border bg-background px-0.5 py-0.5 shadow-sm"
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    <button
+                        type="button"
+                        className={`flex h-5 w-5 items-center justify-center rounded-full transition-colors ${isSelected ? 'text-emerald-500' : 'text-muted-foreground hover:text-foreground'}`}
+                        aria-label={isSelected ? t('board.group.deselect') : t('board.group.select')}
+                        title={isSelected ? t('board.group.deselect') : t('board.group.select')}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleSelect?.();
+                        }}
+                    >
+                        {isSelected ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5" />}
+                    </button>
+                    {showGroupHere && (
+                        <button
+                            type="button"
+                            className="flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-sky-500"
+                            aria-label={t('board.group.create')}
+                            title={t('board.group.create')}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onGroupHere?.();
+                            }}
+                        >
+                            <Layers className="h-3.5 w-3.5" />
+                        </button>
+                    )}
+                </div>
+            )}
             <div className="flex justify-between items-start">
                 {isEditing ? (
                     <Input

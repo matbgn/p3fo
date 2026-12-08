@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.46.0 (2026-12-08)
+
+### Features
+
+- **boards:** add board snapshot history and restore (c61a716)
+- **planner:** add deep links and apply-to-series (c2f7f5d)
+- **boards:** add card grouping (ac7b153)
+- **onboarding tour:** add umbrella demo to product tour (0c9980d)
+- **roles:** link tasks to roles (450429f)
+- **users:** archive and restore users (030d053)
+- **common:** add first-run product tour (51ab35f)
+- **reports:** add timetable PDF export (630b55f)
+
+### Bug Fixes
+
+- **settings:** persist non-action period per user (aab0505)
+- **common:** open umbrella on three-finger tap for mobiles (2ed8ab7)
+
+---
+
 ## v0.45.0 (2026-11-28)
 
 ### Features
@@ -110,18 +130,5 @@
 - **justfile:** load IaC ansible.cfg for deploy commands (cba139b)
 - **common:** prevent narrow-screen page overflow (0dcc486)
 - **common:** keep rich text modal actions visible (d1a3dbe)
-
----
-
-## v0.37.0 (2026-11-05)
-
-### Features
-
-- **sprint:** add sprint ceremony with burndown chart and auto-close (a24a225)
-- **timetable:** add manual time entry creation (e2a8946)
-
-### Bug Fixes
-
-- **metrics:** keep workload on month rollover (06dddbb)
 
 ---

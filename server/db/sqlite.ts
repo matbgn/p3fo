@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { DbClient, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
@@ -24,8 +25,19 @@ import type {
   VoteLoop,
   VoteModerator,
   VoteKind,
-  PomodoroSession
+  PomodoroSession,
+  BoardSnapshot,
+  BoardSnapshotSummary,
+  BoardSnapshotType,
+  CreateBoardSnapshotInput
 } from '../../src/lib/persistence-types.js';
+import {
+  BoardSnapshotNotFoundError,
+  MAX_SNAPSHOTS_PER_BOARD,
+  nextSnapshotCreatedAt,
+  snapshotRowToSummary,
+  withSnapshotMetrics,
+} from '../../src/lib/board-snapshots.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import { mergeAttendeeDisplayName } from '../../src/lib/attendance.js';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy, sanitizeCategories, sanitizeColorLabels } from '../../src/lib/workspace-taxonomy.js';
@@ -471,6 +483,24 @@ class SqliteClient implements DbClient {
         )
         `);
 
+    // Board snapshots (content history for Dream / Fertilization boards)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshots" (
+          "id" TEXT PRIMARY KEY,
+          "boardType" TEXT NOT NULL,
+          "title" TEXT NOT NULL,
+          "createdAt" TEXT NOT NULL,
+          "createdBy" TEXT,
+          "createdByLabel" TEXT,
+          "trigger" TEXT NOT NULL,
+          "schemaVersion" INTEGER NOT NULL,
+          "cardCount" INTEGER NOT NULL,
+          "groupCount" INTEGER NOT NULL,
+          "sizeBytes" INTEGER NOT NULL,
+          "data" TEXT NOT NULL
+        )
+        `);
+
     // Salary Board table (transparent salary system)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS "salaryBoard" (
@@ -711,6 +741,9 @@ class SqliteClient implements DbClient {
     // Pomodoro sessions indexes
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_pomodoro_userId" ON "pomodoroSessions"("userId")`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_pomodoro_startTime" ON "pomodoroSessions"("startTime")`);
+
+    // Board snapshot index: list history for one board, newest first.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "boardSnapshots_board_created_idx" ON "boardSnapshots" ("boardType", "createdAt" DESC)`);
 
     // Now run migrations AFTER tables exist
     try {
@@ -1809,6 +1842,140 @@ class SqliteClient implements DbClient {
       VALUES(1, @data)
       ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
         `).run({ data: JSON.stringify(state) });
+  }
+
+  // Board snapshots
+  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT "id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+                "schemaVersion", "cardCount", "groupCount", "sizeBytes"
+         FROM "boardSnapshots"
+         WHERE "boardType" = ?
+         ORDER BY "createdAt" DESC, "id" DESC`,
+      )
+      .all(boardType) as Record<string, unknown>[];
+    return rows.map(row => snapshotRowToSummary(row));
+  }
+
+  async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
+    const row = this.db
+      .prepare('SELECT * FROM "boardSnapshots" WHERE "id" = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      ...snapshotRowToSummary(row),
+      boardType: row.boardType as BoardSnapshotType,
+      content: JSON.parse(String(row.data)),
+    } as BoardSnapshot;
+  }
+
+  private pruneBoardSnapshots(boardType: BoardSnapshotType): void {
+    this.db
+      .prepare(
+        `DELETE FROM "boardSnapshots"
+         WHERE "boardType" = ? AND "id" NOT IN (
+           SELECT "id" FROM "boardSnapshots"
+           WHERE "boardType" = ?
+           ORDER BY "createdAt" DESC, "id" DESC
+           LIMIT ?
+         )`,
+      )
+      .run(boardType, boardType, MAX_SNAPSHOTS_PER_BOARD);
+  }
+
+  private insertBoardSnapshot(snapshot: BoardSnapshot): void {
+    this.db
+      .prepare(
+        `INSERT INTO "boardSnapshots"
+           ("id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+            "schemaVersion", "cardCount", "groupCount", "sizeBytes", "data")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        snapshot.id,
+        snapshot.boardType,
+        snapshot.title,
+        snapshot.createdAt,
+        snapshot.createdBy,
+        snapshot.createdByLabel,
+        snapshot.trigger,
+        snapshot.schemaVersion,
+        snapshot.cardCount,
+        snapshot.groupCount,
+        snapshot.sizeBytes,
+        JSON.stringify(snapshot.content),
+      );
+  }
+
+  async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
+    this.db.exec('BEGIN');
+    try {
+      // Assign createdAt strictly greater than the newest stored snapshot so the
+      // new row cannot be pruned as a tie-break loser (same-millisecond saves) or
+      // below a future-dated imported snapshot, which would delete it while the
+      // caller still reports success.
+      const latestRow = this.db
+        .prepare('SELECT MAX("createdAt") AS "latest" FROM "boardSnapshots" WHERE "boardType" = ?')
+        .get(input.boardType) as { latest?: string | null } | undefined;
+      const latestMs = latestRow?.latest ? Date.parse(latestRow.latest) || 0 : 0;
+      const createdAt = nextSnapshotCreatedAt(latestMs);
+      const snapshot = withSnapshotMetrics({
+        id: randomUUID(),
+        boardType: input.boardType,
+        title: input.title,
+        createdAt,
+        createdBy: input.createdBy,
+        createdByLabel: input.createdByLabel,
+        trigger: input.trigger,
+        schemaVersion: input.schemaVersion,
+        content: input.content,
+      } as BoardSnapshot);
+
+      this.insertBoardSnapshot(snapshot);
+      this.pruneBoardSnapshots(input.boardType);
+      const summary = snapshotRowToSummary(snapshot as unknown as Record<string, unknown>);
+      this.db.exec('COMMIT');
+      return summary;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async renameBoardSnapshot(id: string, title: string): Promise<void> {
+    const result = this.db
+      .prepare('UPDATE "boardSnapshots" SET "title" = ? WHERE "id" = ?')
+      .run(title, id);
+    if (result.changes === 0) {
+      throw new BoardSnapshotNotFoundError();
+    }
+  }
+
+  async deleteBoardSnapshot(id: string): Promise<void> {
+    const result = this.db.prepare('DELETE FROM "boardSnapshots" WHERE "id" = ?').run(id);
+    if (result.changes === 0) {
+      throw new BoardSnapshotNotFoundError();
+    }
+  }
+
+  async importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+  ): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM "boardSnapshots" WHERE "boardType" = ?').run(boardType);
+      for (const snapshot of snapshots) {
+        if (snapshot.boardType !== boardType) continue;
+        this.insertBoardSnapshot(withSnapshotMetrics(snapshot));
+      }
+      this.pruneBoardSnapshots(boardType);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // Salary Board
@@ -3872,6 +4039,7 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "filters"');
       this.db.exec('DROP TABLE IF EXISTS "fertilizationBoard"');
       this.db.exec('DROP TABLE IF EXISTS "dreamBoard"');
+      this.db.exec('DROP TABLE IF EXISTS "boardSnapshots"');
       this.db.exec('DROP TABLE IF EXISTS "salaryBoard"');
       this.db.exec('DROP TABLE IF EXISTS "sprintState"');
       this.db.exec('DROP TABLE IF EXISTS "sprintWellbeing"');

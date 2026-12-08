@@ -6,12 +6,15 @@ import {
   filterWorkflowTasks,
   firstRuleDate,
   isOccurrence,
+  isOccurrenceDate,
   isSeriesTemplate,
   matchesRule,
   nextOccurrenceDate,
   normalizeRecurrence,
   occurrenceId,
+  parseOccurrenceId,
   parseStoredRecurrence,
+  repairDateKey,
   ruleSummary,
 } from './engine';
 import type { Task } from '@/hooks/useTasks';
@@ -106,10 +109,52 @@ describe('recurrence rules', () => {
   it('rejects malformed stored recurrence values', () => {
     expect(parseStoredRecurrence('not json')).toBeNull();
     expect(parseStoredRecurrence('{"type":"weekly"}')).toBeNull();
+    // A shape-invalid `until` stays a plain, visible task (pre-existing behaviour)
+    // instead of becoming a recurring series with an unusable bound.
+    expect(parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-2-3"}')).toBeNull();
+    expect(parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-02-30T00:00:00Z"}')).toBeNull();
     expect(parseStoredRecurrence('{"type":"weekly","weekdays":[3,1,3]}')).toEqual({
       type: 'weekly',
       weekdays: [1, 3],
     });
+  });
+
+  it('repairs a shape-valid but impossible until instead of dropping the rule', () => {
+    // Legacy rows could store an impossible end day; the series must survive.
+    expect(parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-02-30"}')).toEqual({
+      type: 'daily',
+      every: 1,
+      until: '2026-02-28',
+    });
+    expect(parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-04-31"}')).toEqual({
+      type: 'daily',
+      every: 1,
+      until: '2026-04-30',
+    });
+  });
+
+  it('preserves an until it cannot repair instead of dropping the end date', () => {
+    // An out-of-range month cannot be clamped. Dropping `until` would silently
+    // turn a bounded series into an unbounded one on the next unrelated save.
+    expect(parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-13-01"}')).toEqual({
+      type: 'daily',
+      every: 1,
+      until: '2026-13-01',
+    });
+    expect(parseStoredRecurrence('{"type":"weekly","weekdays":[1],"until":"2026-13-01"}')).toEqual({
+      type: 'weekly',
+      weekdays: [1],
+      until: '2026-13-01',
+    });
+  });
+
+  it('clamps impossible date keys and leaves real keys untouched', () => {
+    expect(repairDateKey('2026-03-15')).toBe('2026-03-15');
+    expect(repairDateKey('2026-02-30')).toBe('2026-02-28');
+    expect(repairDateKey('2024-02-30')).toBe('2024-02-29');
+    expect(repairDateKey('2026-04-31')).toBe('2026-04-30');
+    expect(repairDateKey('not-a-date')).toBeNull();
+    expect(repairDateKey('2026-13-01')).toBeNull();
   });
 });
 
@@ -155,6 +200,21 @@ describe('recurrence expansion', () => {
   it('returns no occurrences for malformed date keys instead of looping forever', () => {
     expect(expandSeriesForRange(makeSeries(), [], 'NaN-NaN-NaN', '2026-03-15')).toEqual([]);
     expect(expandSeriesForRange(makeSeries(), [], '2026-03-02', 'NaN-NaN-NaN')).toEqual([]);
+  });
+
+  it('keeps expanding when a legacy stored until cannot be repaired', () => {
+    // parseStoredRecurrence preserves an unrepairable `until` so a later save
+    // does not drop it, but that value must not make the whole series vanish.
+    const recurrence = parseStoredRecurrence('{"type":"daily","every":1,"until":"2026-13-01"}');
+    const series = makeSeries({ plannedDate: '2026-03-02', recurrence });
+
+    const items = expandSeriesForRange(series, [], '2026-03-02', '2026-03-04');
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2026-03-02',
+      '2026-03-03',
+      '2026-03-04',
+    ]);
+    expect(isOccurrenceDate(series, '2026-03-09')).toBe(true);
   });
 });
 
@@ -233,5 +293,67 @@ describe('recurrence classification', () => {
     expect(ruleSummary({ type: 'daily', every: 1 })).toBe('Every day');
     expect(ruleSummary({ type: 'weekly', weekdays: [1, 3] })).toBe('Every Mon, Wed');
     expect(ruleSummary(null)).toBe('Does not repeat');
+  });
+});
+
+describe('occurrence id parsing and validation', () => {
+  it('splits a series id from its date suffix', () => {
+    expect(parseOccurrenceId('series-1:2026-03-02')).toEqual({
+      seriesId: 'series-1',
+      date: '2026-03-02',
+    });
+    expect(parseOccurrenceId('series-1')).toBeNull();
+    expect(parseOccurrenceId('series-1:not-a-date')).toBeNull();
+    expect(parseOccurrenceId(':2026-03-02')).toBeNull();
+    // Shape-valid but impossible calendar dates must not be treated as real.
+    expect(parseOccurrenceId('series-1:2026-02-30')).toBeNull();
+    expect(parseOccurrenceId('series-1:2026-04-31')).toBeNull();
+  });
+
+  it('accepts only dates the series actually occurs on', () => {
+    const series = makeSeries();
+
+    expect(isOccurrenceDate(series, '2026-03-02')).toBe(true);
+    expect(isOccurrenceDate(series, '2026-03-09')).toBe(true);
+    // Before the anchor, even though the weekday matches.
+    expect(isOccurrenceDate(series, '2026-02-23')).toBe(false);
+    // On/after the anchor but not on the rule.
+    expect(isOccurrenceDate(series, '2026-03-03')).toBe(false);
+    expect(isOccurrenceDate(series, 'not-a-date')).toBe(false);
+  });
+
+  it('rejects dates past the rule end date', () => {
+    const series = makeSeries({
+      recurrence: { type: 'weekly', weekdays: [1], until: '2026-03-16' },
+    });
+
+    expect(isOccurrenceDate(series, '2026-03-16')).toBe(true);
+    expect(isOccurrenceDate(series, '2026-03-23')).toBe(false);
+  });
+
+  it('rejects shape-valid but impossible calendar dates', () => {
+    const monthly = makeSeries({
+      plannedDate: '2026-03-31',
+      recurrence: { type: 'monthly', day: 31 },
+    });
+    // `Date.UTC(2026, 3, 31)` rolls over to 2026-05-01, which used to match a
+    // day-31 rule and persist a phantom occurrence.
+    expect(isOccurrenceDate(monthly, '2026-04-31')).toBe(false);
+    expect(isOccurrenceDate(monthly, '2026-05-31')).toBe(true);
+
+    const daily = makeSeries({
+      plannedDate: '2026-04-01',
+      recurrence: { type: 'daily', every: 1 },
+    });
+    expect(isOccurrenceDate(daily, '2026-02-30')).toBe(false);
+    expect(isOccurrenceDate(daily, '2026-04-10')).toBe(true);
+  });
+
+  it('rejects dates for a finished or deleted series', () => {
+    const done = makeSeries({ triageStatus: 'Done' });
+    expect(isOccurrenceDate(done, '2026-03-09')).toBe(false);
+
+    const deleted = makeSeries({ deletedAt: 1 });
+    expect(isOccurrenceDate(deleted, '2026-03-09')).toBe(false);
   });
 });

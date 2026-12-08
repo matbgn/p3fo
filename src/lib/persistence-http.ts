@@ -1,4 +1,4 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession } from './persistence-types';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from './persistence-types';
 import type { SprintStateEntity, SprintOutcome } from './sprint-types';
 import { DEFAULT_TASKS_INITIALIZED_KEY } from '@/hooks/useTasks';
 
@@ -257,6 +257,48 @@ export class HttpApiPersistence implements PersistenceAdapter {
     await this.makeRequest('/api/dream-board', {
       method: 'PUT',
       body: JSON.stringify(state),
+    });
+  }
+
+  // Board snapshots
+  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+    const result = await this.makeRequest(
+      `/api/board-snapshots?boardType=${encodeURIComponent(boardType)}`,
+    );
+    return result?.data ?? [];
+  }
+
+  async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
+    return this.makeRequest(`/api/board-snapshots/${encodeURIComponent(id)}`);
+  }
+
+  async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
+    return this.makeRequest('/api/board-snapshots', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async renameBoardSnapshot(id: string, title: string): Promise<void> {
+    await this.makeRequest(`/api/board-snapshots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    });
+  }
+
+  async deleteBoardSnapshot(id: string): Promise<void> {
+    await this.makeRequest(`/api/board-snapshots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+  ): Promise<void> {
+    await this.makeRequest('/api/board-snapshots/import', {
+      method: 'POST',
+      body: JSON.stringify({ boardType, snapshots }),
     });
   }
 

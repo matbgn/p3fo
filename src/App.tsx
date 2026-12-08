@@ -46,6 +46,8 @@ declare global {
 const queryClient = new QueryClient();
 
 import { CursorOverlay } from "@/components/CursorOverlay";
+import { DeepLinkTaskOpener } from "@/components/DeepLinkTaskOpener";
+import { TASK_DEEP_LINK_PATH } from "@/lib/task-link";
 
 const App = () => {
   const checkAndTriggerReminders = useReminderStore(state => state.checkAndTriggerReminders);
@@ -118,6 +120,7 @@ const App = () => {
                             <div className="relative">
                               <BrowserRouter basename={import.meta.env.VITE_BASE_URL || "/p3fo"} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
                                 <LazyErrorBoundary>
+                                  <DeepLinkTaskOpener />
                                   <Suspense
                                     fallback={
                                       <div className="flex min-h-screen items-center justify-center">
@@ -128,6 +131,7 @@ const App = () => {
                                     <Routes>
                                       <Route path="/v/:slug" element={<PublicVotePage />} />
                                       <Route path="/v/:slug/m/:token" element={<ModerationPopout />} />
+                                      <Route path={TASK_DEEP_LINK_PATH} element={<Index />} />
                                       <Route path="/" element={<Index />} />
                                       <Route path="*" element={<NotFound />} />
                                     </Routes>

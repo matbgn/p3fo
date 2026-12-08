@@ -26,6 +26,8 @@ import { useToday } from '@/hooks/useToday';
 import { useToast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
+import { copyTaskLink } from '@/lib/task-link';
+import { Link2 } from 'lucide-react';
 import { WeekGrid } from './WeekGrid';
 import { PlannerUnscheduledPanel } from './PlannerUnscheduledPanel';
 import { PlannerHeader } from './PlannerHeader';
@@ -621,6 +623,22 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
               {t('planner.moveUnscheduled')}
             </button>
             <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-accent"
+              onClick={() => {
+                void copyTaskLink(context.task.id).then((copied) => {
+                  toast({
+                    title: copied ? t('task.linkCopied') : t('task.linkCopyFailed'),
+                    variant: copied ? undefined : 'destructive',
+                  });
+                  closeContext();
+                });
+              }}
+            >
+              <Link2 className="h-4 w-4" />
+              {t('task.copyLink')}
+            </button>
             <button
               type="button"
               className="flex w-full items-center rounded px-2 py-1.5 text-left text-sm hover:bg-accent"

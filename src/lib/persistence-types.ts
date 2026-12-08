@@ -270,6 +270,15 @@ export interface PersistenceAdapter {
   getDreamBoardState(): Promise<DreamBoardEntity | null>;
   updateDreamBoardState(state: DreamBoardEntity): Promise<void>;
 
+  // Board snapshots (content history for the Dream and Fertilization boards)
+  listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]>;
+  getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
+  createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
+  renameBoardSnapshot(id: string, title: string): Promise<void>;
+  deleteBoardSnapshot(id: string): Promise<void>;
+  /** Backup restore: replaces one board type, preserving provided ids/timestamps. */
+  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+
   // Salary Board (transparent salary system)
   getSalaryBoardState(): Promise<SalaryBoardEntity | null>;
   updateSalaryBoardState(state: SalaryBoardEntity): Promise<void>;
@@ -423,6 +432,24 @@ export interface FertilizationColumn {
 }
 
 export type DreamColumn = FertilizationColumn;
+
+/**
+ * A group of two or more board cards that render as a single column item.
+ *
+ * Groups are a client-side presentation concern persisted alongside the board
+ * JSON blob. `columnId` is the *display* column the group belongs to, which for
+ * the Dream board may be a time-frame column while its member cards keep their
+ * native category (their `timeFrame` is updated to match). `position` is a
+ * fallback insertion index used only when none of a group's members appear in
+ * the rendered column (for example when filters hide every member).
+ */
+export interface CardGroup {
+  id: string;
+  cardIds: string[];
+  columnId: string;
+  position: number;
+  pinnedAt?: number | null;
+}
 
 export type TimeFrame = '3mo' | '6mo' | '1y' | '2y' | '4y';
 export type VotingMode = 'THUMBS_UP' | 'THUMBS_UD_NEUTRAL' | 'POINTS' | 'MAJORITY_JUDGMENT';
@@ -764,6 +791,7 @@ export interface FertilizationBoardEntity {
   isSessionActive: boolean;
   columns: FertilizationColumn[];
   cards: FertilizationCard[];
+  groups?: CardGroup[];
   timer: {
     isRunning: boolean;
     startTime: number | null;
@@ -784,6 +812,7 @@ export interface DreamBoardEntity {
   isSessionActive: boolean;
   columns: DreamColumn[];
   cards: DreamCard[];
+  groups?: CardGroup[];
   timer: {
     isRunning: boolean;
     startTime: number | null;
@@ -799,6 +828,67 @@ export interface DreamBoardEntity {
   showAllLinks?: boolean;
   mjLabels?: Record<number, string>;
   showOfflineVotesPanel?: boolean;
+}
+
+export type BoardSnapshotType = 'dream' | 'fertilization';
+export type BoardSnapshotTrigger = 'manual' | 'before-restart' | 'before-restore';
+
+export interface DreamSnapshotContent {
+  columns: DreamColumn[];
+  cards: DreamCard[];
+  groups: CardGroup[];
+  hiddenEdition: boolean;
+  votingMode: VotingMode;
+  votingPhase: VotingPhase;
+  maxPointsPerUser?: number;
+  isTimelineExpanded: boolean;
+  timeSortDirection: 'nearest' | 'farthest';
+  showAllLinks?: boolean;
+  showOfflineVotesPanel?: boolean;
+  mjLabels?: Record<number, string>;
+}
+
+export interface FertilizationSnapshotContent {
+  columns: FertilizationColumn[];
+  cards: FertilizationCard[];
+  groups: CardGroup[];
+  hiddenEdition: boolean;
+  votingMode: VotingMode;
+  votingPhase: VotingPhase;
+  maxPointsPerUser?: number;
+  showAllLinks?: boolean;
+  showOfflineVotesPanel?: boolean;
+  mjLabels?: Record<number, string>;
+}
+
+export interface BoardSnapshotSummary {
+  id: string;
+  boardType: BoardSnapshotType;
+  title: string;
+  /** ISO timestamp; server-assigned in server mode. Authoritative for ordering. */
+  createdAt: string;
+  /** Informational only; never used for authorization. */
+  createdBy: string | null;
+  createdByLabel: string | null;
+  trigger: BoardSnapshotTrigger;
+  schemaVersion: number;
+  cardCount: number;
+  groupCount: number;
+  sizeBytes: number;
+}
+
+export type BoardSnapshot =
+  | (BoardSnapshotSummary & { boardType: 'dream'; content: DreamSnapshotContent })
+  | (BoardSnapshotSummary & { boardType: 'fertilization'; content: FertilizationSnapshotContent });
+
+export interface CreateBoardSnapshotInput {
+  boardType: BoardSnapshotType;
+  title: string;
+  createdBy: string | null;
+  createdByLabel: string | null;
+  trigger: BoardSnapshotTrigger;
+  schemaVersion: number;
+  content: DreamSnapshotContent | FertilizationSnapshotContent;
 }
 
 // Salary System (transparent salary calculator)

@@ -24,7 +24,7 @@ import { loadFiltersFromSessionStorage, subscribeToFilterChanges } from '@/lib/f
 import { addDays, addDaysToKey, addWeeks, combineDateKeyAndTime, isoWeekNumber, normalizeDueTimestamp, parseDateKey, startOfDay, startOfWeek, toDateKey } from '@/lib/planner/dates';
 import { isModuleEffectivelyDisabled } from '@/lib/persistence-types';
 import type { CircleEntity } from '@/lib/persistence-types';
-import { dueOffsetForSeries, expandSeriesForRange, isOccurrence, isSeriesTemplate } from '@/lib/recurrence/engine';
+import { dueOffsetForSeries, expandSeriesForRange, isOccurrence, isSeriesTemplate, parseOccurrenceId } from '@/lib/recurrence/engine';
 import { formatDateRangeTitle, formatMonthTitle, formatWeekNumber, formatWeekSpan } from '@/lib/planner/format';
 import { getDefaultFilters, validateFilters, mergeViewFilters, taskMatchesFilters } from '@/lib/filter-merge';
 import { taskColorBar } from '@/lib/planner/colors';
@@ -505,10 +505,10 @@ const ProgramView: React.FC<ProgramViewProps> = ({ focusHeaderRightContent }) =>
   const ensureCalendarTaskId = async (taskId: string): Promise<string | null> => {
     if (tasks.some((task) => task.id === taskId)) return taskId;
 
-    const [seriesId, occurrenceDate] = taskId.split(':');
-    if (!seriesId || !occurrenceDate) return null;
+    const occurrence = parseOccurrenceId(taskId);
+    if (!occurrence) return null;
 
-    return materializeRecurringOccurrence(seriesId, occurrenceDate);
+    return materializeRecurringOccurrence(occurrence.seriesId, occurrence.date);
   };
 
   const updateCalendarDuration = async (taskId: string, duration: number) => {

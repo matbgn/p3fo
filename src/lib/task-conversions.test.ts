@@ -35,6 +35,37 @@ describe('task-conversions', () => {
     })
 
     describe('convertEntitiesToTasks', () => {
+      it('repairs an impossible planned date on a series template', () => {
+        const entity = taskToEntity({
+          id: 'series-legacy',
+          title: 'Legacy series',
+          createdAt: 0,
+          triageStatus: 'Ready',
+          plannedDate: '2026-02-30',
+          recurrence: { type: 'daily', every: 1 },
+        })
+
+        const [task] = convertEntitiesToTasks([entity])
+
+        expect(task.plannedDate).toBe('2026-02-28')
+        expect(task.recurrence).toEqual({ type: 'daily', every: 1 })
+      })
+
+      it('leaves a valid planned date untouched', () => {
+        const entity = taskToEntity({
+          id: 'series-ok',
+          title: 'Series',
+          createdAt: 0,
+          triageStatus: 'Ready',
+          plannedDate: '2026-03-02',
+          recurrence: { type: 'daily', every: 1 },
+        })
+
+        const [task] = convertEntitiesToTasks([entity])
+
+        expect(task.plannedDate).toBe('2026-03-02')
+      })
+
       it('should convert updatedAt ISO string to number', () => {
         const entity: TaskEntity = {
           id: 'test-1',

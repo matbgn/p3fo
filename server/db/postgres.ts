@@ -1,4 +1,5 @@
 import { Pool, PoolClient } from 'pg';
+import { randomUUID } from 'node:crypto';
 import { DbClient, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
@@ -25,8 +26,19 @@ import type {
   VoteLoop,
   VoteModerator,
   VoteKind,
-  PomodoroSession
+  PomodoroSession,
+  BoardSnapshot,
+  BoardSnapshotSummary,
+  BoardSnapshotType,
+  CreateBoardSnapshotInput
 } from '../../src/lib/persistence-types.js';
+import {
+  BoardSnapshotNotFoundError,
+  MAX_SNAPSHOTS_PER_BOARD,
+  nextSnapshotCreatedAt,
+  snapshotRowToSummary,
+  withSnapshotMetrics,
+} from '../../src/lib/board-snapshots.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy, sanitizeCategories, sanitizeColorLabels } from '../../src/lib/workspace-taxonomy.js';
 import { mergeAttendeeDisplayName } from '../../src/lib/attendance.js';
@@ -379,6 +391,24 @@ class PostgresClient implements DbClient {
       )
     `);
 
+    // Board snapshots (content history for Dream / Fertilization boards)
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshots" (
+        "id" TEXT PRIMARY KEY,
+        "boardType" TEXT NOT NULL,
+        "title" TEXT NOT NULL,
+        "createdAt" TEXT NOT NULL,
+        "createdBy" TEXT,
+        "createdByLabel" TEXT,
+        "trigger" TEXT NOT NULL,
+        "schemaVersion" INTEGER NOT NULL,
+        "cardCount" INTEGER NOT NULL,
+        "groupCount" INTEGER NOT NULL,
+        "sizeBytes" INTEGER NOT NULL,
+        "data" JSONB NOT NULL
+      )
+    `);
+
     // Create salaryBoard table (transparent salary system)
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "salaryBoard" (
@@ -637,6 +667,9 @@ class PostgresClient implements DbClient {
     // Pomodoro sessions indexes
     await this.pool.query(`CREATE INDEX IF NOT EXISTS "idx_pomodoro_userId" ON "pomodoroSessions"("userId")`);
     await this.pool.query(`CREATE INDEX IF NOT EXISTS "idx_pomodoro_startTime" ON "pomodoroSessions"("startTime")`);
+
+    // Board snapshot index: list history for one board, newest first.
+    await this.pool.query(`CREATE INDEX IF NOT EXISTS "boardSnapshots_board_created_idx" ON "boardSnapshots" ("boardType", "createdAt" DESC)`);
 
     // 2. Run migrations AFTER tables exist
     try {
@@ -1608,6 +1641,151 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         VALUES (1, $1)
         ON CONFLICT ("id") DO UPDATE SET "data" = EXCLUDED."data"
       `, [JSON.stringify(state)]);
+  }
+
+  // Board snapshots
+  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+    const result = await this.pool.query(
+      `SELECT "id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+              "schemaVersion", "cardCount", "groupCount", "sizeBytes"
+       FROM "boardSnapshots"
+       WHERE "boardType" = $1
+       ORDER BY "createdAt" DESC, "id" DESC`,
+      [boardType],
+    );
+    return result.rows.map(row => snapshotRowToSummary(row));
+  }
+
+  async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
+    const result = await this.pool.query('SELECT * FROM "boardSnapshots" WHERE "id" = $1', [id]);
+    if (result.rows.length === 0) return null;
+    const row = result.rows[0];
+    return {
+      ...snapshotRowToSummary(row),
+      boardType: row.boardType as BoardSnapshotType,
+      content: row.data,
+    } as BoardSnapshot;
+  }
+
+  private async pruneBoardSnapshots(
+    executor: Pick<PoolClient, 'query'> | Pick<Pool, 'query'>,
+    boardType: BoardSnapshotType,
+  ): Promise<void> {
+    await executor.query(
+      `DELETE FROM "boardSnapshots"
+       WHERE "boardType" = $1 AND "id" NOT IN (
+         SELECT "id" FROM "boardSnapshots"
+         WHERE "boardType" = $2
+         ORDER BY "createdAt" DESC, "id" DESC
+         LIMIT $3
+       )`,
+      [boardType, boardType, MAX_SNAPSHOTS_PER_BOARD],
+    );
+  }
+
+  private async insertBoardSnapshot(
+    executor: Pick<PoolClient, 'query'> | Pick<Pool, 'query'>,
+    snapshot: BoardSnapshot,
+  ): Promise<void> {
+    await executor.query(
+      `INSERT INTO "boardSnapshots"
+         ("id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+          "schemaVersion", "cardCount", "groupCount", "sizeBytes", "data")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [
+        snapshot.id,
+        snapshot.boardType,
+        snapshot.title,
+        snapshot.createdAt,
+        snapshot.createdBy,
+        snapshot.createdByLabel,
+        snapshot.trigger,
+        snapshot.schemaVersion,
+        snapshot.cardCount,
+        snapshot.groupCount,
+        snapshot.sizeBytes,
+        JSON.stringify(snapshot.content),
+      ],
+    );
+  }
+
+  async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Assign createdAt strictly greater than the newest stored snapshot so the
+      // new row cannot be pruned as a tie-break loser (same-millisecond saves) or
+      // below a future-dated imported snapshot, which would delete it while the
+      // caller still reports success.
+      const latestResult = await client.query(
+        'SELECT MAX("createdAt") AS "latest" FROM "boardSnapshots" WHERE "boardType" = $1',
+        [input.boardType],
+      );
+      const latestValue = latestResult.rows[0]?.latest as string | null | undefined;
+      const latestMs = latestValue ? Date.parse(latestValue) || 0 : 0;
+      const createdAt = nextSnapshotCreatedAt(latestMs);
+      const snapshot = withSnapshotMetrics({
+        id: randomUUID(),
+        boardType: input.boardType,
+        title: input.title,
+        createdAt,
+        createdBy: input.createdBy,
+        createdByLabel: input.createdByLabel,
+        trigger: input.trigger,
+        schemaVersion: input.schemaVersion,
+        content: input.content,
+      } as BoardSnapshot);
+
+      await this.insertBoardSnapshot(client, snapshot);
+      await this.pruneBoardSnapshots(client, input.boardType);
+      const summary = snapshotRowToSummary(snapshot as unknown as Record<string, unknown>);
+      await client.query('COMMIT');
+      return summary;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async renameBoardSnapshot(id: string, title: string): Promise<void> {
+    const result = await this.pool.query(
+      'UPDATE "boardSnapshots" SET "title" = $1 WHERE "id" = $2',
+      [title, id],
+    );
+    if (result.rowCount === 0) {
+      throw new BoardSnapshotNotFoundError();
+    }
+  }
+
+  async deleteBoardSnapshot(id: string): Promise<void> {
+    const result = await this.pool.query('DELETE FROM "boardSnapshots" WHERE "id" = $1', [id]);
+    if (result.rowCount === 0) {
+      throw new BoardSnapshotNotFoundError();
+    }
+  }
+
+  async importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+  ): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM "boardSnapshots" WHERE "boardType" = $1', [boardType]);
+      for (const snapshot of snapshots) {
+        if (snapshot.boardType !== boardType) continue;
+        await this.insertBoardSnapshot(client, withSnapshotMetrics(snapshot));
+      }
+      await this.pruneBoardSnapshots(client, boardType);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   // Salary Board
@@ -3628,6 +3806,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       await client.query('DROP TABLE IF EXISTS "filters" CASCADE');
       await client.query('DROP TABLE IF EXISTS "fertilizationBoard" CASCADE');
       await client.query('DROP TABLE IF EXISTS "dreamBoard" CASCADE');
+      await client.query('DROP TABLE IF EXISTS "boardSnapshots" CASCADE');
       await client.query('DROP TABLE IF EXISTS "salaryBoard" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintState" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintWellbeing" CASCADE');

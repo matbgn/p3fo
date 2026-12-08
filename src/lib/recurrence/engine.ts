@@ -6,8 +6,84 @@ const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
 // Hard stop for pathological ranges: expansion must never scan indefinitely.
 const MAX_EXPANDED_DAYS = 4000;
 
+/**
+ * True for a well-formed key that also names a real calendar day. `DATE_KEY`
+ * alone accepts impossible dates such as `2026-02-30`, which the date helpers
+ * would silently roll over into the next month.
+ */
+function isRealDateKey(key: string): boolean {
+  return DATE_KEY.test(key) && toDateKey(parseDateKey(key)) === key;
+}
+
+/**
+ * The usable end of a rule, or null when it has none.
+ *
+ * `parseStoredRecurrence` keeps an `until` it cannot repair so a later save does
+ * not silently drop the end date. That raw value is not a real calendar date, so
+ * it must not be used to bound expansion: comparing against it would either stop
+ * the series at a nonsense date or (when lexically late) have no effect. Treating
+ * it as no bound keeps a legacy series visible and expandable, matching its
+ * behaviour before read-side validation tightened.
+ */
+function effectiveUntil(recurrence: Recurrence): string | null {
+  return recurrence.until != null && isRealDateKey(recurrence.until) ? recurrence.until : null;
+}
+
+/**
+ * Repair a stored `YYYY-MM-DD` key that is shape-valid but names an impossible
+ * calendar day (e.g. `2026-02-30`) by clamping the day to the last real day of
+ * that month. The planner already clamps monthly rules the same way
+ * (`Math.min(day, daysInMonth)`), so a clamped value matches existing semantics.
+ *
+ * Read-side validation rejects impossible dates, but rows written before it
+ * tightened can still carry them. Repairing on read keeps those series visible
+ * and expandable instead of dropping their recurrence. Returns `null` when the
+ * key is not a date key at all or its month is out of range.
+ */
+export function repairDateKey(key: string): string | null {
+  if (!DATE_KEY.test(key)) return null;
+  if (isRealDateKey(key)) return key;
+  const month = Number(key.slice(5, 7));
+  if (month < 1 || month > 12) return null;
+  const year = Number(key.slice(0, 4));
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${key.slice(0, 8)}${String(lastDay).padStart(2, '0')}`;
+}
+
+/**
+ * Resolve a stored series anchor date, repairing an impossible calendar day so
+ * a legacy series keeps expanding from a real date instead of vanishing under
+ * read-side validation. Non-template rows keep their planned date untouched.
+ * Shared by both task load paths (`convertEntitiesToTasks` and
+ * `normalizeYjsTask`) so the repair rule cannot drift between them.
+ */
+export function resolveSeriesAnchorDate(
+  plannedDate: string | null | undefined,
+  seriesId: string | null | undefined,
+  recurrence: Recurrence | null,
+): string | null {
+  if (isSeriesTemplate({ recurrence, seriesId }) && typeof plannedDate === 'string') {
+    return repairDateKey(plannedDate) ?? plannedDate;
+  }
+  return plannedDate ?? null;
+}
+
 export function occurrenceId(seriesId: string, date: string): string {
   return `${seriesId}:${date}`;
+}
+
+/**
+ * Split an `<seriesId>:<date>` occurrence id. Series ids never contain a
+ * colon, so the date is the last segment; reject anything that is not a
+ * well-formed date key.
+ */
+export function parseOccurrenceId(id: string): { seriesId: string; date: string } | null {
+  const separator = id.lastIndexOf(':');
+  if (separator <= 0) return null;
+  const seriesId = id.slice(0, separator);
+  const date = id.slice(separator + 1);
+  if (!seriesId || !isRealDateKey(date)) return null;
+  return { seriesId, date };
 }
 
 export function isSeriesTemplate(task: Pick<Task, 'recurrence' | 'seriesId'>): boolean {
@@ -52,7 +128,7 @@ export function isValidEvery(value: unknown): value is number {
 export function normalizeRecurrence(recurrence: Recurrence, anchorDate: string): Recurrence {
   const until = recurrence.until ?? null;
 
-  if (until !== null && (!DATE_KEY.test(until) || until < anchorDate)) {
+  if (until !== null && (!isRealDateKey(until) || until < anchorDate)) {
     throw new Error(`Invalid until date: ${until}.`);
   }
 
@@ -98,13 +174,45 @@ export function parseStoredRecurrence(value: unknown): Recurrence | null {
 
   if (!candidate || typeof candidate !== 'object') return null;
 
-  const type = (candidate as { type?: unknown }).type;
+  let normalized = candidate as { type?: unknown; until?: unknown };
+  // Kept verbatim when `until` cannot be repaired. Dropping it would turn a
+  // bounded series into an unbounded one on the next unrelated save, so the
+  // original value is preserved instead (see below).
+  let unrepairableUntil: string | null = null;
+
+  const type = normalized.type;
   if (type !== 'daily' && type !== 'weekly' && type !== 'monthly') return null;
+
+  // Read-side validation rejects impossible dates, but rows written before it
+  // tightened can carry a shape-valid but impossible `until` (e.g. 2026-02-30).
+  // Repair it instead of discarding the whole rule: returning null here would
+  // erase the recurrence on the next edit. When it cannot be repaired at all
+  // (e.g. month out of range), keep the original value so a later save cannot
+  // silently drop the end date and make the series unbounded.
+  if (typeof normalized.until === 'string' && !isRealDateKey(normalized.until)) {
+    const repaired = repairDateKey(normalized.until);
+    if (repaired) {
+      normalized = { ...normalized, until: repaired };
+    } else if (DATE_KEY.test(normalized.until)) {
+      // Shape-valid but impossible (its month is out of range): keep it verbatim
+      // so a later save cannot silently drop the end date and make the series
+      // unbounded. Expansion ignores it (see `effectiveUntil`) so the series
+      // stays visible instead of being hidden by read-side validation.
+      unrepairableUntil = normalized.until;
+      normalized = { ...normalized, until: undefined };
+    } else {
+      // Not even a date key. Treating this as a rule would turn a row that was
+      // previously a plain, visible task into a recurring series; keep the old
+      // behaviour of rejecting the malformed rule.
+      return null;
+    }
+  }
 
   try {
     // A very old anchor keeps the `until` validation from rejecting stored rules
     // while still validating the rule shape itself.
-    return normalizeRecurrence(candidate as Recurrence, '1970-01-01');
+    const rule = normalizeRecurrence(normalized as Recurrence, '1970-01-01');
+    return unrepairableUntil === null ? rule : { ...rule, until: unrepairableUntil };
   } catch {
     return null;
   }
@@ -123,15 +231,54 @@ export function matchesRule(recurrence: Recurrence, anchor: string, date: string
   return dayOfMonth(date) === Math.min(recurrence.day, daysInMonth(date));
 }
 
+/**
+ * True when `series` is an active, well-formed template that can produce
+ * occurrences. This is the single eligibility rule shared by
+ * `isOccurrenceDate` and `expandSeriesForRange` so the two cannot drift.
+ */
+function isSeriesExpandable(
+  series: Pick<Task, 'recurrence' | 'plannedDate' | 'triageStatus' | 'deletedAt'>,
+): series is Pick<Task, 'recurrence' | 'plannedDate' | 'triageStatus' | 'deletedAt'>
+  & { recurrence: Recurrence; plannedDate: string } {
+  const { recurrence, plannedDate } = series;
+  if (!recurrence || !plannedDate) return false;
+  // A finished or deleted series has no occurrences.
+  if (series.deletedAt || series.triageStatus === 'Done') return false;
+  if (!isRealDateKey(plannedDate)) return false;
+  // An unrepairable stored `until` is ignored for expansion (see `effectiveUntil`)
+  // rather than treated as a reason to hide the whole series.
+  return true;
+}
+
+/**
+ * True when `date` is a real occurrence of the series rule: a valid date key
+ * on or after the anchor, on the rule, and not past `until`. Used before
+ * materialising an occurrence from an arbitrary (untrusted) id such as a
+ * shared deep link.
+ */
+export function isOccurrenceDate(
+  series: Pick<Task, 'recurrence' | 'plannedDate' | 'triageStatus' | 'deletedAt'>,
+  date: string,
+): boolean {
+  if (!isSeriesExpandable(series)) return false;
+  if (!isRealDateKey(date)) return false;
+  const { recurrence, plannedDate } = series;
+  if (date < plannedDate) return false;
+  const until = effectiveUntil(recurrence);
+  if (until != null && date > until) return false;
+  return matchesRule(recurrence, plannedDate, date);
+}
+
 export function firstRuleDate(
   rule: Recurrence,
   anchor: string,
   searchStart: string = anchor,
 ): string | null {
   let date = searchStart > anchor ? searchStart : anchor;
+  const until = effectiveUntil(rule);
 
   for (let index = 0; index <= MAX_EVERY_DAYS; index++) {
-    if (rule.until && date > rule.until) return null;
+    if (until !== null && date > until) return null;
     if (matchesRule(rule, anchor, date)) return date;
     date = addDaysToKey(date, 1);
   }
@@ -235,14 +382,9 @@ export function expandSeriesForRange(
   rangeStart: string,
   rangeEnd: string,
 ): Task[] {
-  if (!series.recurrence || !series.plannedDate || series.deletedAt || series.triageStatus === 'Done') return [];
+  if (!isSeriesExpandable(series)) return [];
 
-  if (
-    !DATE_KEY.test(series.plannedDate) ||
-    !DATE_KEY.test(rangeStart) ||
-    !DATE_KEY.test(rangeEnd) ||
-    (series.recurrence.until != null && !DATE_KEY.test(series.recurrence.until))
-  ) {
+  if (!isRealDateKey(rangeStart) || !isRealDateKey(rangeEnd)) {
     return [];
   }
 
@@ -258,8 +400,8 @@ export function expandSeriesForRange(
 
   const items: Task[] = [];
   const first = series.plannedDate > rangeStart ? series.plannedDate : rangeStart;
-  const until = series.recurrence.until ?? rangeEnd;
-  const last = until < rangeEnd ? until : rangeEnd;
+  const until = effectiveUntil(series.recurrence);
+  const last = until !== null && until < rangeEnd ? until : rangeEnd;
 
   let guard = 0;
   for (let date = first; date <= last; date = addDaysToKey(date, 1)) {

@@ -16,7 +16,7 @@ import { buildPriorityAudit, buildTaskStats } from './task-audit.js';
 import { ALLOWED_TRIAGE_STATUSES, applyBulkUpdates, type BulkItem } from './bulk-update.js';
 import { prepareTaskImport, type ImportTaskInput } from './import-tasks.js';
 import { adjustRecurrenceForAnchorMove, validateRecurrenceAnchor } from './task-recurrence.js';
-import { DATE_KEY_PATTERN, TIME_OF_DAY_PATTERN, existingDueDateFor, normalizeTaskDateFields } from './task-dates.js';
+import { DATE_KEY_PATTERN, TIME_OF_DAY_PATTERN, existingDueDateFor, isRealDateKey, normalizeTaskDateFields } from './task-dates.js';
 import { normalizeTaskColorValue } from './colors.js';
 
 const stringOrUndefined = z.string().optional();
@@ -134,7 +134,7 @@ const recurrenceSchema = z.string().refine((value) => {
 
     const until = parsed.until;
     if (until !== undefined && until !== null) {
-      if (typeof until !== 'string' || !DATE_KEY_PATTERN.test(until)) return false;
+      if (typeof until !== 'string' || !isRealDateKey(until)) return false;
     }
 
     // Keep these constraints in lockstep with normalizeRecurrence in
