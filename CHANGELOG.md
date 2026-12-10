@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.47.0 (2026-12-10)
+
+### Features
+
+- **common:** add forecast and burndown spotlight charts (f476972)
+
+---
+
 ## v0.46.0 (2026-12-08)
 
 ### Features
@@ -116,19 +124,5 @@
 ### Features
 
 - **planner:** add weekly planner with recurrence (3ca0a65)
-
----
-
-## v0.38.0 (2026-11-06)
-
-### Features
-
-- **MCP:** add task search, audit and bulk tools (345d9c5)
-
-### Bug Fixes
-
-- **justfile:** load IaC ansible.cfg for deploy commands (cba139b)
-- **common:** prevent narrow-screen page overflow (0dcc486)
-- **common:** keep rich text modal actions visible (d1a3dbe)
 
 ---
