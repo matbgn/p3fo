@@ -71,6 +71,12 @@ const Index: React.FC = () => {
   const handleNavigateToFocusSessions = useCallback(() => {
     navigateTo('metrics', 'focus-sessions');
   }, [navigateTo]);
+  const handleNavigateToBurndown = useCallback(() => {
+    navigateTo('metrics', 'burndown');
+  }, [navigateTo]);
+  const handleNavigateToForecast = useCallback(() => {
+    navigateTo('metrics', 'forecast');
+  }, [navigateTo]);
   const { userSettings, loading: userSettingsLoading, userId } = useUserSettingsContext();
   const { startTour } = useTour();
   const hasTasks = useHasTasks();
@@ -336,7 +342,7 @@ const Index: React.FC = () => {
       <main className={`flex flex-col px-4 sm:px-8 md:px-12 py-4 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0 h-screen' : 'h-[calc(100vh-4rem)] min-h-0'}`}>
         {!isGlobalFocusMode && (
           <div data-tour="next-task" className="mb-3 space-y-2">
-            <NextTaskSpotlight onFocusOnTask={handleFocusOnTask} onNavigateToFocusSessions={handleNavigateToFocusSessions} />
+            <NextTaskSpotlight onFocusOnTask={handleFocusOnTask} onNavigateToFocusSessions={handleNavigateToFocusSessions} onNavigateToBurndown={handleNavigateToBurndown} onNavigateToForecast={handleNavigateToForecast} />
           </div>
         )}
         {/* Keep-alive: mount on first visit, hide with content-visibility:hidden, skip reconciliation via useMemo */}

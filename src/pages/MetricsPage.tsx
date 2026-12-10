@@ -136,6 +136,21 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
     }
   }, [activeView, pendingSubView, clearPendingSubView]);
 
+  React.useEffect(() => {
+    if (activeView === 'metrics' && pendingSubView === 'burndown') {
+      setActiveSubView('collaborative');
+      clearPendingSubView();
+    }
+  }, [activeView, pendingSubView, clearPendingSubView]);
+
+  React.useEffect(() => {
+    if (activeView === 'metrics' && pendingSubView === 'forecast') {
+      setActiveSubView('individual');
+      setActiveTab('forecast');
+      clearPendingSubView();
+    }
+  }, [activeView, pendingSubView, clearPendingSubView]);
+
   const [selectedUserId, setSelectedUserId] = React.useState<string>("");
   const [initializing, setInitializing] = React.useState(true);
 

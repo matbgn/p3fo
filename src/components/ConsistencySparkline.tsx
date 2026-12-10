@@ -5,10 +5,11 @@ import { useUserSettings } from '@/hooks/useUserSettings';
 import { computeConsistencyTrend, getTrendDisplay } from '@/utils/consistencyTrend';
 
 interface ConsistencySparklineProps {
+  width?: number;
   height?: number;
 }
 
-export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ height = 28 }) => {
+export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ width = 132, height = 64 }) => {
   const { t } = useTranslation();
   const { userId } = useUserSettings();
   const { data, isLoading } = useConsistencyScore(userId);
@@ -29,11 +30,18 @@ export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ heig
   const padding = spread === 0 ? 1 : spread * 0.30;
   const min = Math.max(0, dataMin - padding);
   const max = Math.min(100, dataMax + padding);
-  const width = 80;
+  const chartLeft = 3;
+  const chartRight = width - 3;
+  // Same plotting footprint as the burndown: the line uses the left ~60% and
+  // the right side is reserved for the value, so both mini charts share one
+  // x-scale instead of one being stretched across the full width.
+  const lineEndX = chartLeft + (chartRight - chartLeft) * 0.6;
+  const chartTop = 6;
+  const chartBottom = height - 6;
   const points = sparklineData
     .map((score, i) => {
-      const x = (i / (sparklineData.length - 1)) * width;
-      const y = height - ((score - min) / (max - min)) * height;
+      const x = chartLeft + (i / (sparklineData.length - 1)) * (lineEndX - chartLeft);
+      const y = chartBottom - ((score - min) / (max - min)) * (chartBottom - chartTop);
       return `${x},${y}`;
     })
     .join(' ');
@@ -41,19 +49,19 @@ export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ heig
   return (
     <div className="flex flex-col items-start gap-0.5">
       <span className="text-[10px] text-muted-foreground">{t('spotlight.consistency')}</span>
-      <div className="flex items-center gap-2">
-        <svg width={width} height={height} className="shrink-0">
+      <div className="relative">
+        <svg width={width} height={height} className="block shrink-0">
           <polyline
             points={points}
             fill="none"
             stroke="hsl(var(--primary))"
-            strokeWidth={1.5}
+            strokeWidth={2.4}
             strokeLinecap="round"
             strokeLinejoin="round"
           />
         </svg>
-        <div className="flex items-baseline gap-1">
-          <span className="text-sm font-bold">{data.currentScore}%</span>
+        <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center gap-1">
+          <span className="text-base font-bold tabular-nums">{data.currentScore}%</span>
           <span className={`text-xs ${trendColor}`}>{trendArrow}</span>
         </div>
       </div>

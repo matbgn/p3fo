@@ -14,6 +14,7 @@ import { useAllTasks } from '@/hooks/useAllTasks';
 import { useSettingsContext } from '@/context/SettingsContext';
 import { AutoClosePanel } from './AutoClosePanel';
 import { sortTasks } from '@/utils/taskSorting';
+import { computeBurndownProjection } from '@/utils/burndownProjection';
 import {
   SPRINT_CHECKLIST,
   reconcileChecklist,
@@ -28,7 +29,6 @@ import {
   daysBetweenInclusive,
   indexTasks,
   isDoneInRange,
-  parseDateOnly,
   rangeBounds,
   roundPoints,
   sprintNameFor,
@@ -74,27 +74,15 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
   // Projection from the current actual point to the end of the sprint, at the
   // observed burn rate since the start. This is intentionally not a regression
   // or a mean: it answers "if we keep this pace, where do we land?".
-  const projection = (() => {
-    if (sprint.status === 'closed') return null;
-    const start = parseDateOnly(sprint.startDate);
-    if (!start) return null;
-    const now = new Date();
-    const nowUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-    const dayOffset = Math.round((nowUtc - start.getTime()) / 86_400_000);
-    if (dayOffset < 0) return null;
-    const currentIndex = Math.min(points.length - 1, dayOffset + 1);
-    if (currentIndex >= points.length - 1) return null;
-    const currentRemaining = points[currentIndex]?.remaining ?? max;
-    const burned = max - currentRemaining;
-    const rate = burned / Math.max(1, currentIndex);
-    const values: string[] = [];
-    let endValue = currentRemaining;
-    for (let index = currentIndex; index < points.length; index += 1) {
-      endValue = Math.max(0, Math.min(max, currentRemaining - rate * (index - currentIndex)));
-      values.push(`${x(index)},${y(endValue)}`);
-    }
-    return { line: values.join(' '), endValue };
-  })();
+  const projectionData = computeBurndownProjection(points, sprint, max);
+  const projection = projectionData
+    ? {
+        line: projectionData.values
+          .map((value, offset) => `${x(projectionData.startIndex + offset)},${y(value)}`)
+          .join(' '),
+        endValue: projectionData.endValue,
+      }
+    : null;
 
   const projectionLabel = projection ? `≈ ${Math.round(projection.endValue)} pts` : '';
   const projectionLabelY = projection

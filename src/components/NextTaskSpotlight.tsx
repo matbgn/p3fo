@@ -13,6 +13,8 @@ import { isModuleEffectivelyDisabled, type ModuleId } from '@/lib/persistence-ty
 import { adaptTaskToMood, type MoodLevel, type MoodAdaptationResult } from '@/utils/mood-adaptation';
 import { getDifficultyColor } from '@/components/SharedTaskControls';
 import { ConsistencySparkline } from '@/components/ConsistencySparkline';
+import { SprintBurndownSparkline } from '@/components/SprintBurndownSparkline';
+import { ForecastSummaryMini } from '@/components/ForecastSummaryMini';
 import { eventBus } from '@/lib/events';
 import { cn } from '@/lib/utils';
 
@@ -23,9 +25,11 @@ const WELCOME_BACK_KEY = 'p3fo_welcome_back_shown';
 interface NextTaskSpotlightProps {
   onFocusOnTask: (taskId: string) => void;
   onNavigateToFocusSessions: () => void;
+  onNavigateToBurndown: () => void;
+  onNavigateToForecast: () => void;
 }
 
-export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnTask, onNavigateToFocusSessions }) => {
+export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnTask, onNavigateToFocusSessions, onNavigateToBurndown, onNavigateToForecast }) => {
   const { t } = useTranslation();
   const { nextAction } = useNextAction();
   const { tasks, loading } = useAllTasks();
@@ -327,8 +331,22 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
             </div>
           </div>
           <button
+            onClick={onNavigateToBurndown}
+            className="shrink-0 hidden xl:block cursor-pointer hover:opacity-80 transition-opacity"
+            title={t('spotlight.viewBurndownDetails', 'View sprint burndown')}
+          >
+            <SprintBurndownSparkline />
+          </button>
+          <button
+            onClick={onNavigateToForecast}
+            className="shrink-0 hidden lg:block cursor-pointer hover:opacity-80 transition-opacity"
+            title={t('spotlight.viewForecastDetails', 'View forecast details')}
+          >
+            <ForecastSummaryMini />
+          </button>
+          <button
             onClick={onNavigateToFocusSessions}
-            className="shrink-0 hidden sm:block cursor-pointer hover:opacity-80 transition-opacity"
+            className="shrink-0 hidden md:block cursor-pointer hover:opacity-80 transition-opacity"
             title={t('spotlight.viewConsistencyDetails')}
           >
             <ConsistencySparkline />

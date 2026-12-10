@@ -1,0 +1,67 @@
+import React from 'react';
+import { useTranslation } from 'react-i18next';
+import { useForecastSummary } from '@/hooks/useForecastSummary';
+import { useSettingsContext } from '@/context/SettingsContext';
+
+/**
+ * Spotlight mini card for the current-month forecast headline values. The
+ * projected and due hours are set on a diagonal (projected upper-left, due
+ * lower-right) with a hairline slash between them, so the pair reads as one
+ * fraction while spreading vertically like the neighbouring sparklines. The
+ * projected hourly balance is reduced to its coloured pill in the corner.
+ */
+export const ForecastSummaryMini: React.FC = () => {
+  const { t } = useTranslation();
+  const { settings } = useSettingsContext();
+  const summary = useForecastSummary();
+
+  if (summary.loading) return null;
+
+  const upper = settings.hourlyBalanceLimitUpper;
+  const lower = settings.hourlyBalanceLimitLower;
+  const ratio = summary.ratio;
+  const badgeClass =
+    ratio > upper || ratio < lower
+      ? 'bg-red-100 text-red-700'
+      : ratio > upper * 0.6 || ratio < lower * 0.6
+        ? 'bg-amber-100 text-amber-700'
+        : 'bg-green-100 text-green-700';
+  const percent = `${ratio > 0 ? '+' : ''}${Math.round(ratio * 100)}%`;
+  const balanceLabel = t('metrics.forecast.newBalance');
+  const accessibleLabel = `${t('metrics.forecast.hoursProjected')} ${summary.hoursProjected}, ${t('metrics.forecast.hoursDue')} ${summary.hoursDue}, ${balanceLabel} ${percent}`;
+
+  return (
+    <div className="flex flex-col items-start gap-0.5">
+      <span className="text-[10px] text-muted-foreground">{t('metrics.tab.forecast', 'Forecast')}</span>
+      <div className="relative h-16 w-[132px]" role="img" aria-label={accessibleLabel} title={accessibleLabel}>
+        <svg viewBox="0 0 132 64" className="absolute inset-0 h-full w-full" aria-hidden="true">
+          <line
+            x1="48"
+            y1="48"
+            x2="76"
+            y2="20"
+            stroke="hsl(var(--muted-foreground))"
+            strokeOpacity={0.35}
+            strokeWidth={2}
+            strokeLinecap="round"
+          />
+        </svg>
+        <span className="absolute left-3 top-1.5 text-base font-bold leading-none tracking-tight tabular-nums">
+          {summary.hoursProjected}
+          <span className="ml-0.5 align-top text-[10px] font-normal text-muted-foreground">h</span>
+        </span>
+        <span className="absolute bottom-1.5 right-3 text-base font-bold leading-none tracking-tight tabular-nums">
+          {summary.hoursDue}
+          <span className="ml-0.5 align-top text-[10px] font-normal text-muted-foreground">h</span>
+        </span>
+        <span
+          className={`absolute right-0 top-1.5 rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${badgeClass}`}
+          title={`${balanceLabel}: ${summary.totalProjectedBalance} h (${percent})`}
+          aria-label={`${balanceLabel}: ${percent}`}
+        >
+          {percent}
+        </span>
+      </div>
+    </div>
+  );
+};
