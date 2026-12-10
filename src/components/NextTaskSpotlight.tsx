@@ -179,9 +179,9 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
     if (!showEmptyStateInvite) return null;
     return (
       <Card className="border-primary/30 bg-primary/5 shadow-md">
-        <CardContent className="p-4">
-          <div className="flex items-center gap-3">
-            <div className="flex-1 min-w-0">
+        <CardContent className="relative p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="flex-1 min-w-0 pr-9 sm:pr-0">
               <span className="text-xs font-medium text-primary uppercase tracking-wide">
                 {t('spotlight.empty.greeting')}
               </span>
@@ -192,11 +192,17 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
               </p>
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              <Button size="sm" onClick={handleCreateFirstTask} className="gap-1.5">
+              <Button size="sm" onClick={handleCreateFirstTask} className="gap-1.5 w-full sm:w-auto">
                 <Play className="h-3.5 w-3.5" />
                 {t('spotlight.empty.createFirstTask')}
               </Button>
-              <Button size="sm" variant="ghost" onClick={handleDismiss} className="h-8 w-8 p-0">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleDismiss}
+                aria-label={t('common.dismiss', 'Dismiss')}
+                className="h-8 w-8 p-0 absolute right-2 top-2 sm:static sm:right-auto sm:top-auto"
+              >
                 <X className="h-4 w-4" />
               </Button>
             </div>
@@ -282,20 +288,20 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
 
   return (
     <Card className="border-primary/30 bg-primary/5 shadow-md">
-      <CardContent className="p-4">
+      <CardContent className="relative p-4">
         {showWelcomeBack && (
           <div className="mb-2 text-sm font-medium text-primary">
             {t('spotlight.welcomeBackBanner')}
           </div>
         )}
-        <div className="flex items-center gap-3">
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="flex-1 min-w-0 pr-9 sm:pr-0">
+            <div className="flex flex-col gap-0.5 mb-1 sm:flex-row sm:items-center sm:gap-2">
               <span className="text-xs font-medium text-primary uppercase tracking-wide">
                 {greeting}
               </span>
               {!showWelcomeBack && (
-                <span className="text-xs text-muted-foreground">· {effectiveReason}</span>
+                <span className="text-xs text-muted-foreground min-w-0">· {effectiveReason}</span>
               )}
             </div>
             {effectiveTask && (
@@ -303,7 +309,7 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
                 {effectiveTask.difficulty && (
                   <div className={cn('w-2.5 h-2.5 rounded-full shrink-0', getDifficultyColor(effectiveTask.difficulty))} />
                 )}
-                <span className="text-sm font-medium truncate">{effectiveTask.title}</span>
+                <span className="text-sm font-medium truncate min-w-0">{effectiveTask.title}</span>
                 {hasRunningTimer && (
                   <Clock className="w-3.5 h-3.5 text-blue-500 shrink-0 animate-pulse" />
                 )}
@@ -324,7 +330,7 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
             <p className="text-xs text-muted-foreground mt-3">
               {t('spotlight.moodUpdatePrompt')}
             </p>
-            <div className="flex items-center gap-1.5 mt-2">
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
               {moodButton('green', t('spotlight.mood.ready'), 'bg-green-500', 'border-green-500/30', 'hover:bg-green-500/10')}
               {moodButton('orange', t('spotlight.mood.steady'), 'bg-orange-500', 'border-orange-500/30', 'hover:bg-orange-500/10')}
               {moodButton('red', t('spotlight.mood.struggling'), 'bg-red-500', 'border-red-500/30', 'hover:bg-red-500/10')}
@@ -352,7 +358,7 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
             <ConsistencySparkline />
           </button>
           <div className="flex items-center gap-1 shrink-0">
-            <Button size="sm" onClick={handleStart} className="gap-1.5">
+            <Button size="sm" onClick={handleStart} className="gap-1.5 w-full sm:w-auto">
               {hasRunningTimer ? (
                 <>
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -365,7 +371,13 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
                 </>
               )}
             </Button>
-            <Button size="sm" variant="ghost" onClick={handleDismiss} className="h-8 w-8 p-0">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={handleDismiss}
+              aria-label={t('common.dismiss', 'Dismiss')}
+              className="h-8 w-8 p-0 absolute right-2 top-2 sm:static sm:right-auto sm:top-auto"
+            >
               <X className="h-4 w-4" />
             </Button>
           </div>

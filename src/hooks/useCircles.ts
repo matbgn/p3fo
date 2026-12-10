@@ -1,12 +1,22 @@
 import * as React from "react";
 import { eventBus } from "@/lib/events";
 import { CircleEntity, CircleNodeType, CircleNodeModifier } from "@/lib/persistence-types";
-import { doc, isCollaborationEnabled, initializeCollaboration, yCircles } from "@/lib/collaboration";
+import { isCollaborationEnabled, initializeCollaboration, onCollaborationReady, ensureCircleScopeRooms, transactResource, yCircles } from "@/lib/collaboration";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { getPersistenceAdapter } from "@/lib/persistence-factory";
 
 // Module-level state for circles
 let circles: CircleEntity[] = [];
+
+/**
+ * Circle ids this client has actually observed in the Yjs aggregate. A circle
+ * that is absent from Yjs but was never seen there is still REST-backed (it was
+ * loaded before collaboration connected, or it is a path-only ancestor we cannot
+ * read), so it must be preserved. A circle we have seen that then disappears was
+ * deleted by a peer, so it must be dropped — otherwise a stale local copy would
+ * resurrect it on the next `syncCirclesToYjs`.
+ */
+const circlesSeenInYjs = new Set<string>();
 
 const subscribeToCirclesSnapshot = (callback: () => void): (() => void) => {
   const handler = () => callback();
@@ -36,7 +46,7 @@ const syncCirclesToYjs = () => {
   }
 
   if (!isCollaborationEnabled()) return;
-  doc.transact(() => {
+  transactResource('circles', () => {
     const currentIds = Array.from(yCircles.keys()) as string[];
     const newIds = circles.map(c => c.id);
     // Remove deleted circles
@@ -97,17 +107,12 @@ const loadCircles = async (): Promise<CircleEntity[]> => {
       return circles;
     }
 
-    // Check if Yjs has data first (collaborative mode takes precedence)
-    if (isCollaborationEnabled() && yCircles.size > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      circles = (Array.from(yCircles.values()) as any[]).map(v => {
-        if (v && typeof v.toJSON === "function") return v.toJSON();
-        return JSON.parse(JSON.stringify(v));
-      }) as CircleEntity[];
-      eventBus.publish("circlesChanged");
-      return circles;
-    }
-
+    // Always fetch the authoritative circle list once. Circles are the
+    // navigation tree itself: the per-scope rooms only carry the readable
+    // circles, while a path may include an ancestor the user cannot read. Those
+    // ancestors are kept local-only by the routing layer, so a Yjs-only shortcut
+    // here could drop them and break the scope breadcrumb. The REST list is then
+    // synced into the readable rooms for live collaboration.
     const response = await fetch("/api/circles");
     if (!response.ok) {
       throw new Error(`Failed to load circles: ${response.statusText}`);
@@ -163,6 +168,10 @@ const createCircle = async (input: Partial<CircleEntity>): Promise<CircleEntity 
     const created = parseCircleEntity(await response.json());
     circles = [...circles, created];
     eventBus.publish("circlesChanged");
+    // The access snapshot predates this circle, so its room was never computed.
+    // Connect it before syncing the write, otherwise the creation lands in the
+    // local-only fallback and peers never receive it from this room.
+    ensureCircleScopeRooms([created]);
     syncCirclesToYjs();
     return created;
   } catch (error) {
@@ -327,6 +336,10 @@ if (typeof window !== 'undefined') {
   loadCircles();
 }
 
+// `loadCircles()` resolves before collaboration is enabled, so seed the
+// REST-loaded circles again once the scope and resource rooms exist.
+onCollaborationReady(syncCirclesToYjs);
+
 /**
  * React hook for managing circles state.
  * Provides CRUD operations and hierarchical tree building for D3 visualization.
@@ -354,19 +367,42 @@ export function useCircles() {
 
   // Subscribe to Yjs changes (remote clients)
   React.useEffect(() => {
-    if (!isCollaborationEnabled()) return;
+    // Subscribe unconditionally. Collaboration only becomes enabled after the
+    // access model loads, so a one-shot `isCollaborationEnabled()` guard here
+    // would skip attaching forever and remote circle updates would never arrive.
+    // Seeding/observing is a no-op until the aggregate rooms exist.
+    syncCirclesToYjs();
 
     const observer = () => {
+      if (!isCollaborationEnabled()) return;
       // Deep-clone Yjs values to plain objects so downstream code
       // (React, BlockNote, persistence) receives plain strings.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      circles = (Array.from(yCircles.values()) as any[]).map(v => {
+      const fromYjs = (Array.from(yCircles.values()) as any[]).map(v => {
         if (v && typeof v.toJSON === "function") {
           return v.toJSON();
         }
         // Fallback for plain objects stored without YMap wrapping
         return JSON.parse(JSON.stringify(v));
       }) as CircleEntity[];
+
+      // An empty room can mean "not synced yet", not "everything was deleted";
+      // never wipe the REST-loaded list on an empty update.
+      if (fromYjs.length === 0) return;
+
+      // A circle the user cannot read is never in a connected room: it is a
+      // path-only ancestor kept locally. Preserve those, but let a real remote
+      // delete propagate. Room connectivity alone is NOT proof the row is in
+      // Yjs: `loadCircles()` runs before collaboration connects and is not
+      // re-run, so a readable circle can be REST-backed while its room is
+      // connected. Keying preservation on "seen in Yjs" (not on connectivity)
+      // keeps those circles and still drops a row a peer deleted.
+      const yjsIds = new Set(fromYjs.map((c) => c.id));
+      for (const id of yjsIds) circlesSeenInYjs.add(id);
+      const localOnly = circles.filter(
+        (c) => !yjsIds.has(c.id) && !circlesSeenInYjs.has(c.id),
+      );
+      circles = localOnly.length > 0 ? [...fromYjs, ...localOnly] : fromYjs;
       eventBus.publish("circlesChanged");
     };
 

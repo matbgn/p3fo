@@ -80,7 +80,7 @@ import QRCodeBlock from "@/components/voting/QRCodeBlock";
 import { LoopRoundProposalTooltip } from "@/components/voting/LoopRoundProposalTooltip";
 import { LoopRoundDiffDialog } from "@/components/voting/LoopRoundDiffDialog";
 import { ProposalContentDisplay } from "@/components/voting/ProposalContentDisplay";
-import { doc, yVoteProposals, yVoteLoops, yVoteResponses, isCollaborationEnabled, initializeCollaboration } from "@/lib/collaboration";
+import { yVoteProposals, yVoteLoops, yVoteResponses, isCollaborationEnabled, initializeVoteCollaboration, votesYDoc } from "@/lib/collaboration";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { responseVoterAlias, responseVoterDisplayName, noteVoteResponseDeletions, syncResponsesToYjs } from "@/hooks/useVotes";
 import { activeProposalIds, pokerProposalIsRevealed, pokerResponseValueIsHidden, voterAlias, voteResponseCarriesDisplayName } from "@/lib/vote-ranking";
@@ -109,10 +109,6 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-
-if (!PERSISTENCE_CONFIG.FORCE_BROWSER) {
-  initializeCollaboration();
-}
 
 const parseYjsValue = (v: unknown): VoteEntity | null => {
   if (!v) return null;
@@ -590,6 +586,9 @@ const PublicVotePage: React.FC = () => {
   const ts = getVotingStrings();
   const { t: tt } = useTranslation();
   const { slug } = useParams<{ slug: string }>();
+  React.useEffect(() => {
+    if (slug && !PERSISTENCE_CONFIG.FORCE_BROWSER) initializeVoteCollaboration(slug);
+  }, [slug]);
   const [vote, setVote] = React.useState<VoteEntity | null>(null);
   const [responses, setResponses] = React.useState<VoteResponseEntity[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
@@ -1231,7 +1230,7 @@ const PublicVotePage: React.FC = () => {
           // Remember the ids so a results fetch already in flight cannot restore
           // this withdrawal into the shared map.
           noteVoteResponseDeletions(keysToDelete);
-          doc.transact(() => keysToDelete.forEach((key) => yVoteResponses.delete(key)));
+          votesYDoc.transact(() => keysToDelete.forEach((key) => yVoteResponses.delete(key)));
         }
       }
       setVoterValues((prev) => {

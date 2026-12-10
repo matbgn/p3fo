@@ -9,7 +9,6 @@ import { PERSISTENCE_CONFIG } from '@/lib/persistence-config';
 import {
   yVoteRankingState,
   initializeCollaboration,
-  isCollaborationEnabled,
   isCollaborationConnected,
 } from '@/lib/collaboration';
 
@@ -73,10 +72,9 @@ function useVoteRankingLiveState(voteId: string | undefined) {
       setState(null);
       return;
     }
-    if (!isCollaborationEnabled()) {
-      setState(null);
-      return;
-    }
+    // Subscribe unconditionally: collaboration may only be enabled after the
+    // access model loads, and a one-shot guard here would miss the initial
+    // provider sync and later updates entirely.
     const id = voteId;
     const read = () => {
       const next = parseRankingLiveState(yVoteRankingState.get(id));

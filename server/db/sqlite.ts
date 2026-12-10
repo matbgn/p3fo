@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
+import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
+import { nearestScopeId } from '../../src/lib/scope-tree.js';
 import type {
   TaskEntity,
   UserSettingsEntity,
@@ -29,7 +31,9 @@ import type {
   BoardSnapshot,
   BoardSnapshotSummary,
   BoardSnapshotType,
-  CreateBoardSnapshotInput
+  CreateBoardSnapshotInput,
+  AccessRoleEntity,
+  AccessGrantEntity,
 } from '../../src/lib/persistence-types.js';
 import {
   BoardSnapshotNotFoundError,
@@ -66,6 +70,7 @@ interface TaskDbRow {
   priority: number | null;
   userId: string | null;
   roleId: string | null;
+  scopeCircleId: string | null;
   linkedVoteIds: string | null;
   blockedSince: string | null;
   plannedDate: string | null;
@@ -76,6 +81,22 @@ interface TaskDbRow {
   seriesId: string | null;
   occurrenceDate: string | null;
   deletedAt: string | null;
+}
+
+/** Map a raw `tasks` row to the entity shape in one place so every read path
+ * (list, by-id and bulk-by-ids) stays consistent. */
+function mapSqliteTaskRow(row: TaskDbRow): TaskEntity {
+  return {
+    ...row,
+    urgent: Boolean(row.urgent),
+    impact: Boolean(row.impact),
+    majorIncident: Boolean(row.majorIncident),
+    sprintTarget: Boolean(row.sprintTarget),
+    timer: row.timer ? JSON.parse(row.timer) : { startTime: null, elapsedTime: 0, isRunning: false },
+    updatedAt: row.updatedAt ?? undefined,
+    linkedVoteIds: row.linkedVoteIds ? JSON.parse(row.linkedVoteIds) : undefined,
+    blockedSince: row.blockedSince ?? undefined,
+  };
 }
 
 interface UserSettingsDbRow {
@@ -100,6 +121,10 @@ interface UserSettingsDbRow {
   archived: number | null;
   hasSeenProductTour: number | null;
   productTourVersion: number | null;
+  oidcSub: string | null;
+  oidcIssuer: string | null;
+  email: string | null;
+  emailVerified: number | null;
 }
 
 interface AppSettingsDbRow {
@@ -145,6 +170,30 @@ interface CircleDbRow {
   updatedAt: string;
 }
 
+interface AccessRoleDbRow {
+  id: string;
+  name: string;
+  description: string | null;
+  permissions: string;
+  parentRoleIds: string;
+  features: string;
+  system: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AccessGrantDbRow {
+  id: string;
+  userId: string;
+  roleId: string;
+  scopeCircleId: string;
+  effect: 'allow' | 'deny';
+  includeDescendants: number;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface ReminderDbRow {
   id: string;
   userId: string;
@@ -169,6 +218,7 @@ interface ReminderDbRow {
 interface FrameworkDbRow {
   id: string;
   name: string;
+  scopeCircleId: string | null;
   frameworkType: string;
   parentId: string | null;
   categories: string;
@@ -186,6 +236,7 @@ interface VoteDbRow {
   config: string;
   outcome: string | null;
   linkedTaskId: string | null;
+  scopeCircleId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -330,8 +381,46 @@ export async function createSqliteClient(dbFile: string = './p3fo.db'): Promise<
   return new SqliteClient(db);
 }
 
+/**
+ * Rows still carrying the legacy `'root'` sentinel (or NULL for tasks). The
+ * sprintState branch only counts as pending when neither a legacy `'root'` nor
+ * a real-root scoped row exists yet; gating it on the whole table let any
+ * single circle's sprint write suppress the historical root sprint forever.
+ * The statement text is shared with the Postgres client (see legacy-scopes.ts).
+ */
+const LEGACY_SCOPES_PENDING_SQL = buildLegacyScopesPendingSql(() => '?');
+
 class SqliteClient implements DbClient {
+  /**
+   * Serializes access-grant mutations. `node:sqlite` is synchronous, but the
+   * read-check-write spans several awaited statements, so two requests could
+   * interleave between them; a promise queue keeps the last-owner invariant
+   * atomic without a cross-replica lock (single-writer deployment).
+   */
+  private accessGrantLock: Promise<void> = Promise.resolve();
+
   constructor(private db: DatabaseSync) { }
+
+  async withBootstrapLock<T>(fn: () => Promise<T>): Promise<T> {
+    // `node:sqlite` is a single synchronous connection, so statements execute
+    // one at a time on this process; no cross-replica lock is available or
+    // needed for the single-writer SQLite deployment.
+    return fn();
+  }
+
+  async withAccessGrantLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.accessGrantLock;
+    let release!: () => void;
+    this.accessGrantLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   async initialize(): Promise<void> {
     // Create tables FIRST before attempting migrations
@@ -382,6 +471,10 @@ class SqliteClient implements DbClient {
         "username" TEXT NOT NULL,
         "logo" TEXT,
         "hasCompletedOnboarding" BOOLEAN DEFAULT 0,
+        "oidcSub" TEXT,
+        "oidcIssuer" TEXT,
+        "email" TEXT,
+        "emailVerified" BOOLEAN DEFAULT 0,
         "workload" REAL DEFAULT 60,
         "splitTime" TEXT DEFAULT '13:00',
         "monthlyBalances" TEXT, -- JSON string
@@ -397,6 +490,53 @@ class SqliteClient implements DbClient {
         "productTourVersion" INTEGER DEFAULT 0
       )
     `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "accessRoles" (
+        "id" TEXT PRIMARY KEY,
+        "name" TEXT NOT NULL,
+        "description" TEXT,
+        "permissions" TEXT NOT NULL,
+        "parentRoleIds" TEXT NOT NULL DEFAULT '[]',
+        "features" TEXT NOT NULL DEFAULT '{}',
+        "system" INTEGER NOT NULL DEFAULT 0,
+        "createdAt" TEXT NOT NULL,
+        "updatedAt" TEXT NOT NULL
+      )
+    `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "sessions" (
+        "idHash" TEXT PRIMARY KEY,
+        "userId" TEXT NOT NULL,
+        "csrfSecret" TEXT NOT NULL,
+        "claims" TEXT NOT NULL DEFAULT '{}',
+        "createdAt" TEXT NOT NULL,
+        "expiresAt" TEXT NOT NULL,
+        "lastSeenAt" TEXT NOT NULL,
+        "revokedAt" TEXT
+      )
+    `);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_sessions_user" ON "sessions"("userId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_sessions_expiry" ON "sessions"("expiresAt")`);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "accessGrants" (
+        "id" TEXT PRIMARY KEY,
+        "userId" TEXT NOT NULL,
+        "roleId" TEXT NOT NULL,
+        "scopeCircleId" TEXT NOT NULL,
+        "effect" TEXT NOT NULL CHECK ("effect" IN ('allow', 'deny')),
+        "includeDescendants" INTEGER NOT NULL DEFAULT 1,
+        "createdBy" TEXT,
+        "createdAt" TEXT NOT NULL,
+        "updatedAt" TEXT NOT NULL
+      )
+    `);
+
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_access_grants_userId" ON "accessGrants"("userId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_access_grants_scope" ON "accessGrants"("scopeCircleId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_access_grants_role" ON "accessGrants"("roleId")`);
 
     // Create appSettings table
     this.db.exec(`
@@ -514,6 +654,22 @@ class SqliteClient implements DbClient {
       CREATE TABLE IF NOT EXISTS "sprintState" (
           "id" INTEGER PRIMARY KEY,
           "data" TEXT NOT NULL -- JSON string
+        )
+        `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
+          "scopeCircleId" TEXT PRIMARY KEY,
+          "data" TEXT NOT NULL
+        )
+        `);
+
+    // Marker for one-off legacy-scope migrations whose source row is preserved
+    // for rollback (mirrors the Postgres table).
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "legacyScopeMigrations" (
+          "name" TEXT PRIMARY KEY,
+          "completedAt" TEXT NOT NULL
         )
         `);
 
@@ -848,6 +1004,41 @@ class SqliteClient implements DbClient {
     addColumn('userSettings', 'archived', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
+    addColumn('userSettings', 'oidcSub', 'TEXT');
+    addColumn('userSettings', 'oidcIssuer', 'TEXT');
+    addColumn('userSettings', 'email', 'TEXT');
+    addColumn('userSettings', 'emailVerified', 'BOOLEAN DEFAULT 0');
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_userSettings_oidc" ON "userSettings"("oidcIssuer", "oidcSub") WHERE "oidcSub" IS NOT NULL`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_userSettings_email" ON "userSettings"("email")`);
+
+    addColumn('tasks', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('votes', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('frameworks', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('boardSnapshots', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('reminders', 'scopeCircleId', 'TEXT');
+    addColumn('pomodoroSessions', 'scopeCircleId', 'TEXT');
+    addColumn('fertilizationBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('dreamBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    addColumn('salaryBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    // Only the tables that are actually scope-filtered keep a scope index.
+    // Reminders and pomodoro sessions are per-user private data with no scope
+    // reader: leaving them out keeps them from re-flagging the legacy pending
+    // migration each time a new row is written. Existing rows already received
+    // the legacy 'root' sentinel from ADD COLUMN ... DEFAULT, so no NULL
+    // normalization runs at startup; POST /api/migrate-legacy-scopes owns any
+    // legacy rewrite (including a straggling NULL).
+    for (const table of LEGACY_SCOPED_TABLES) {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
+    }
+    // Scope filters use COALESCE("scopeCircleId", 'root'), which a plain column
+    // index cannot satisfy. Add matching expression indexes so those filters
+    // stay index-backed instead of falling back to a scan.
+    for (const table of LEGACY_SCOPED_TABLES) {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope_coalesce" ON "${table}"(COALESCE("scopeCircleId", 'root'))`);
+    }
+    for (const table of LEGACY_BOARD_TABLES) {
+      this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
+    }
 
     // AppSettings columns
     runMigration('appSettings', 'split_time', 'splitTime');
@@ -876,6 +1067,12 @@ class SqliteClient implements DbClient {
 
     // Tasks organizational role link
     addColumn('tasks', 'roleId', 'TEXT');
+    // The legacy-scope migration places role-linked tasks with an UPDATE
+    // filtered on `roleId`. Build the index here, after the column is guaranteed
+    // to exist, so every SQLite database gets it. The priority table rebuild
+    // below recreates it for databases that take that branch; Postgres builds the
+    // equivalent index in `ensureScopeIndexes`, so this keeps the backends aligned.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
 
     // Tasks linkedVoteIds column
     addColumn('tasks', 'linkedVoteIds', 'TEXT');
@@ -1039,6 +1236,7 @@ class SqliteClient implements DbClient {
               "updatedAt" TEXT,
               "userId" TEXT,
               "roleId" TEXT,
+              "scopeCircleId" TEXT DEFAULT 'root',
               "linkedVoteIds" TEXT,
               "blockedSince" TEXT,
               "plannedDate" TEXT,
@@ -1060,20 +1258,28 @@ class SqliteClient implements DbClient {
             INSERT INTO "tasks_new" (
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
-              "priority", "updatedAt", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
+              "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
               "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             )
             SELECT
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
-              "priority", "updatedAt", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
+              "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
               "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             FROM "tasks";
           `);
           this.db.exec(`DROP TABLE "tasks";`);
           this.db.exec(`ALTER TABLE "tasks_new" RENAME TO "tasks";`);
-          // Recreate index dropped with the table.
-          this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_priority" ON "tasks"("priority")`);
+          // Recreate indexes dropped with the table.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_priority" ON "tasks"("priority")`);
+    // The legacy-scope migration places role-linked tasks with an UPDATE
+    // filtered on `roleId`; without this each role iteration scans the table.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
+    // The rebuild dropped the scope indexes created earlier in migrateSchema.
+    // Recreate them on the rebuilt table, otherwise scoped task filters fall back
+    // to a full scan (and the `scopeCircleId` column must survive the copy).
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope" ON "tasks"("scopeCircleId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope_coalesce" ON "tasks"(COALESCE("scopeCircleId", 'root'))`);
           console.log('tasks.priority migrated to REAL.');
         } finally {
           if (wasFkEnabled) this.db.exec('PRAGMA foreign_keys = ON');
@@ -1099,7 +1305,7 @@ class SqliteClient implements DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1107,6 +1313,11 @@ class SqliteClient implements DbClient {
     if (userId) {
       conditions.push('"userId" = ?');
       params.push(userId);
+    }
+
+    if (options?.parentId) {
+      conditions.push('"parentId" = ?');
+      params.push(options.parentId);
     }
 
     if (excludeStatuses && excludeStatuses.length > 0) {
@@ -1132,6 +1343,14 @@ class SqliteClient implements DbClient {
 
     if (includeSubtasks === false) {
       conditions.push('"parentId" IS NULL');
+    }
+
+    if (options?.scopeIds && options.scopeIds.length > 0) {
+      // `json_each` binds the whole scope set as one parameter. An IN-list with
+      // one placeholder per readable circle made the statement grow with the
+      // workspace's circle count for an un-scoped list request.
+      conditions.push(`COALESCE("scopeCircleId", 'root') IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(Array.from(new Set(options.scopeIds))));
     }
 
     // Soft-deleted tombstone rows stay in the table so recurrence expansion can
@@ -1164,17 +1383,7 @@ class SqliteClient implements DbClient {
 
     const rows = this.db.prepare(sql).all(...params) as unknown as TaskDbRow[];
 
-    const data = rows.map(row => ({
-      ...row,
-      urgent: Boolean(row.urgent),
-      impact: Boolean(row.impact),
-      majorIncident: Boolean(row.majorIncident),
-      sprintTarget: Boolean(row.sprintTarget),
-      timer: row.timer ? JSON.parse(row.timer) : { startTime: null, elapsedTime: 0, isRunning: false },
-      updatedAt: row.updatedAt ?? undefined,
-      linkedVoteIds: row.linkedVoteIds ? JSON.parse(row.linkedVoteIds) : undefined,
-      blockedSince: row.blockedSince ?? undefined,
-    }));
+    const data = rows.map(mapSqliteTaskRow);
 
     return { data, total };
   }
@@ -1184,17 +1393,17 @@ class SqliteClient implements DbClient {
     if (!row) {
       return null;
     }
-    return {
-      ...row,
-      urgent: Boolean(row.urgent),
-      impact: Boolean(row.impact),
-      majorIncident: Boolean(row.majorIncident),
-      sprintTarget: Boolean(row.sprintTarget),
-      timer: row.timer ? JSON.parse(row.timer) : { startTime: null, elapsedTime: 0, isRunning: false },
-      updatedAt: row.updatedAt ?? undefined,
-      linkedVoteIds: row.linkedVoteIds ? JSON.parse(row.linkedVoteIds) : undefined,
-      blockedSince: row.blockedSince ?? undefined,
-    };
+    return mapSqliteTaskRow(row);
+  }
+
+  async getTasksByIds(ids: string[]): Promise<TaskEntity[]> {
+    if (ids.length === 0) return [];
+    // `json_each` binds the whole id list as one parameter, so a bulk
+    // authorization costs one statement instead of one per requested id.
+    const rows = this.db
+      .prepare('SELECT * FROM "tasks" WHERE "id" IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(Array.from(new Set(ids)))) as unknown as TaskDbRow[];
+    return rows.map(mapSqliteTaskRow);
   }
 
   async createTask(input: Partial<TaskEntity>): Promise<TaskEntity> {
@@ -1221,6 +1430,7 @@ class SqliteClient implements DbClient {
       userId: input.userId || null,
       parentId: input.parentId || null,
       roleId: input.roleId || null,
+      scopeCircleId: input.scopeCircleId || 'root',
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince || null,
@@ -1259,6 +1469,7 @@ class SqliteClient implements DbClient {
       priority: newTask.priority,
       userId: newTask.userId,
       roleId: newTask.roleId,
+      scopeCircleId: newTask.scopeCircleId ?? 'root',
       linkedVoteIds: newTask.linkedVoteIds ? JSON.stringify(newTask.linkedVoteIds) : null,
       blockedSince: newTask.blockedSince,
       plannedDate: newTask.plannedDate,
@@ -1272,8 +1483,8 @@ class SqliteClient implements DbClient {
     };
 
     this.db.prepare(`
-      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
+      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
+      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @scopeCircleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
     `).run(params);
 
     return newTask;
@@ -1309,6 +1520,7 @@ class SqliteClient implements DbClient {
       priority: updated.priority,
       userId: updated.userId,
       roleId: updated.roleId,
+      scopeCircleId: updated.scopeCircleId ?? 'root',
       linkedVoteIds: updated.linkedVoteIds ? JSON.stringify(updated.linkedVoteIds) : null,
       blockedSince: updated.blockedSince ?? null,
       plannedDate: updated.plannedDate ?? null,
@@ -1343,6 +1555,7 @@ class SqliteClient implements DbClient {
         "priority" = @priority,
         "userId" = @userId,
         "roleId" = @roleId,
+        "scopeCircleId" = @scopeCircleId,
         "linkedVoteIds" = @linkedVoteIds,
         "blockedSince" = @blockedSince,
         "plannedDate" = @plannedDate,
@@ -1435,8 +1648,8 @@ class SqliteClient implements DbClient {
     }
 
     const insertStmt = this.db.prepare(`
-      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
-      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
+      INSERT INTO "tasks"("id", "parentId", "title", "createdAt", "updatedAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget", "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes", "priority", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime", "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt")
+      VALUES(@id, @parentId, @title, @createdAt, @updatedAt, @triageStatus, @urgent, @impact, @majorIncident, @sprintTarget, @difficulty, @timer, @category, @terminationDate, @dueDate, @dueTime, @completedAt, @comment, @durationInMinutes, @priority, @userId, @roleId, @scopeCircleId, @linkedVoteIds, @blockedSince, @plannedDate, @plannedTime, @plannedPosition, @color, @recurrence, @seriesId, @occurrenceDate, @deletedAt)
       ON CONFLICT("id") DO UPDATE SET
       "parentId" = excluded."parentId",
         "title" = excluded."title",
@@ -1458,6 +1671,7 @@ class SqliteClient implements DbClient {
         "priority" = excluded."priority",
         "userId" = excluded."userId",
         "roleId" = excluded."roleId",
+        "scopeCircleId" = excluded."scopeCircleId",
         "linkedVoteIds" = excluded."linkedVoteIds",
         "blockedSince" = excluded."blockedSince",
         "plannedDate" = excluded."plannedDate",
@@ -1500,6 +1714,7 @@ class SqliteClient implements DbClient {
           priority: task.priority,
           userId: task.userId,
           roleId: task.roleId ?? null,
+          scopeCircleId: task.scopeCircleId ?? 'root',
           linkedVoteIds: task.linkedVoteIds ? JSON.stringify(task.linkedVoteIds) : null,
           blockedSince: task.blockedSince ?? null,
           plannedDate: task.plannedDate ?? null,
@@ -1570,6 +1785,10 @@ class SqliteClient implements DbClient {
       archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
+      oidcSub: row.oidcSub ?? null,
+      oidcIssuer: row.oidcIssuer ?? null,
+      email: row.email ?? null,
+      emailVerified: Boolean(row.emailVerified),
     };
   }
 
@@ -1599,11 +1818,15 @@ class SqliteClient implements DbClient {
       archived: updated.archived ? 1 : 0,
       hasSeenProductTour: updated.hasSeenProductTour ? 1 : 0,
       productTourVersion: updated.productTourVersion ?? 0,
+      oidcSub: updated.oidcSub ?? null,
+      oidcIssuer: updated.oidcIssuer ?? null,
+      email: updated.email ?? null,
+      emailVerified: updated.emailVerified ? 1 : 0,
     };
 
     this.db.prepare(`
-      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion")
-      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @archived, @hasSeenProductTour, @productTourVersion)
+      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion", "oidcSub", "oidcIssuer", "email", "emailVerified")
+      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @archived, @hasSeenProductTour, @productTourVersion, @oidcSub, @oidcIssuer, @email, @emailVerified)
       ON CONFLICT("userId") DO UPDATE SET
       "username" = excluded."username",
         "logo" = excluded."logo",
@@ -1624,7 +1847,11 @@ class SqliteClient implements DbClient {
         "nonActionPeriodHours" = excluded."nonActionPeriodHours",
         "archived" = excluded."archived",
         "hasSeenProductTour" = excluded."hasSeenProductTour",
-        "productTourVersion" = excluded."productTourVersion"
+        "productTourVersion" = excluded."productTourVersion",
+        "oidcSub" = excluded."oidcSub",
+        "oidcIssuer" = excluded."oidcIssuer",
+        "email" = excluded."email",
+        "emailVerified" = excluded."emailVerified"
           `).run(params);
 
     return updated;
@@ -1648,6 +1875,10 @@ class SqliteClient implements DbClient {
       archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
+      oidcSub: row.oidcSub ?? null,
+      oidcIssuer: row.oidcIssuer ?? null,
+      email: row.email ?? null,
+      emailVerified: Boolean(row.emailVerified),
     }));
   }
 
@@ -1673,6 +1904,12 @@ class SqliteClient implements DbClient {
     try {
       this.db.prepare('DELETE FROM "qolSurvey" WHERE "userId" = ?').run(userId);
       this.db.prepare('DELETE FROM "userSettings" WHERE "userId" = ?').run(userId);
+      // A deleted account must not keep authenticating or authorizing: remove
+      // its live sessions and access grants in the same transaction, otherwise
+      // an existing cookie stays valid until the session TTL and the orphaned
+      // grants keep granting access (and can leave a ghost owner grant).
+      this.db.prepare('DELETE FROM "sessions" WHERE "userId" = ?').run(userId);
+      this.db.prepare('DELETE FROM "accessGrants" WHERE "userId" = ?').run(userId);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1685,6 +1922,11 @@ class SqliteClient implements DbClient {
     try {
       this.db.prepare('DELETE FROM "qolSurvey"').run();
       this.db.prepare('DELETE FROM "userSettings"').run();
+      // Clearing every user also invalidates every session and revokes the
+      // now-orphaned grants; the next sign-in re-provisions ownership so a
+      // wiped workspace is not left owned by a ghost grant.
+      this.db.prepare('DELETE FROM "sessions"').run();
+      this.db.prepare('DELETE FROM "accessGrants"').run();
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1816,45 +2058,168 @@ class SqliteClient implements DbClient {
     this.db.prepare('DELETE FROM "filters" WHERE "id" = 1').run();
   }
 
-  // Fertilization Board
-  async getFertilizationBoardState(): Promise<FertilizationBoardEntity | null> {
-    const row = this.db.prepare('SELECT data FROM "fertilizationBoard" WHERE "id" = 1').get() as { data?: string } | undefined;
-    return row?.data ? JSON.parse(row.data) : null;
+  async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
+    if (rootScopeId === 'root') return false;
+    return Boolean(
+      this.db
+        .prepare(LEGACY_SCOPES_PENDING_SQL)
+        .get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId),
+    );
   }
 
-  async updateFertilizationBoardState(state: FertilizationBoardEntity): Promise<void> {
+  async findStrandedLegacyScopes(rootScopeId: string): Promise<string[]> {
+    if (rootScopeId === 'root') return [];
+    const stranded: string[] = [];
+    // One-row-per-scope tables: the admin migration preserves a legacy 'root'
+    // row when a real-root row already exists (rollback safety), so it can no
+    // longer be renamed and must be reconciled by hand.
+    for (const table of LEGACY_ONE_ROW_TABLES) {
+      const row = this.db
+        .prepare(
+          `SELECT 1 FROM "${table}" WHERE "scopeCircleId" = 'root' AND EXISTS (SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?)`,
+        )
+        .get(rootScopeId);
+      if (row) stranded.push(table);
+    }
+    // The legacy single-row `sprintState` is preserved after a successful copy
+    // so a rolled-back pre-upgrade replica still reads sprint ceremony state.
+    // The `legacyScopeMigrations` marker distinguishes that completed copy from a
+    // skipped one (a scoped sprint write created a real-root row first).
+    const legacySprint = this.db
+      .prepare(
+        `SELECT 1 FROM "sprintState"
+           WHERE "id" = 1 AND "data" IS NOT NULL
+             AND EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?)
+             AND NOT EXISTS (SELECT 1 FROM "legacyScopeMigrations" WHERE "name" = 'sprintState')`,
+      )
+      .get(rootScopeId);
+    if (legacySprint) stranded.push('sprintState');
+    return stranded;
+  }
+
+  async migrateLegacyScopes(rootScopeId: string): Promise<void> {
+    if (rootScopeId === 'root') return;
+    // Cheap idempotency guard: skip the full-table rewrite once nothing is left
+    // under the legacy 'root' sentinel (or NULL for tasks).
+    if (!this.db.prepare(LEGACY_SCOPES_PENDING_SQL).get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId)) return;
+    // `node:sqlite` is synchronous, so a single full-table transaction blocks the
+    // event loop (and every other request) for the whole rewrite. Split it into
+    // short per-phase transactions and yield between them; every phase is
+    // idempotent, so an interrupted run safely resumes on the next call.
+    const runInTransaction = <T>(fn: () => T): T => {
+      this.db.exec('BEGIN');
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    };
+    const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    // Phase 1: copy the legacy single-row sprint state into the scoped table.
+    // Only when no root-scoped destination row already exists. Preserve the
+    // legacy source row so a rolled-back pre-upgrade replica still reads sprint
+    // ceremony state; record completion in `legacyScopeMigrations` so a skipped
+    // copy is still distinguishable from a successful one in findStrandedLegacyScopes.
+    runInTransaction(() => {
+      const result = this.db.prepare(`INSERT OR IGNORE INTO "sprintStateScoped"("scopeCircleId", "data") SELECT 'root', "data" FROM "sprintState" WHERE "id" = 1 AND "data" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" IN ('root', ?))`).run(rootScopeId);
+      if (Number(result.changes) > 0) {
+        this.db.prepare(`INSERT OR REPLACE INTO "legacyScopeMigrations"("name", "completedAt") VALUES ('sprintState', ?)`).run(new Date().toISOString());
+      }
+    });
+    await yieldToEventLoop();
+
+    // Phase 2: place legacy role-linked tasks in the role's enclosing circle.
+    // One transaction (and a yield) per role keeps the synchronous rewrite from
+    // blocking the event loop for the whole workspace and releases locks early;
+    // each UPDATE is idempotent and the phase resumes safely.
+    const circles = this.db.prepare('SELECT "id", "parentId", "nodeType" FROM "circles"').all() as Array<{ id: string; parentId: string | null; nodeType: string }>;
+    const roleRows = this.db.prepare('SELECT DISTINCT "roleId" FROM "tasks" WHERE "roleId" IS NOT NULL').all() as Array<{ roleId: string }>;
+    for (const { roleId } of roleRows) {
+      const scopeId = nearestScopeId(circles, roleId);
+      if (!scopeId) continue;
+      runInTransaction(() => {
+        // Only the legacy sentinel/NULL is unmigrated. Including the real
+        // root scope id here would re-run the placement on every startup and
+        // silently pull a deliberately root-scoped role task into the role's
+        // circle each boot.
+        this.db.prepare('UPDATE "tasks" SET "scopeCircleId" = ? WHERE "roleId" = ? AND ("scopeCircleId" IS NULL OR "scopeCircleId" = \'root\')').run(scopeId, roleId);
+      });
+      await yieldToEventLoop();
+    }
+    await yieldToEventLoop();
+
+    // Phase 3: rewrite each legacy-scoped table in bounded batches. `node:sqlite`
+    // is synchronous, so a single full-table UPDATE would block the event loop;
+    // each batch commits separately and yields before the next.
+    for (const table of LEGACY_SCOPED_TABLES) {
+      for (;;) {
+        const changes = runInTransaction(() =>
+          this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "id" IN (SELECT "id" FROM "${table}" WHERE "scopeCircleId" = 'root' OR "scopeCircleId" IS NULL LIMIT ?)`).run(rootScopeId, LEGACY_MIGRATION_BATCH_SIZE).changes,
+        );
+        if (Number(changes) === 0) break;
+        await yieldToEventLoop();
+      }
+    }
+
+    // Phase 4: rename the one-row-per-scope tables when no destination exists.
+    runInTransaction(() => {
+      const sprintTarget = this.db.prepare('SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(rootScopeId);
+      // If a destination row already exists, keep the legacy 'root' row instead
+      // of deleting it. Deleting silently discarded state that a mixed-version
+      // rollout could still write under 'root', and made rollback unsafe.
+      if (!sprintTarget) this.db.prepare(`UPDATE "sprintStateScoped" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
+      for (const table of LEGACY_BOARD_TABLES) {
+        const target = this.db.prepare(`SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?`).get(rootScopeId);
+        // Preserve the legacy 'root' row when a destination row exists; do not
+        // delete it (see sprint state note above).
+        if (!target) this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
+      }
+    });
+  }
+
+  // Fertilization Board
+  async getFertilizationBoardState(scopeCircleId = 'root'): Promise<FertilizationBoardEntity | null> {
+    const row = this.db.prepare('SELECT data FROM "fertilizationBoard" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
+    return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
+  }
+
+  async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "fertilizationBoard"("id", "data")
-      VALUES(1, @data)
-      ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
-        `).run({ data: JSON.stringify(state) });
+      INSERT INTO "fertilizationBoard"("id", "scopeCircleId", "data")
+      VALUES((SELECT COALESCE(MAX("id"), 0) + 1 FROM "fertilizationBoard"), @scopeCircleId, @data)
+      ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
+        `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
   }
 
   // Dream Board
-  async getDreamBoardState(): Promise<DreamBoardEntity | null> {
-    const row = this.db.prepare('SELECT data FROM "dreamBoard" WHERE "id" = 1').get() as { data?: string } | undefined;
-    return row?.data ? JSON.parse(row.data) : null;
+  async getDreamBoardState(scopeCircleId = 'root'): Promise<DreamBoardEntity | null> {
+    const row = this.db.prepare('SELECT data FROM "dreamBoard" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
+    return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
   }
 
-  async updateDreamBoardState(state: DreamBoardEntity): Promise<void> {
+  async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "dreamBoard"("id", "data")
-      VALUES(1, @data)
-      ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
-        `).run({ data: JSON.stringify(state) });
+      INSERT INTO "dreamBoard"("id", "scopeCircleId", "data")
+      VALUES((SELECT COALESCE(MAX("id"), 0) + 1 FROM "dreamBoard"), @scopeCircleId, @data)
+      ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
+        `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
     const rows = this.db
       .prepare(
-        `SELECT "id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+        `SELECT "id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
                 "schemaVersion", "cardCount", "groupCount", "sizeBytes"
          FROM "boardSnapshots"
-         WHERE "boardType" = ?
+         WHERE "boardType" = ? AND COALESCE("scopeCircleId", 'root') = ?
          ORDER BY "createdAt" DESC, "id" DESC`,
       )
-      .all(boardType) as Record<string, unknown>[];
+      .all(boardType, scopeCircleId) as Record<string, unknown>[];
     return rows.map(row => snapshotRowToSummary(row));
   }
 
@@ -1870,31 +2235,32 @@ class SqliteClient implements DbClient {
     } as BoardSnapshot;
   }
 
-  private pruneBoardSnapshots(boardType: BoardSnapshotType): void {
+  private pruneBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): void {
     this.db
       .prepare(
         `DELETE FROM "boardSnapshots"
-         WHERE "boardType" = ? AND "id" NOT IN (
+         WHERE "boardType" = ? AND COALESCE("scopeCircleId", 'root') = ? AND "id" NOT IN (
            SELECT "id" FROM "boardSnapshots"
-           WHERE "boardType" = ?
+           WHERE "boardType" = ? AND COALESCE("scopeCircleId", 'root') = ?
            ORDER BY "createdAt" DESC, "id" DESC
            LIMIT ?
          )`,
       )
-      .run(boardType, boardType, MAX_SNAPSHOTS_PER_BOARD);
+      .run(boardType, scopeCircleId, boardType, scopeCircleId, MAX_SNAPSHOTS_PER_BOARD);
   }
 
   private insertBoardSnapshot(snapshot: BoardSnapshot): void {
     this.db
       .prepare(
         `INSERT INTO "boardSnapshots"
-           ("id", "boardType", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
+           ("id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
             "schemaVersion", "cardCount", "groupCount", "sizeBytes", "data")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         snapshot.id,
         snapshot.boardType,
+        snapshot.scopeCircleId ?? 'root',
         snapshot.title,
         snapshot.createdAt,
         snapshot.createdBy,
@@ -1923,6 +2289,7 @@ class SqliteClient implements DbClient {
       const snapshot = withSnapshotMetrics({
         id: randomUUID(),
         boardType: input.boardType,
+        scopeCircleId: input.scopeCircleId ?? 'root',
         title: input.title,
         createdAt,
         createdBy: input.createdBy,
@@ -1933,7 +2300,7 @@ class SqliteClient implements DbClient {
       } as BoardSnapshot);
 
       this.insertBoardSnapshot(snapshot);
-      this.pruneBoardSnapshots(input.boardType);
+      this.pruneBoardSnapshots(input.boardType, input.scopeCircleId ?? 'root');
       const summary = snapshotRowToSummary(snapshot as unknown as Record<string, unknown>);
       this.db.exec('COMMIT');
       return summary;
@@ -1965,12 +2332,15 @@ class SqliteClient implements DbClient {
   ): Promise<void> {
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('DELETE FROM "boardSnapshots" WHERE "boardType" = ?').run(boardType);
+      const scopes = new Set(snapshots.map((snapshot) => snapshot.scopeCircleId ?? 'root'));
+      for (const scope of scopes) {
+        this.db.prepare('DELETE FROM "boardSnapshots" WHERE "boardType" = ? AND COALESCE("scopeCircleId", \'root\') = ?').run(boardType, scope);
+      }
       for (const snapshot of snapshots) {
         if (snapshot.boardType !== boardType) continue;
         this.insertBoardSnapshot(withSnapshotMetrics(snapshot));
       }
-      this.pruneBoardSnapshots(boardType);
+      for (const scope of scopes) this.pruneBoardSnapshots(boardType, scope);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1979,42 +2349,50 @@ class SqliteClient implements DbClient {
   }
 
   // Salary Board
-  async getSalaryBoardState(): Promise<SalaryBoardEntity | null> {
-    const row = this.db.prepare('SELECT data FROM "salaryBoard" WHERE "id" = 1').get() as { data?: string } | undefined;
-    return row?.data ? JSON.parse(row.data) : null;
+  async getSalaryBoardState(scopeCircleId = 'root'): Promise<SalaryBoardEntity | null> {
+    const row = this.db.prepare('SELECT data FROM "salaryBoard" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
+    return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
   }
 
-  async updateSalaryBoardState(state: SalaryBoardEntity): Promise<void> {
+  async updateSalaryBoardState(state: SalaryBoardEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "salaryBoard"("id", "data")
-      VALUES(1, @data)
-      ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
-        `).run({ data: JSON.stringify(state) });
+      INSERT INTO "salaryBoard"("id", "scopeCircleId", "data")
+      VALUES((SELECT COALESCE(MAX("id"), 0) + 1 FROM "salaryBoard"), @scopeCircleId, @data)
+      ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
+        `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
   }
 
   // Sprint ceremony
-  async getSprintState(): Promise<SprintStateEntity | null> {
-    const row = this.db.prepare('SELECT data FROM "sprintState" WHERE "id" = 1').get() as { data?: string } | undefined;
-    return row?.data ? JSON.parse(row.data) : null;
+  async getSprintState(scopeCircleId = 'root'): Promise<SprintStateEntity | null> {
+    const row = this.db.prepare('SELECT data FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
+    return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
   }
 
-  async updateSprintState(state: SprintStateEntity): Promise<void> {
+  async getAllSprintStates(): Promise<SprintStateEntity[]> {
+    const rows = this.db.prepare('SELECT scopeCircleId, data FROM "sprintStateScoped"').all() as { scopeCircleId: string; data?: string }[];
+    return rows
+      .filter((row) => row.data)
+      .map((row) => ({ ...JSON.parse(row.data as string), scopeCircleId: row.scopeCircleId }));
+  }
+
+  async updateSprintState(state: SprintStateEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "sprintState"("id", "data")
-      VALUES(1, @data)
-      ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
-        `).run({ data: JSON.stringify(state) });
+      INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
+      VALUES(@scopeCircleId, @data)
+      ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
+        `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
   }
 
   async compareAndUpdateSprintState(
     state: SprintStateEntity,
     expectedUpdatedAt: string | null,
+    scopeCircleId = 'root',
   ): Promise<boolean> {
     // IMMEDIATE takes the write lock before the read so another server process
     // sharing this file cannot commit between our compare and our write.
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const row = this.db.prepare('SELECT data FROM "sprintState" WHERE "id" = 1').get() as
+      const row = this.db.prepare('SELECT data FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(scopeCircleId) as
         | { data?: string }
         | undefined;
       const current = row?.data ? (JSON.parse(row.data) as SprintStateEntity) : null;
@@ -2024,10 +2402,10 @@ class SqliteClient implements DbClient {
       }
 
       this.db.prepare(`
-        INSERT INTO "sprintState"("id", "data")
-        VALUES(1, @data)
-        ON CONFLICT("id") DO UPDATE SET "data" = excluded."data"
-          `).run({ data: JSON.stringify(state) });
+        INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
+        VALUES(@scopeCircleId, @data)
+        ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
+          `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
       this.db.exec('COMMIT');
       return true;
     } catch (error) {
@@ -2053,6 +2431,244 @@ class SqliteClient implements DbClient {
       VALUES(?, ?, ?, ?)
       ON CONFLICT("sprintId", "userId") DO NOTHING
         `).run(sprintId, userId, JSON.stringify(answers), new Date().toISOString());
+  }
+
+  // Auth sessions
+  async createSession(session: SessionRecord): Promise<void> {
+    this.db.prepare(`
+      INSERT INTO "sessions"("idHash", "userId", "csrfSecret", "claims", "createdAt", "expiresAt", "lastSeenAt", "revokedAt")
+      VALUES(@idHash, @userId, @csrfSecret, @claims, @createdAt, @expiresAt, @lastSeenAt, @revokedAt)
+    `).run({
+      idHash: session.idHash,
+      userId: session.userId,
+      csrfSecret: session.csrfSecret,
+      claims: JSON.stringify(session.claims),
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      lastSeenAt: session.lastSeenAt,
+      revokedAt: session.revokedAt,
+    });
+  }
+
+  async getSession(idHash: string): Promise<SessionRecord | null> {
+    const row = this.db.prepare('SELECT * FROM "sessions" WHERE "idHash" = ?').get(idHash) as
+      | { idHash: string; userId: string; csrfSecret: string; claims: string; createdAt: string; expiresAt: string; lastSeenAt: string; revokedAt: string | null }
+      | undefined;
+    if (!row) return null;
+    return {
+      idHash: row.idHash,
+      userId: row.userId,
+      csrfSecret: row.csrfSecret,
+      claims: JSON.parse(row.claims || '{}'),
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      lastSeenAt: row.lastSeenAt,
+      revokedAt: row.revokedAt ?? null,
+    };
+  }
+
+  async touchSession(idHash: string, lastSeenAt: string): Promise<void> {
+    this.db.prepare('UPDATE "sessions" SET "lastSeenAt" = ? WHERE "idHash" = ?').run(lastSeenAt, idHash);
+  }
+
+  async revokeSession(idHash: string): Promise<void> {
+    this.db.prepare('UPDATE "sessions" SET "revokedAt" = ? WHERE "idHash" = ?').run(new Date().toISOString(), idHash);
+  }
+
+  async deleteExpiredSessions(now: string): Promise<void> {
+    this.db.prepare('DELETE FROM "sessions" WHERE "expiresAt" < ?').run(now);
+  }
+
+  // Access control
+  private mapAccessRoleRow(row: AccessRoleDbRow): AccessRoleEntity {
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description ?? undefined,
+      permissions: JSON.parse(row.permissions),
+      parentRoleIds: JSON.parse(row.parentRoleIds),
+      features: JSON.parse(row.features),
+      system: Boolean(row.system),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private mapAccessGrantRow(row: AccessGrantDbRow): AccessGrantEntity {
+    return {
+      id: row.id,
+      userId: row.userId,
+      roleId: row.roleId,
+      scopeCircleId: row.scopeCircleId,
+      effect: row.effect,
+      includeDescendants: Boolean(row.includeDescendants),
+      createdBy: row.createdBy ?? undefined,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  async listAccessRoles(): Promise<AccessRoleEntity[]> {
+    const rows = this.db.prepare('SELECT * FROM "accessRoles" ORDER BY "system" DESC, "name" ASC')
+      .all() as unknown as AccessRoleDbRow[];
+    return rows.map((row) => this.mapAccessRoleRow(row));
+  }
+
+  async upsertAccessRole(role: AccessRoleEntity): Promise<AccessRoleEntity> {
+    const now = new Date().toISOString();
+    const entity: AccessRoleEntity = {
+      ...role,
+      createdAt: role.createdAt || now,
+      updatedAt: now,
+    };
+    this.db.prepare(`
+      INSERT INTO "accessRoles"("id", "name", "description", "permissions", "parentRoleIds", "features", "system", "createdAt", "updatedAt")
+      VALUES(@id, @name, @description, @permissions, @parentRoleIds, @features, @system, @createdAt, @updatedAt)
+      ON CONFLICT("id") DO UPDATE SET
+        "name" = excluded."name",
+        "description" = excluded."description",
+        "permissions" = excluded."permissions",
+        "parentRoleIds" = excluded."parentRoleIds",
+        "features" = excluded."features",
+        "system" = excluded."system",
+        "updatedAt" = excluded."updatedAt"
+    `).run({
+      id: entity.id,
+      name: entity.name,
+      description: entity.description ?? null,
+      permissions: JSON.stringify(entity.permissions),
+      parentRoleIds: JSON.stringify(entity.parentRoleIds),
+      features: JSON.stringify(entity.features),
+      system: entity.system ? 1 : 0,
+      createdAt: entity.createdAt,
+      updatedAt: entity.updatedAt,
+    });
+    return entity;
+  }
+
+  async deleteAccessRole(roleId: string): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM "accessGrants" WHERE "roleId" = ?').run(roleId);
+      this.db.prepare('DELETE FROM "accessRoles" WHERE "id" = ?').run(roleId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async importAccessRoles(roles: AccessRoleEntity[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO "accessRoles"("id", "name", "description", "permissions", "parentRoleIds", "features", "system", "createdAt", "updatedAt")
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT("id") DO UPDATE SET
+          "name" = excluded."name",
+          "description" = excluded."description",
+          "permissions" = excluded."permissions",
+          "parentRoleIds" = excluded."parentRoleIds",
+          "features" = excluded."features",
+          "system" = excluded."system",
+          "updatedAt" = excluded."updatedAt"
+      `);
+      for (const role of roles) {
+        stmt.run(
+          role.id,
+          role.name,
+          role.description ?? null,
+          JSON.stringify(role.permissions),
+          JSON.stringify(role.parentRoleIds),
+          JSON.stringify(role.features),
+          role.system ? 1 : 0,
+          role.createdAt,
+          role.updatedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async listAccessGrants(userId?: string): Promise<AccessGrantEntity[]> {
+    const rows = userId
+      ? this.db.prepare('SELECT * FROM "accessGrants" WHERE "userId" = ? ORDER BY "createdAt" ASC').all(userId)
+      : this.db.prepare('SELECT * FROM "accessGrants" ORDER BY "createdAt" ASC').all();
+    return (rows as unknown as AccessGrantDbRow[]).map((row) => this.mapAccessGrantRow(row));
+  }
+
+  async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
+    const now = new Date().toISOString();
+    const entity: AccessGrantEntity = {
+      ...grant,
+      createdAt: grant.createdAt || now,
+      updatedAt: now,
+    };
+    this.db.prepare(`
+      INSERT INTO "accessGrants"("id", "userId", "roleId", "scopeCircleId", "effect", "includeDescendants", "createdBy", "createdAt", "updatedAt")
+      VALUES(@id, @userId, @roleId, @scopeCircleId, @effect, @includeDescendants, @createdBy, @createdAt, @updatedAt)
+      ON CONFLICT("id") DO UPDATE SET
+        "userId" = excluded."userId",
+        "roleId" = excluded."roleId",
+        "scopeCircleId" = excluded."scopeCircleId",
+        "effect" = excluded."effect",
+        "includeDescendants" = excluded."includeDescendants",
+        "createdBy" = excluded."createdBy",
+        "updatedAt" = excluded."updatedAt"
+    `).run({
+      id: entity.id,
+      userId: entity.userId,
+      roleId: entity.roleId,
+      scopeCircleId: entity.scopeCircleId,
+      effect: entity.effect,
+      includeDescendants: entity.includeDescendants ? 1 : 0,
+      createdBy: entity.createdBy ?? null,
+      createdAt: entity.createdAt,
+      updatedAt: entity.updatedAt,
+    });
+    return entity;
+  }
+
+  async deleteAccessGrant(grantId: string): Promise<void> {
+    this.db.prepare('DELETE FROM "accessGrants" WHERE "id" = ?').run(grantId);
+  }
+
+  async importAccessGrants(grants: AccessGrantEntity[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO "accessGrants"("id", "userId", "roleId", "scopeCircleId", "effect", "includeDescendants", "createdBy", "createdAt", "updatedAt")
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT("id") DO UPDATE SET
+          "userId" = excluded."userId",
+          "roleId" = excluded."roleId",
+          "scopeCircleId" = excluded."scopeCircleId",
+          "effect" = excluded."effect",
+          "includeDescendants" = excluded."includeDescendants",
+          "createdBy" = excluded."createdBy",
+          "updatedAt" = excluded."updatedAt"
+      `);
+      for (const grant of grants) {
+        stmt.run(
+          grant.id,
+          grant.userId,
+          grant.roleId,
+          grant.scopeCircleId,
+          grant.effect,
+          grant.includeDescendants ? 1 : 0,
+          grant.createdBy ?? null,
+          grant.createdAt,
+          grant.updatedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // Circles (EasyCIRCLE)
@@ -2404,11 +3020,19 @@ class SqliteClient implements DbClient {
     this.db.prepare('DELETE FROM "reminders" WHERE "id" = ?').run(id);
   }
 
-  async deleteRemindersByTaskId(taskId: string): Promise<void> {
+  async deleteRemindersByTaskId(taskId: string, userId?: string): Promise<void> {
+    if (userId) {
+      this.db.prepare('DELETE FROM "reminders" WHERE "taskId" = ? AND "userId" = ?').run(taskId, userId);
+      return;
+    }
     this.db.prepare('DELETE FROM "reminders" WHERE "taskId" = ?').run(taskId);
   }
 
-  async clearAllReminders(): Promise<void> {
+  async clearAllReminders(userId?: string): Promise<void> {
+    if (userId) {
+      this.db.prepare('DELETE FROM "reminders" WHERE "userId" = ?').run(userId);
+      return;
+    }
     this.db.prepare('DELETE FROM "reminders"').run();
   }
 
@@ -2437,6 +3061,7 @@ class SqliteClient implements DbClient {
         "originalTriggerDate" = excluded."originalTriggerDate",
         "state" = excluded."state",
         "updatedAt" = excluded."updatedAt"
+      WHERE "reminders"."userId" = excluded."userId"
     `);
 
     this.db.exec('BEGIN');
@@ -2471,13 +3096,19 @@ class SqliteClient implements DbClient {
   }
 
   // Frameworks
-  async getFrameworks(frameworkType?: string): Promise<FrameworkEntity[]> {
+  async getFrameworks(frameworkType?: string, scopeCircleIds?: string[]): Promise<FrameworkEntity[]> {
     let sql = 'SELECT * FROM "frameworks"';
     const params: string[] = [];
+    const conditions: string[] = [];
     if (frameworkType) {
-      sql += ' WHERE "frameworkType" = ?';
+      conditions.push('"frameworkType" = ?');
       params.push(frameworkType);
     }
+    if (scopeCircleIds && scopeCircleIds.length > 0) {
+      conditions.push(`COALESCE("scopeCircleId", 'root') IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(Array.from(new Set(scopeCircleIds))));
+    }
+    if (conditions.length > 0) sql += ` WHERE ${conditions.join(' AND ')}`;
     sql += ' ORDER BY "createdAt" ASC';
     const rows = this.db.prepare(sql).all(...params) as unknown as FrameworkDbRow[];
     return rows.map(row => this.mapFrameworkDbRowToEntity(row));
@@ -2494,6 +3125,7 @@ class SqliteClient implements DbClient {
     const newFramework: FrameworkEntity = {
       id: input.id || crypto.randomUUID(),
       name: input.name || 'New Framework',
+      scopeCircleId: input.scopeCircleId ?? 'root',
       frameworkType: input.frameworkType || 'intentional',
       parentId: input.parentId ?? null,
       categories: input.categories || [],
@@ -2502,11 +3134,12 @@ class SqliteClient implements DbClient {
     };
 
     this.db.prepare(`
-      INSERT INTO "frameworks"("id", "name", "frameworkType", "parentId", "categories", "createdAt", "updatedAt")
-      VALUES(@id, @name, @frameworkType, @parentId, @categories, @createdAt, @updatedAt)
+      INSERT INTO "frameworks"("id", "name", "scopeCircleId", "frameworkType", "parentId", "categories", "createdAt", "updatedAt")
+      VALUES(@id, @name, @scopeCircleId, @frameworkType, @parentId, @categories, @createdAt, @updatedAt)
     `).run({
       id: newFramework.id,
       name: newFramework.name,
+      scopeCircleId: newFramework.scopeCircleId ?? 'root',
       frameworkType: newFramework.frameworkType,
       parentId: newFramework.parentId,
       categories: JSON.stringify(newFramework.categories),
@@ -2526,6 +3159,7 @@ class SqliteClient implements DbClient {
     this.db.prepare(`
       UPDATE "frameworks" SET
         "name" = @name,
+        "scopeCircleId" = @scopeCircleId,
         "frameworkType" = @frameworkType,
         "parentId" = @parentId,
         "categories" = @categories,
@@ -2534,6 +3168,7 @@ class SqliteClient implements DbClient {
     `).run({
       id: updated.id,
       name: updated.name,
+      scopeCircleId: updated.scopeCircleId ?? 'root',
       frameworkType: updated.frameworkType,
       parentId: updated.parentId,
       categories: JSON.stringify(updated.categories),
@@ -2549,10 +3184,11 @@ class SqliteClient implements DbClient {
 
   async importFrameworks(frameworks: FrameworkEntity[]): Promise<void> {
     const insertStmt = this.db.prepare(`
-      INSERT INTO "frameworks"("id", "name", "frameworkType", "parentId", "categories", "createdAt", "updatedAt")
-      VALUES(@id, @name, @frameworkType, @parentId, @categories, @createdAt, @updatedAt)
+      INSERT INTO "frameworks"("id", "name", "scopeCircleId", "frameworkType", "parentId", "categories", "createdAt", "updatedAt")
+      VALUES(@id, @name, @scopeCircleId, @frameworkType, @parentId, @categories, @createdAt, @updatedAt)
       ON CONFLICT("id") DO UPDATE SET
         "name" = excluded."name",
+        "scopeCircleId" = excluded."scopeCircleId",
         "frameworkType" = excluded."frameworkType",
         "parentId" = excluded."parentId",
         "categories" = excluded."categories",
@@ -2565,6 +3201,7 @@ class SqliteClient implements DbClient {
         insertStmt.run({
           id: framework.id,
           name: framework.name,
+          scopeCircleId: framework.scopeCircleId ?? 'root',
           frameworkType: framework.frameworkType,
           parentId: framework.parentId,
           categories: JSON.stringify(framework.categories),
@@ -2583,6 +3220,7 @@ class SqliteClient implements DbClient {
     return {
       id: row.id,
       name: row.name,
+      scopeCircleId: row.scopeCircleId ?? 'root',
       frameworkType: row.frameworkType as FrameworkType,
       parentId: row.parentId,
       categories: JSON.parse(row.categories || '[]'),
@@ -2592,7 +3230,7 @@ class SqliteClient implements DbClient {
   }
 
   // Votes
-  async getVotes(opts?: { linkedTaskId?: string; ownerId?: string; kind?: VoteKind }): Promise<VoteEntity[]> {
+  async getVotes(opts?: { linkedTaskId?: string; ownerId?: string; kind?: VoteKind; scopeCircleIds?: string[] }): Promise<VoteEntity[]> {
     const conditions: string[] = [];
     const params: string[] = [];
 
@@ -2607,6 +3245,10 @@ class SqliteClient implements DbClient {
     if (opts?.kind) {
       conditions.push("json_extract(\"config\", '$.kind') = ?");
       params.push(opts.kind);
+    }
+    if (opts?.scopeCircleIds && opts.scopeCircleIds.length > 0) {
+      conditions.push(`COALESCE("scopeCircleId", 'root') IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(Array.from(new Set(opts.scopeCircleIds))));
     }
 
     const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
@@ -2686,11 +3328,12 @@ class SqliteClient implements DbClient {
       createdAt: input.createdAt || now,
       updatedAt: input.updatedAt || now,
       linkedTaskId: input.linkedTaskId,
+      scopeCircleId: input.scopeCircleId ?? 'root',
     };
 
     this.db.prepare(`
-      INSERT INTO "votes"("id", "slug", "title", "description", "ownerId", "proposals", "config", "outcome", "linkedTaskId", "createdAt", "updatedAt")
-      VALUES(@id, @slug, @title, @description, @ownerId, @proposals, @config, @outcome, @linkedTaskId, @createdAt, @updatedAt)
+      INSERT INTO "votes"("id", "slug", "title", "description", "ownerId", "proposals", "config", "outcome", "linkedTaskId", "scopeCircleId", "createdAt", "updatedAt")
+      VALUES(@id, @slug, @title, @description, @ownerId, @proposals, @config, @outcome, @linkedTaskId, @scopeCircleId, @createdAt, @updatedAt)
     `).run({
       id: newVote.id,
       slug: newVote.slug,
@@ -2701,6 +3344,7 @@ class SqliteClient implements DbClient {
       config: JSON.stringify(newVote.config),
       outcome: newVote.outcome ? JSON.stringify(newVote.outcome) : null,
       linkedTaskId: newVote.linkedTaskId ?? null,
+      scopeCircleId: newVote.scopeCircleId ?? 'root',
       createdAt: newVote.createdAt,
       updatedAt: newVote.updatedAt,
     });
@@ -2734,6 +3378,7 @@ class SqliteClient implements DbClient {
         "config" = @config,
         "outcome" = @outcome,
         "linkedTaskId" = @linkedTaskId,
+        "scopeCircleId" = @scopeCircleId,
         "updatedAt" = @updatedAt
       WHERE "id" = @id
     `).run({
@@ -2745,6 +3390,7 @@ class SqliteClient implements DbClient {
       config: JSON.stringify(updated.config),
       outcome: updated.outcome ? JSON.stringify(updated.outcome) : null,
       linkedTaskId: updated.linkedTaskId ?? null,
+      scopeCircleId: updated.scopeCircleId ?? 'root',
       updatedAt: updated.updatedAt,
     });
 
@@ -2884,8 +3530,8 @@ class SqliteClient implements DbClient {
 
   async importVotes(items: VoteEntity[]): Promise<void> {
     const insertStmt = this.db.prepare(`
-      INSERT INTO "votes"("id", "slug", "title", "description", "ownerId", "proposals", "config", "outcome", "linkedTaskId", "createdAt", "updatedAt")
-      VALUES(@id, @slug, @title, @description, @ownerId, @proposals, @config, @outcome, @linkedTaskId, @createdAt, @updatedAt)
+      INSERT INTO "votes"("id", "slug", "title", "description", "ownerId", "proposals", "config", "outcome", "linkedTaskId", "scopeCircleId", "createdAt", "updatedAt")
+      VALUES(@id, @slug, @title, @description, @ownerId, @proposals, @config, @outcome, @linkedTaskId, @scopeCircleId, @createdAt, @updatedAt)
       ON CONFLICT("id") DO UPDATE SET
         "slug" = excluded."slug",
         "title" = excluded."title",
@@ -2895,6 +3541,7 @@ class SqliteClient implements DbClient {
         "config" = excluded."config",
         "outcome" = excluded."outcome",
         "linkedTaskId" = excluded."linkedTaskId",
+        "scopeCircleId" = excluded."scopeCircleId",
         "updatedAt" = excluded."updatedAt"
     `);
 
@@ -2911,6 +3558,7 @@ class SqliteClient implements DbClient {
           config: JSON.stringify(vote.config),
           outcome: vote.outcome ? JSON.stringify(vote.outcome) : null,
           linkedTaskId: vote.linkedTaskId ?? null,
+          scopeCircleId: vote.scopeCircleId ?? 'root',
           createdAt: vote.createdAt,
           updatedAt: vote.updatedAt,
         });
@@ -2942,6 +3590,7 @@ class SqliteClient implements DbClient {
       config: JSON.parse(row.config || '{}'),
       outcome: row.outcome ? JSON.parse(row.outcome) : undefined,
       linkedTaskId: row.linkedTaskId ?? undefined,
+      scopeCircleId: row.scopeCircleId ?? 'root',
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -3963,6 +4612,7 @@ class SqliteClient implements DbClient {
         "duration" = excluded."duration",
         "completed" = excluded."completed",
         "multiplier" = excluded."multiplier"
+      WHERE "pomodoroSessions"."userId" = excluded."userId"
     `).run(
       session.id,
       taskId,
@@ -3979,8 +4629,13 @@ class SqliteClient implements DbClient {
     return result;
   }
 
-  async deletePomodoroSession(id: string): Promise<void> {
-    this.db.prepare('DELETE FROM "pomodoroSessions" WHERE "id" = ?').run(id);
+  async deletePomodoroSession(id: string, userId?: string): Promise<number> {
+    // See the Postgres implementation: an optional userId scopes the delete to
+    // its owner so a non-manager route does not have to read the full history.
+    const result = userId
+      ? this.db.prepare('DELETE FROM "pomodoroSessions" WHERE "id" = ? AND "userId" = ?').run(id, userId)
+      : this.db.prepare('DELETE FROM "pomodoroSessions" WHERE "id" = ?').run(id);
+    return Number(result.changes ?? 0);
   }
 
   async importPomodoroSessions(sessions: PomodoroSession[]): Promise<void> {
@@ -3996,6 +4651,7 @@ class SqliteClient implements DbClient {
         "duration" = excluded."duration",
         "completed" = excluded."completed",
         "multiplier" = excluded."multiplier"
+      WHERE "pomodoroSessions"."userId" = excluded."userId"
     `);
 
     this.db.exec('BEGIN');
@@ -4042,6 +4698,8 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "boardSnapshots"');
       this.db.exec('DROP TABLE IF EXISTS "salaryBoard"');
       this.db.exec('DROP TABLE IF EXISTS "sprintState"');
+      this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
+      this.db.exec('DROP TABLE IF EXISTS "legacyScopeMigrations"');
       this.db.exec('DROP TABLE IF EXISTS "sprintWellbeing"');
       this.db.exec('DROP TABLE IF EXISTS "circles"');
       this.db.exec('DROP TABLE IF EXISTS "reminders"');
@@ -4052,6 +4710,9 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "voteLoops"');
       this.db.exec('DROP TABLE IF EXISTS "voteModerators"');
       this.db.exec('DROP TABLE IF EXISTS "pomodoroSessions"');
+      this.db.exec('DROP TABLE IF EXISTS "accessGrants"');
+      this.db.exec('DROP TABLE IF EXISTS "sessions"');
+      this.db.exec('DROP TABLE IF EXISTS "accessRoles"');
 
       // Also drop legacy tables if they exist
       this.db.exec('DROP TABLE IF EXISTS tasks');

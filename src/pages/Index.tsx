@@ -24,8 +24,10 @@ import { CompactnessSelector } from "@/components/CompactnessSelector";
 import { NotificationCenter } from "@/components/NotificationCenter";
 import { UserSection } from "@/components/UserSection";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
+import { HeaderOptionsMenu } from "@/components/HeaderOptionsMenu";
 import { QuickTimer } from "@/components/QuickTimer";
 import { UmbrellaNavigation } from "@/components/UmbrellaNavigation";
+import { ScopeMenu } from "@/components/structure/ScopeMenu";
 import { GlobalFocusModeToggle } from "@/components/GlobalFocusModeToggle";
 import { NextTaskSpotlight } from "@/components/NextTaskSpotlight";
 import { ConfirmModalHost } from "@/components/ConfirmModalHost";
@@ -300,31 +302,44 @@ const Index: React.FC = () => {
   return (
       <div className={`flex flex-col h-screen bg-background ${isGlobalFocusMode ? 'focus-mode-active' : ''}`}>
       <header className={`border-b transition-all duration-300 ${isGlobalFocusMode ? 'hidden' : 'block'}`}>
-        <div className="container mx-auto px-4 py-4">
+        <div className="container mx-auto px-4 py-3 sm:py-4">
           <ViewSwitcher
             value={view}
             onChange={handleViewChange}
             disabledModules={disabledModules}
             utilityItems={
               <>
-                <NotificationCenter />
-                <UserSection />
-                <LanguageSwitcher />
-                {/* Slider + focus: shown inline on narrow screens */}
-                <div className="flex items-center pl-4 gap-2 sm:hidden">
+                <span className="hidden min-[620px]:inline-flex">
+                  <NotificationCenter />
+                </span>
+                <span className="hidden min-[620px]:inline-flex">
+                  <UserSection />
+                </span>
+                <span className="hidden md:inline-flex">
+                  <LanguageSwitcher />
+                </span>
+                {/* Card density joins the utility row from md up to lg; above lg it sits with the timer */}
+                <span className="hidden md:inline-flex lg:hidden">
                   <CompactnessSelector />
-                  <GlobalFocusModeToggle activeViewId={view} />
-                </div>
+                </span>
+                {/* Focus joins the utility row from md up to 900px; from 900px it sits with the timer */}
+                <span className="hidden md:inline-flex min-[900px]:hidden">
+                  <GlobalFocusModeToggle activeViewId={view} compact />
+                </span>
+                <HeaderOptionsMenu activeViewId={view} />
               </>
             }
           />
-          <div className="mt-2 relative flex flex-wrap items-center gap-2 lg:justify-center">
-            <div data-tour="quick-timer" className="shrink-0">
+          <div className="mt-2 flex flex-wrap items-center gap-2 lg:grid lg:grid-cols-[auto_minmax(0,1fr)_auto]">
+            <div className="shrink-0">
+              <ScopeMenu />
+            </div>
+            <div data-tour="quick-timer" className="min-w-[250px] flex-1 sm:min-w-0 lg:flex lg:min-w-0 lg:justify-center">
               <QuickTimer onJumpToTask={handleFocusOnTask} />
             </div>
-            {/* Slider + focus: shown on the QuickTimer row only on sm+ */}
-            <div className="hidden sm:flex items-center gap-2 ml-auto shrink-0 lg:absolute lg:right-0 lg:ml-0">
-              <CompactnessSelector />
+            {/* From 900px up, Focus sits on the timer row; the density slider joins it above lg */}
+            <div className="hidden min-[900px]:flex items-center gap-2 ml-auto shrink-0 lg:ml-0 lg:justify-self-end">
+              <CompactnessSelector className="hidden lg:flex" />
               <GlobalFocusModeToggle activeViewId={view} />
             </div>
           </div>

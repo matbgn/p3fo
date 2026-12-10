@@ -1,9 +1,10 @@
 import * as React from "react";
 import { eventBus } from "@/lib/events";
 import { FrameworkEntity, FrameworkType } from "@/lib/persistence-types";
-import { doc, isCollaborationEnabled, initializeCollaboration, yFrameworks } from "@/lib/collaboration";
+import { isCollaborationEnabled, initializeCollaboration, onCollaborationReady, transactResource, yFrameworks } from "@/lib/collaboration";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { getPersistenceAdapter } from "@/lib/persistence-factory";
+import { getActiveScopeId } from "@/lib/scope-state";
 
 let frameworks: FrameworkEntity[] = [];
 
@@ -12,7 +13,7 @@ const syncFrameworksToYjs = () => {
     initializeCollaboration();
   }
   if (!isCollaborationEnabled()) return;
-  doc.transact(() => {
+  transactResource('frameworks', () => {
     const currentIds = Array.from(yFrameworks.keys()) as string[];
     const newIds = frameworks.map(f => f.id);
     currentIds.forEach(id => {
@@ -39,10 +40,11 @@ const saveFrameworksToBrowser = async () => {
 };
 
 const loadFrameworks = async (frameworkType?: FrameworkType): Promise<FrameworkEntity[]> => {
+  const scopeId = getActiveScopeId();
   try {
     if (PERSISTENCE_CONFIG.FORCE_BROWSER) {
       const adapter = await getPersistenceAdapter();
-      frameworks = await adapter.listFrameworks(frameworkType);
+      frameworks = await adapter.listFrameworks(frameworkType, scopeId);
       eventBus.publish("frameworksChanged");
       return frameworks;
     }
@@ -53,6 +55,10 @@ const loadFrameworks = async (frameworkType?: FrameworkType): Promise<FrameworkE
         if (v && typeof v.toJSON === "function") return v.toJSON();
         return JSON.parse(JSON.stringify(v));
       }) as FrameworkEntity[];
+      // The frameworks room is per active scope, so every row already belongs to
+      // this view and the REST response was server-scoped on the same rules
+      // (including the legacy 'root' sentinel for a root reader). Re-filtering by
+      // the raw id here dropped legacy 'root'-scoped rows the server had returned.
       if (frameworkType) {
         frameworks = frameworks.filter(f => f.frameworkType === frameworkType);
       }
@@ -60,10 +66,10 @@ const loadFrameworks = async (frameworkType?: FrameworkType): Promise<FrameworkE
       return frameworks;
     }
 
-    let url = "/api/frameworks";
-    if (frameworkType) {
-      url += `?frameworkType=${encodeURIComponent(frameworkType)}`;
-    }
+    const params = new URLSearchParams();
+    if (frameworkType) params.set('frameworkType', frameworkType);
+    params.set('scope', scopeId);
+    const url = `/api/frameworks?${params.toString()}`;
     const response = await fetch(url);
     if (!response.ok) {
       throw new Error(`Failed to load frameworks: ${response.statusText}`);
@@ -85,6 +91,7 @@ const createFramework = async (input: Partial<FrameworkEntity>): Promise<Framewo
     const newFramework: FrameworkEntity = {
       id: input.id || crypto.randomUUID(),
       name: input.name || "New Framework",
+      scopeCircleId: input.scopeCircleId ?? getActiveScopeId(),
       frameworkType: input.frameworkType || "intentional",
       parentId: input.parentId ?? null,
       categories: input.categories || [],
@@ -183,7 +190,22 @@ const deleteFramework = async (id: string): Promise<boolean> => {
 
 if (typeof window !== 'undefined') {
   loadFrameworks();
+  // `loadFrameworks()` also runs at import with the pre-resolution active scope
+  // (the ScopeProvider has not corrected or defaulted it yet) while
+  // collaboration is still disabled, so it can fetch the wrong scope's rows.
+  // Reload whenever the resolved scope is announced. This must not depend on
+  // collaboration: in browser-only (FORCE_BROWSER) mode `onCollaborationReady`
+  // never fires, so without this the wrong scope persisted for the session.
+  eventBus.subscribe('scopeResolved', () => {
+    void loadFrameworks();
+  });
 }
+
+// `loadFrameworks` prefers the live room when it already holds rows, otherwise
+// it re-fetches REST with the now-resolved scope and reconciles the room.
+onCollaborationReady(() => {
+  void loadFrameworks();
+});
 
 export function useFrameworks(frameworkType?: FrameworkType) {
   const [, setForceRender] = React.useState({});
@@ -205,9 +227,11 @@ export function useFrameworks(frameworkType?: FrameworkType) {
   }, []);
 
   React.useEffect(() => {
-    if (!isCollaborationEnabled()) return;
-
+    // Subscribe unconditionally: collaboration may only become enabled after
+    // the access model loads, so a one-shot guard would skip the observer and
+    // remote framework writes would never arrive.
     const observer = () => {
+      if (!isCollaborationEnabled()) return;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       frameworks = (Array.from(yFrameworks.values()) as any[]).map(v => {
         if (v && typeof v.toJSON === "function") return v.toJSON();

@@ -14,13 +14,14 @@ import {
   yFrameworks,
   yAppSettings,
   isCollaborationEnabled,
-  doc,
+  transactResource,
 } from '@/lib/collaboration';
 import { useReminderStore } from '@/hooks/useReminders';
 import { tasksToEntities, convertEntitiesToTasks } from '@/lib/task-conversions';
 import type { Task } from '@/hooks/useTasks';
 import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonomy';
 import { migrateOfflineVotes } from '@/lib/board-migrations';
+import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 
 export { CURRENT_SCHEMA_VERSION };
@@ -79,7 +80,7 @@ interface SyncFertilizationArgs {
 async function syncFertilizationToYjs({ board }: SyncFertilizationArgs) {
   if (!isCollaborationEnabled()) return;
   const migratedCards = migrateOfflineVotes(board.cards);
-  doc.transact(() => {
+  transactResource('fertilization', () => {
     yFertilizationState.set('moderatorId', board.moderatorId ?? null);
     yFertilizationState.set('isSessionActive', board.isSessionActive ?? false);
     yFertilizationState.set('timer', board.timer ?? null);
@@ -105,7 +106,7 @@ interface SyncDreamArgs {
 async function syncDreamToYjs({ board }: SyncDreamArgs) {
   if (!isCollaborationEnabled()) return;
   const migratedCards = migrateOfflineVotes(board.cards);
-  doc.transact(() => {
+  transactResource('dream', () => {
     yDreamState.set('moderatorId', board.moderatorId ?? null);
     yDreamState.set('isSessionActive', board.isSessionActive ?? false);
     yDreamState.set('timer', board.timer ?? null);
@@ -141,6 +142,16 @@ async function syncDreamToYjs({ board }: SyncDreamArgs) {
  *   and converted via `tasksToEntities`. The ACME builder emits TaskEntity[]
  *   so it passes `true`.
  */
+/**
+ * Whether an imported row's scope is the one whose live room this client has
+ * open. Single-room resources (boards, frameworks) are bound to the active
+ * scope, so importing another scope's rows into them would create a live/REST
+ * divergence; those mirrors are skipped and REST stays authoritative.
+ */
+function isActiveScope(scopeCircleId: string | null | undefined): boolean {
+  return normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(getActiveScopeId());
+}
+
 export async function applyImportedData(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   importedData: any,
@@ -160,7 +171,7 @@ export async function applyImportedData(
       const tasksForYjs = opts.tasksAsEntities
         ? convertEntitiesToTasks(entities)
         : (importedData.tasks as Task[]);
-      doc.transact(() => {
+      transactResource('tasks', () => {
         yTasks.clear();
         tasksForYjs.forEach((task: Task) => yTasks.set(task.id, task));
       });
@@ -272,7 +283,7 @@ export async function applyImportedData(
     };
     await adapter.updateAppSettings(appSettings);
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('workspace', () => {
         for (const [key, value] of Object.entries(appSettings)) {
           if (value !== undefined) {
             yAppSettings.set(key, JSON.stringify(value));
@@ -287,8 +298,16 @@ export async function applyImportedData(
   if (fertilizationBoard) {
     const migratedCards = migrateOfflineVotes(fertilizationBoard.cards);
     const migratedBoard = { ...fertilizationBoard, cards: migratedCards };
-    await adapter.updateFertilizationBoardState(migratedBoard);
-    await syncFertilizationToYjs({ board: fertilizationBoard });
+    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
+    await adapter.updateFertilizationBoardState(migratedBoard, boardScope);
+    // The live board room is bound to the active scope. Mirroring a board from
+    // another scope would write it into the active scope's room while REST
+    // stores it under the file's scope, leaving the two views divergent. Only
+    // mirror when the scopes agree; otherwise REST stays authoritative and the
+    // target scope reloads its board on navigation.
+    if (isActiveScope(boardScope)) {
+      await syncFertilizationToYjs({ board: fertilizationBoard });
+    }
   }
 
   // ---- Dream board ----
@@ -296,8 +315,11 @@ export async function applyImportedData(
     const board = importedData.dreamBoard;
     const migratedCards = migrateOfflineVotes(board.cards);
     const migratedBoard = { ...board, cards: migratedCards };
-    await adapter.updateDreamBoardState(migratedBoard);
-    await syncDreamToYjs({ board });
+    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
+    await adapter.updateDreamBoardState(migratedBoard, boardScope);
+    if (isActiveScope(boardScope)) {
+      await syncDreamToYjs({ board });
+    }
   }
 
   // ---- Board snapshot history (optional; absent keys are left untouched) ----
@@ -325,7 +347,7 @@ export async function applyImportedData(
 
   // ---- Salary board ----
   if (importedData.salaryBoard) {
-    await adapter.updateSalaryBoardState(importedData.salaryBoard);
+    await adapter.updateSalaryBoardState(importedData.salaryBoard, importedData.salaryBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root');
   }
 
   // ---- QoL survey responses ----
@@ -340,7 +362,7 @@ export async function applyImportedData(
   if (importedData.circles && Array.isArray(importedData.circles)) {
     await adapter.importCircles(importedData.circles);
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('circles', () => {
         yCircles.clear();
         importedData.circles.forEach((circle: { id: string; [key: string]: unknown }) => {
           yCircles.set(circle.id, circle);
@@ -353,9 +375,15 @@ export async function applyImportedData(
   if (importedData.frameworks && Array.isArray(importedData.frameworks)) {
     await adapter.importFrameworks(importedData.frameworks);
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      // The frameworks room is bound to the active scope. Mirror only rows that
+      // belong to it; writing other scopes' frameworks here would leak them into
+      // the active scope's live map while REST stored them under their own scope.
+      const activeFrameworks = importedData.frameworks.filter(
+        (framework: { scopeCircleId?: string | null }) => isActiveScope(framework.scopeCircleId),
+      );
+      transactResource('frameworks', () => {
         yFrameworks.clear();
-        importedData.frameworks.forEach((framework: { id: string; [key: string]: unknown }) => {
+        activeFrameworks.forEach((framework: { id: string; [key: string]: unknown }) => {
           yFrameworks.set(framework.id, framework);
         });
       });

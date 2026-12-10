@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { useReminderStore } from '@/hooks/useReminders';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { getPersistenceAdapter, getSelectedMode } from '@/lib/persistence-factory';
+import { useScope } from '@/hooks/useScope';
 import { convertEntitiesToTasks } from '@/lib/task-conversions';
 import { getAllTemplates } from '@/lib/task-templates';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/apply-imported-data';
@@ -15,6 +16,7 @@ const DataExporter: React.FC = () => {
   const { t } = useTranslation();
   const { allTasks: tasks } = useTasks();
   const { userId } = useUserSettings();
+  const { scopeId, visibleScopes } = useScope();
   const [isExporting, setIsExporting] = useState(false);
 
   const handleExport = async () => {
@@ -61,16 +63,16 @@ const DataExporter: React.FC = () => {
       };
 
       // Fetch Fertilization Board state
-      const fertilizationBoardState = await adapter.getFertilizationBoardState();
+      const fertilizationBoardState = await adapter.getFertilizationBoardState(scopeId);
 
       // Fetch Dream Board state
-      const dreamBoardState = await adapter.getDreamBoardState();
+      const dreamBoardState = await adapter.getDreamBoardState(scopeId);
 
       // Fetch Salary Board state
-      const salaryBoardState = await adapter.getSalaryBoardState();
+      const salaryBoardState = await adapter.getSalaryBoardState(scopeId);
 
       // Fetch sprint ceremony state
-      const sprintState = await adapter.getSprintState();
+      const sprintState = await adapter.getSprintState(scopeId);
 
       // Fetch ALL reminders
       const allReminders = await adapter.listReminders();
@@ -192,7 +194,7 @@ const DataExporter: React.FC = () => {
       ): Promise<{ snapshots: BoardSnapshot[]; complete: boolean }> => {
         let summaries;
         try {
-          summaries = await adapter.listBoardSnapshots(boardType);
+          summaries = await adapter.listBoardSnapshots(boardType, scopeId);
         } catch (error) {
           snapshotExportWarnings.push(`${boardType}: ${error instanceof Error ? error.message : String(error)}`);
           return { snapshots: [], complete: false };
@@ -229,15 +231,30 @@ const DataExporter: React.FC = () => {
         );
       }
 
+      // Boards, sprint state and board snapshots are stored per scope, but this
+      // backup only captures the active scope's. Everything else (tasks,
+      // circles, votes, frameworks, reminders) is workspace-wide. Say so instead
+      // of letting a multi-scope user assume the file is a complete backup; the
+      // recorded `boardScopeId` marks which scope the partial data belongs to.
+      if (visibleScopes.length > 1) {
+        alert(
+          `Warning: this backup includes boards, sprint state and board snapshots only for the active scope. Other scopes' board/sprint data is not included. Export each scope separately if you need a complete backup of every scope.`,
+        );
+      }
+
       const exportData = {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         tasks: allTasks,
         scheduledReminders: allReminders,
         qolSurveyResponses: allQolSurveyResponses,
-fertilizationBoard: fertilizationBoardState,
+        fertilizationBoard: fertilizationBoardState,
 dreamBoard: dreamBoardState,
 salaryBoard: salaryBoardState,
         sprintState,
+        // Which scope the per-scope board/sprint/snapshot fields belong to. The
+        // rest of the file is workspace-wide; a restore must not mistake this
+        // partial board set for every scope.
+        boardScopeId: scopeId,
         circles: allCircles,
         frameworks: allFrameworks,
         settings: settingsToExport,

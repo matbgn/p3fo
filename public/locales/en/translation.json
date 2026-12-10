@@ -22,7 +22,85 @@
       "planner": "Day planner"
     },
     "retry": "Retry",
-    "reload": "Reload"
+    "reload": "Reload",
+    "yes": "Yes",
+    "no": "No"
+  },
+  "access": {
+    "title": "Access control",
+    "activeScope": "Active circle",
+    "circleNavigator": "Circle navigator",
+    "circleMapLabel": "Circle hierarchy",
+    "help": "Roles combine read, write and manage permissions with explicit deny rules. Grants attach a role to a user at a scope.",
+    "readOnly": "You can review roles and grants, but only an owner can change them.",
+    "rolesTitle": "Roles",
+    "newRole": "New role",
+    "newRolePrompt": "New role name",
+    "roleDraftHint": "Review the permissions, then save the new role.",
+    "roleSaved": "Role saved.",
+    "roleDeleted": "Role deleted.",
+    "deleteRoleConfirm": "Delete this role and its grants?",
+    "roleName": "Name",
+    "roleDescription": "Description",
+    "systemRole": "system",
+    "systemRoleReadOnly": "System roles are immutable. Clone this role to customize it.",
+    "roleSummary": "{{read}} read · {{write}} write · {{manage}} manage",
+    "resource": "Resource",
+    "level": {
+      "read": "Read",
+      "write": "Write",
+      "manage": "Manage",
+      "forbidden": "Deny"
+    },
+    "scopeLevel": {
+      "circle": "Circle",
+      "root": "Workspace",
+      "self": "Personal"
+    },
+    "workspaceScope": "Workspace",
+    "grantsTitle": "Grants",
+    "user": "User",
+    "role": "Role",
+    "scope": "Scope",
+    "effect": {
+      "allow": "Allow",
+      "deny": "Deny"
+    },
+    "includeDescendants": "Sub-circles",
+    "addGrant": "Add",
+    "grantSaved": "Access grant saved.",
+    "grantDeleted": "Access grant deleted.",
+    "deleteGrantConfirm": "Delete this access grant?",
+    "resources": {
+      "tasks": "Tasks",
+      "boardsDream": "Dream board",
+      "boardsFertilization": "Fertilization board",
+      "boardsSnapshots": "Board snapshots",
+      "votes": "Votes",
+      "frameworks": "Frameworks",
+      "salary": "Salary",
+      "circles": "Circles",
+      "roles": "Roles",
+      "sprints": "Sprints",
+      "metrics": "Metrics",
+      "timetable": "Timetable",
+      "resources": "Resources",
+      "workspaceSettings": "Workspace settings",
+      "users": "Users",
+      "access": "Access control",
+      "dataImport": "Data import",
+      "dataExport": "Data export",
+      "dataClear": "Clear all data",
+      "mcp": "MCP integration",
+      "selfSettings": "Own settings",
+      "selfFilters": "Own filters",
+      "selfQol": "Own QoL survey",
+      "selfReminders": "Own reminders",
+      "selfTemplates": "Own templates",
+      "selfTimer": "Own timer",
+      "selfPomodoro": "Own pomodoro",
+      "selfTraveler": "Own traveler"
+    }
   },
   "errors": {
     "staleChunk": "This view could not be loaded, possibly because a new version was deployed. Reload to get the latest version."
@@ -661,6 +739,7 @@
     }
   },
   "userSection": {
+    "signOut": "Sign out",
     "noTrigram": "???",
     "clickToEdit": "Click to edit your profile",
     "trigram": "Trigram:",
@@ -968,7 +1047,6 @@
     "placeholders": {
       "refineNextRound": "Modify the proposal text for the next round..."
     },
-    "newPrefix": "New",
     "finalizedPrefix": "Finalized",
     "draftResults": "Draft results",
     "draftIncludedHint": "Includes {{count}} in-progress selection(s). Only submitted votes count when the vote closes.",

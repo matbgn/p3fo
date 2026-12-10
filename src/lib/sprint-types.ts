@@ -203,6 +203,7 @@ export interface SprintEntity {
 }
 
 export interface SprintStateEntity {
+  scopeCircleId?: string | null;
   activeSprintId: string | null;
   draftSprintId: string | null;
   sprints: SprintEntity[];
@@ -292,8 +293,8 @@ export function sprintNameFor(startDate: string, endDate: string): string {
   return `Sprint ${startDate} → ${endDate}`;
 }
 
-export function createEmptySprintState(): SprintStateEntity {
-  return { activeSprintId: null, draftSprintId: null, sprints: [] };
+export function createEmptySprintState(scopeCircleId?: string | null): SprintStateEntity {
+  return { scopeCircleId: scopeCircleId ?? null, activeSprintId: null, draftSprintId: null, sprints: [] };
 }
 
 export function createEmptyMetrics(): SprintMetrics {

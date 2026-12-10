@@ -3,10 +3,11 @@ import { eventBus } from "@/lib/events";
 import { VoteEntity, VoteResponseEntity, VoteKind, VoteDraftEntity, VotePresenceEntity } from "@/lib/persistence-types";
 import type { PersistenceAdapter } from "@/lib/persistence-types";
 import { getPersistenceAdapter } from "@/lib/persistence-factory";
-import { yVoteProposals, yVoteResponses, yVoteDraftRevisions, yVotePresenceRevisions, initializeCollaboration, isCollaborationEnabled, doc } from "@/lib/collaboration";
+import { yVoteProposals, yVoteResponses, yVoteDraftRevisions, yVotePresenceRevisions, initializeCollaboration, isCollaborationEnabled, onCollaborationReady, votesYDoc } from "@/lib/collaboration";
 import { VOTE_SCOPED_YJS_MAPS } from "@/lib/vote-yjs-maps";
 import { isDraftNewer, pokerResponseValueIsHidden, responseVoterAlias, responseVoterDisplayName, shareVoteResponse, stripPokerValue } from "@/lib/vote-ranking";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
+import { getActiveScopeId } from "@/lib/scope-state";
 
 let votes: VoteEntity[] = [];
 
@@ -393,7 +394,7 @@ export const syncResponsesToYjs = (
   // Only write rows whose value actually changed: Y.Map.set always creates a new
   // item even for an identical value, so a periodic poll that re-synced every
   // row would broadcast the whole table to every peer on each tick.
-  doc.transact(() => {
+  votesYDoc.transact(() => {
     for (const response of responses) {
       if (wasDeletedAfter(response.id, fetchStartedAt)) continue;
       // A planning-poker estimate must not reach the shared document before the
@@ -420,21 +421,45 @@ export const syncResponsesToYjs = (
   });
 };
 
-const syncVotesToYjs = () => {
+const syncVotesToYjs = (prune = true) => {
   if (!isCollaborationEnabled()) return;
-  doc.transact(() => {
-    const currentIds = Array.from(yVoteProposals.keys()) as string[];
-    const newIds = votes.map(v => v.id);
-    currentIds.forEach(id => {
-      if (!newIds.includes(id)) {
-        yVoteProposals.delete(id);
-      }
-    });
+  votesYDoc.transact(() => {
+    // A filtered load (e.g. `useVotes({ kind })`) replaces `votes` with a subset.
+    // Pruning the aggregate against that subset would delete proposals from every
+    // other scope's vote room, because they are simply not part of this filter.
+    // Only an unfiltered load reflects the caller's full readable vote set, so it
+    // is the only one allowed to remove rows.
+    if (prune) {
+      const currentIds = Array.from(yVoteProposals.keys()) as string[];
+      const newIds = votes.map(v => v.id);
+      currentIds.forEach(id => {
+        if (!newIds.includes(id)) {
+          yVoteProposals.delete(id);
+        }
+      });
+    }
     votes.forEach(vote => {
       yVoteProposals.set(vote.id, vote);
     });
   });
 };
+
+/**
+ * The initial REST load (and the first hook fetch) usually resolves before the
+ * access model enables collaboration, so `syncVotesToYjs` no-ops then and the
+ * per-scope vote rooms stay empty. A later remote transaction in the room
+ * observer above would then overwrite the correctly loaded list with the
+ * (empty) room contents. Mirror tasks/circles/frameworks and re-seed once the
+ * rooms exist.
+ */
+function seedLoadedVotesToYjs(): void {
+  if (!isCollaborationEnabled() || votes.length === 0) return;
+  // Upsert only: a filtered load leaves `votes` a subset, and pruning against it
+  // would delete proposals from scopes this view did not fetch.
+  syncVotesToYjs(false);
+}
+
+onCollaborationReady(seedLoadedVotesToYjs);
 
 const syncResponseToYjs = (response: VoteResponseEntity) => {
   if (isCollaborationEnabled()) {
@@ -454,7 +479,7 @@ const clearVoteChildrenFromYjs = (voteId: string) => {
   // Iterate the shared vote-scoped map registry so the client and server cannot
   // drift on which maps a reset must clear.
   const clearMapForVote = (mapName: string) => {
-    const map = doc.getMap(mapName) as unknown as VoteScopedYMap;
+    const map = votesYDoc.getMap(mapName) as unknown as VoteScopedYMap;
     const keysToDelete: string[] = [];
     map.forEach((value, key) => {
       if (yjsVoteId(value) === voteId) keysToDelete.push(key);
@@ -466,17 +491,19 @@ const clearVoteChildrenFromYjs = (voteId: string) => {
     }
     keysToDelete.forEach((key) => map.delete(key));
   };
-  doc.transact(() => {
+  votesYDoc.transact(() => {
     for (const mapName of VOTE_SCOPED_YJS_MAPS) clearMapForVote(mapName);
   });
 };
 
-if (isCollaborationEnabled()) {
-  // Only react to remote transactions. Local writes below already update the
-  // in-memory state and publish their own event; reacting to them would make
-  // every Yjs write publish an event that fetches and writes to Yjs again,
-  // which is an endless refetch loop.
-  yVoteProposals.observe((_event, transaction) => {
+// Attach unconditionally so a provider that connects after access loads still
+// delivers live updates. Both handlers ignore local transactions, so attaching
+// before collaboration is enabled is harmless.
+// Only react to remote transactions. Local writes below already update the
+// in-memory state and publish their own event; reacting to them would make
+// every Yjs write publish an event that fetches and writes to Yjs again,
+// which is an endless refetch loop.
+yVoteProposals.observe((_event, transaction) => {
     if (transaction.local) return;
     const newVotes = (Array.from(yVoteProposals.values()) as unknown[])
       .map(v => parseYjsValue(v))
@@ -496,7 +523,6 @@ if (isCollaborationEnabled()) {
     });
     if (deletedIds.length > 0) noteVoteResponseDeletions(deletedIds);
   });
-}
 
 type VotesLoadOptions = { linkedTaskId?: string; ownerId?: string; kind?: VoteKind };
 type VotesLoadResult = { ok: true; data: VoteEntity[] } | { ok: false };
@@ -517,7 +543,10 @@ const loadVotesFromAdapter = async (opts?: VotesLoadOptions): Promise<VotesLoadR
     const adapter = await getPersistenceAdapter();
     votes = await adapter.listVotes(opts);
     eventBus.publish("votesChanged");
-    syncVotesToYjs();
+    // A filtered fetch only returns a subset of the readable votes. Upsert it,
+    // but never prune the aggregate against it.
+    const filtered = Boolean(opts && (opts.linkedTaskId || opts.ownerId || opts.kind));
+    syncVotesToYjs(!filtered);
     return { ok: true, data: votes };
   } catch (error) {
     console.error("Error loading votes:", error);
@@ -576,7 +605,7 @@ export const createVote = async (input: Partial<VoteEntity>): Promise<VoteEntity
   invalidateVotesCache();
   try {
     const adapter = await getPersistenceAdapter();
-    const vote = await adapter.createVote(input);
+    const vote = await adapter.createVote({ ...input, scopeCircleId: input.scopeCircleId ?? getActiveScopeId() });
     votes = [...votes, vote];
     syncVoteToYjs(vote.id, vote);
     eventBus.publish("votesChanged");
@@ -830,6 +859,9 @@ export const useVoteResults = (
       // deleted but that a local upsert transaction has not removed yet.
       if (transaction.local) return;
       if (!mounted) return;
+      // Collaboration may become enabled only after the access model loads; the
+      // observer is attached immediately so it still receives later updates.
+      if (!isCollaborationEnabled()) return;
       const allResponses = (Array.from(yVoteResponses.values()) as unknown[])
         .map(v => parseYjsResponseValue(v))
         .filter((v): v is VoteResponseEntity => v !== null);
@@ -915,8 +947,12 @@ export const useVoteResults = (
       });
     };
 
+    // Attach unconditionally so a provider that connects after access loads
+    // still delivers live updates. The handler ignores local transactions and
+    // no-ops while collaboration is disabled.
+    yVoteResponses.observe(yjsHandler);
+
     if (isCollaborationEnabled()) {
-      yVoteResponses.observe(yjsHandler);
       // Yjs is the live channel. Keep a slow background refresh as a safety
       // net for a dropped WebSocket or a missed update; it never drives the
       // live path and writes are local-only, so it cannot feed the observers.
@@ -941,6 +977,7 @@ export const useVoteResults = (
       mounted = false;
       clearInterval(interval);
       eventBus.unsubscribe("voteResponsesChanged", eventHandler);
+      yVoteResponses.unobserve(yjsHandler);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voteId, enabled, moderatorToken, loadResults]);

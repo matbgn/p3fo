@@ -1,5 +1,6 @@
 import * as React from "react";
 import { usePersistence } from "@/hooks/usePersistence";
+import { computeQliAggregate } from "@/lib/qol-scoring";
 
 // Type for the QLI data
 export type QLIData = {
@@ -22,55 +23,30 @@ export function useQLI() {
     const calculateQLI = async () => {
       try {
         setLoading(true);
-        const allResponses = await persistence.getAllQolSurveyResponses();
+        // Prefer the server-computed aggregate: the metrics card only needs the
+        // score, and raw per-user wellbeing answers must not be fetched just to
+        // render it. Adapters that do not implement the aggregate (older mocks)
+        // fall back to computing it locally from their own responses.
+        const aggregate = persistence.getQolSurveyAggregate
+          ? await persistence.getQolSurveyAggregate()
+          : computeQliAggregate(await persistence.getAllQolSurveyResponses());
 
-        if (Object.keys(allResponses).length === 0) {
+        if (!aggregate) {
           // No responses yet, return null data without error
           setData(null);
           setLoading(false);
           return;
         }
 
-        const favorableScores = new Set(["satisfied", "verySatisfied", "Satisfied", "Very satisfied"]);
-        const invalidAnswers = new Set(["noAnswer", "No answer"]);
-        let totalFavorableCount = 0;
-        let totalValidResponseCount = 0;
-
-        // Iterate through each user's responses
-        for (const userResponses of Object.values(allResponses)) {
-          if (!userResponses) continue;
-
-          // Iterate through answers in a user's response
-          for (const answer of Object.values(userResponses)) {
-            if (answer && !invalidAnswers.has(answer as string)) {
-              totalValidResponseCount++;
-              if (favorableScores.has(answer as string)) {
-                totalFavorableCount++;
-              }
-            }
-          }
-        }
-
-        if (totalValidResponseCount === 0) {
-          // No valid answers found across all users
-          setData(null);
-          setLoading(false);
-          return;
-        }
-
-        const rawScore = (totalFavorableCount / totalValidResponseCount) * 100;
-        const roundedScore = Math.round(rawScore);
-
-        const qliData: QLIData = {
-          score: roundedScore,
+        setData({
+          score: aggregate.score,
           details: {
-            totalResponses: Object.keys(allResponses).length, // Number of users who responded
-            favorableResponses: totalFavorableCount,
-            validResponses: totalValidResponseCount,
-            rawScore: rawScore
-          }
-        };
-        setData(qliData);
+            totalResponses: aggregate.totalResponses,
+            favorableResponses: aggregate.favorableResponses,
+            validResponses: aggregate.validResponses,
+            rawScore: aggregate.rawScore,
+          },
+        });
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to calculate Quality of Life Index data");
         console.error(err);

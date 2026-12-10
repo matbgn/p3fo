@@ -22,7 +22,85 @@
       "planner": "Planificateur de jour"
     },
     "retry": "Réessayer",
-    "reload": "Recharger"
+    "reload": "Recharger",
+    "no": "Non",
+    "yes": "Oui"
+  },
+  "access": {
+    "title": "Contrôle d'accès",
+    "activeScope": "Cercle actif",
+    "circleNavigator": "Navigateur de cercles",
+    "circleMapLabel": "Hiérarchie des cercles",
+    "help": "Les rôles combinent les droits de lecture, d'écriture et de gestion avec des règles de refus explicites. Les attributions associent un rôle à un utilisateur sur une portée.",
+    "readOnly": "Vous pouvez consulter les rôles et les attributions, mais seul un propriétaire peut les modifier.",
+    "rolesTitle": "Rôles",
+    "newRole": "Nouveau rôle",
+    "newRolePrompt": "Nom du nouveau rôle",
+    "roleDraftHint": "Vérifiez les autorisations, puis enregistrez le nouveau rôle.",
+    "roleSaved": "Rôle enregistré.",
+    "roleDeleted": "Rôle supprimé.",
+    "deleteRoleConfirm": "Supprimer ce rôle et ses attributions ?",
+    "roleName": "Nom",
+    "roleDescription": "Description",
+    "systemRole": "système",
+    "systemRoleReadOnly": "Les rôles système sont immuables. Clonez ce rôle pour le personnaliser.",
+    "roleSummary": "{{read}} lecture · {{write}} écriture · {{manage}} gestion",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lire",
+      "write": "Écrire",
+      "manage": "Gérer",
+      "forbidden": "Refuser"
+    },
+    "scopeLevel": {
+      "circle": "Cercle",
+      "root": "Espace de travail",
+      "self": "Personnel"
+    },
+    "workspaceScope": "Espace de travail",
+    "grantsTitle": "Attributions",
+    "user": "Utilisateur",
+    "role": "Rôle",
+    "scope": "Portée",
+    "effect": {
+      "allow": "Autoriser",
+      "deny": "Refuser"
+    },
+    "includeDescendants": "Sous-cercles",
+    "addGrant": "Ajouter",
+    "grantSaved": "Attribution enregistrée.",
+    "grantDeleted": "Attribution supprimée.",
+    "deleteGrantConfirm": "Supprimer cette attribution d'accès ?",
+    "resources": {
+      "tasks": "Tâches",
+      "boardsDream": "Tableau de rêve",
+      "boardsFertilization": "Tableau de fertilisation",
+      "boardsSnapshots": "Instantanés des tableaux",
+      "votes": "Votes",
+      "frameworks": "Cadres",
+      "salary": "Salaire",
+      "circles": "Cercles",
+      "roles": "Rôles",
+      "sprints": "Sprints",
+      "metrics": "Métriques",
+      "timetable": "Tableau des heures",
+      "resources": "Ressources",
+      "workspaceSettings": "Paramètres de l'espace de travail",
+      "users": "Utilisateurs",
+      "access": "Contrôle d'accès",
+      "dataImport": "Importation de données",
+      "dataExport": "Exportation de données",
+      "dataClear": "Effacer toutes les données",
+      "mcp": "Intégration MCP",
+      "selfSettings": "Mes paramètres",
+      "selfFilters": "Mes filtres",
+      "selfQol": "Mon sondage qualité de vie",
+      "selfReminders": "Mes rappels",
+      "selfTemplates": "Mes modèles",
+      "selfTimer": "Mon minuteur",
+      "selfPomodoro": "Mon pomodoro",
+      "selfTraveler": "Mon minuteur Voyageur"
+    }
   },
   "errors": {
     "staleChunk": "Cette vue n'a pas pu être chargée, probablement parce qu'une nouvelle version a été déployée. Rechargez pour obtenir la dernière version."
@@ -680,7 +758,8 @@
     "switch": "Changer",
     "removeLogo": "Supprimer le logo",
     "remoteCursors": "Curseurs distants",
-    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée."
+    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée.",
+    "signOut": "Se déconnecter"
   },
   "salary": {
     "loading": "Chargement…",
@@ -968,7 +1047,6 @@
     "placeholders": {
       "refineNextRound": "Modifiez le texte de la proposition pour le prochain tour..."
     },
-    "newPrefix": "Nouveau",
     "finalizedPrefix": "Finalisé",
     "draftResults": "Résultats provisoires",
     "draftIncludedHint": "Inclut {{count}} sélection(s) en cours. Seuls les votes envoyés comptent à la clôture.",

@@ -22,7 +22,85 @@
       "planner": "Tagesplaner"
     },
     "retry": "Erneut versuchen",
-    "reload": "Neu laden"
+    "reload": "Neu laden",
+    "no": "Nein",
+    "yes": "Ja"
+  },
+  "access": {
+    "title": "Zugriffsverwaltung",
+    "activeScope": "Aktiver Kreis",
+    "circleNavigator": "Kreis-Navigator",
+    "circleMapLabel": "Kreishierarchie",
+    "help": "Rollen kombinieren Lese-, Schreib- und Verwaltungsrechte mit expliziten Verweigerungsregeln. Zuweisungen verknüpfen eine Rolle in einem Geltungsbereich mit einem Benutzer.",
+    "readOnly": "Sie können Rollen und Zuweisungen einsehen, aber nur ein Eigentümer kann sie ändern.",
+    "rolesTitle": "Rollen",
+    "newRole": "Neue Rolle",
+    "newRolePrompt": "Name der neuen Rolle",
+    "roleDraftHint": "Prüfen Sie die Berechtigungen und speichern Sie dann die neue Rolle.",
+    "roleSaved": "Rolle gespeichert.",
+    "roleDeleted": "Rolle gelöscht.",
+    "deleteRoleConfirm": "Diese Rolle und ihre Zuweisungen löschen?",
+    "roleName": "Name",
+    "roleDescription": "Beschreibung",
+    "systemRole": "System",
+    "systemRoleReadOnly": "Systemrollen sind unveränderlich. Duplizieren Sie diese Rolle, um sie anzupassen.",
+    "roleSummary": "{{read}} Lesen · {{write}} Schreiben · {{manage}} Verwalten",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lesen",
+      "write": "Schreiben",
+      "manage": "Verwalten",
+      "forbidden": "Verweigern"
+    },
+    "scopeLevel": {
+      "circle": "Kreis",
+      "root": "Arbeitsbereich",
+      "self": "Persönlich"
+    },
+    "workspaceScope": "Arbeitsbereich",
+    "grantsTitle": "Zuweisungen",
+    "user": "Benutzer",
+    "role": "Rolle",
+    "scope": "Geltungsbereich",
+    "effect": {
+      "allow": "Zulassen",
+      "deny": "Verweigern"
+    },
+    "includeDescendants": "Unterkreise",
+    "addGrant": "Hinzufügen",
+    "grantSaved": "Zuweisung gespeichert.",
+    "grantDeleted": "Zuweisung gelöscht.",
+    "deleteGrantConfirm": "Diese Zuweisung löschen?",
+    "resources": {
+      "tasks": "Aufgaben",
+      "boardsDream": "Traum-Board",
+      "boardsFertilization": "Düngungs-Board",
+      "boardsSnapshots": "Board-Snapshots",
+      "votes": "Abstimmungen",
+      "frameworks": "Frameworks",
+      "salary": "Gehalt",
+      "circles": "Kreise",
+      "roles": "Rollen",
+      "sprints": "Sprints",
+      "metrics": "Kennzahlen",
+      "timetable": "Stundenplan",
+      "resources": "Ressourcen",
+      "workspaceSettings": "Arbeitsbereich-Einstellungen",
+      "users": "Benutzer",
+      "access": "Zugriffsverwaltung",
+      "dataImport": "Datenimport",
+      "dataExport": "Datenexport",
+      "dataClear": "Alle Daten löschen",
+      "mcp": "MCP-Integration",
+      "selfSettings": "Eigene Einstellungen",
+      "selfFilters": "Eigene Filter",
+      "selfQol": "Eigene Lebensqualitätsumfrage",
+      "selfReminders": "Eigene Erinnerungen",
+      "selfTemplates": "Eigene Vorlagen",
+      "selfTimer": "Eigener Timer",
+      "selfPomodoro": "Eigenes Pomodoro",
+      "selfTraveler": "Eigener Traveler"
+    }
   },
   "errors": {
     "staleChunk": "Diese Ansicht konnte nicht geladen werden, möglicherweise weil eine neue Version bereitgestellt wurde. Laden Sie neu, um die neueste Version zu erhalten."
@@ -680,7 +758,8 @@
     "switch": "Wechseln",
     "removeLogo": "Logo entfernen",
     "remoteCursors": "Entfernte Cursor",
-    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt."
+    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt.",
+    "signOut": "Abmelden"
   },
   "salary": {
     "loading": "Laden…",
@@ -968,7 +1047,6 @@
     "placeholders": {
       "refineNextRound": "Vorschlagstext für die nächste Runde bearbeiten..."
     },
-    "newPrefix": "Neu",
     "finalizedPrefix": "Abgeschlossen",
     "draftResults": "Vorläufige Ergebnisse",
     "draftIncludedHint": "Enthält {{count}} laufende Auswahl(en). Beim Abschluss zählen nur abgegebene Stimmen.",

@@ -10,8 +10,9 @@ import {
   EmployerAdjustment,
 } from '@/lib/persistence-types';
 import { usePersistence } from '@/hooks/usePersistence';
+import { useScope } from '@/hooks/useScope';
 import { useToast } from '@/hooks/use-toast';
-import { doc, isCollaborationEnabled, ySalaryState } from '@/lib/collaboration';
+import { isCollaborationEnabled, transactResource, ySalaryState } from '@/lib/collaboration';
 import { useUsersContext } from '@/context/UsersContext';
 import { useSettingsContext } from '@/context/SettingsContext';
 import { Button } from '@/components/ui/button';
@@ -664,6 +665,7 @@ const emptyEmployee = (adjustmentLabel: string): SalaryEmployee => ({
 export const SalaryView: React.FC<SalaryViewProps> = () => {
   const { t } = useTranslation();
   const persistence = usePersistence();
+  const { scopeId } = useScope();
   const { toast } = useToast();
   const { activeUsers } = useUsersContext();
   const { updateSettings } = useSettingsContext();
@@ -679,10 +681,10 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
   useEffect(() => {
     const load = async () => {
       try {
-        let saved = await persistence.getSalaryBoardState();
+        let saved = await persistence.getSalaryBoardState(scopeId);
         if (!saved) {
           saved = createDefaultSalaryBoard();
-          await persistence.updateSalaryBoardState(saved);
+          await persistence.updateSalaryBoardState(saved, scopeId);
         }
         // Migrate old configs that may be missing newer fields
         if (saved.config.expenseFactor === undefined) {
@@ -726,7 +728,7 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
       }
     };
     load();
-  }, [persistence, t]);
+  }, [persistence, t, scopeId]);
 
   // Track our own writes to ignore Yjs echoes
   const lastWrittenUpdatedAt = React.useRef<string | null>(null);
@@ -760,16 +762,16 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
     setBoard(stamped);
     // Sync to Yjs for cross-client replication
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('salary', () => {
         ySalaryState.set('board', stamped);
       });
     }
     try {
-      await persistence.updateSalaryBoardState(stamped);
+      await persistence.updateSalaryBoardState(stamped, scopeId);
     } catch (err) {
       console.error('Error saving salary board:', err);
     }
-  }, [persistence]);
+  }, [persistence, scopeId]);
 
   const rows = useMemo(() => (board ? computeAllSalaries(board) : []), [board]);
   const totals = useMemo(() => (board ? aggregateSalaries(board) : null), [board]);
