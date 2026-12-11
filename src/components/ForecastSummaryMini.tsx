@@ -15,11 +15,30 @@ export const ForecastSummaryMini: React.FC = () => {
   const { settings } = useSettingsContext();
   const summary = useForecastSummary();
 
-  if (summary.loading) return null;
+  if (summary.status === 'idle' || summary.status === 'loading') return null;
+
+  // A failed load must never masquerade as `0h / +0%`. Fail visibly instead of
+  // rendering fabricated zeros (matches the Forecast tab and HourlyBalance).
+  if (summary.status === 'error') {
+    return (
+      <div className="flex flex-col items-start gap-0.5">
+        <span className="text-[10px] text-muted-foreground">{t('metrics.tab.forecast', 'Forecast')}</span>
+        <div
+          className="flex h-16 w-[132px] items-center justify-center rounded-md border border-dashed px-2 text-center text-xs leading-tight text-muted-foreground"
+          role="status"
+        >
+          {t('errors.staleChunk')}
+        </div>
+      </div>
+    );
+  }
 
   const upper = settings.hourlyBalanceLimitUpper;
   const lower = settings.hourlyBalanceLimitLower;
-  const ratio = summary.ratio;
+  const ratio = summary.data.workloadRatio;
+  const hoursProjected = summary.data.projected.totalTimeExpandedInHours;
+  const hoursDue = summary.data.projected.hoursDue;
+  const totalProjectedBalance = Math.round(summary.data.totalProjectedBalance * 10) / 10;
   const badgeClass =
     ratio > upper || ratio < lower
       ? 'bg-red-100 text-red-700'
@@ -28,7 +47,7 @@ export const ForecastSummaryMini: React.FC = () => {
         : 'bg-green-100 text-green-700';
   const percent = `${ratio > 0 ? '+' : ''}${Math.round(ratio * 100)}%`;
   const balanceLabel = t('metrics.forecast.newBalance');
-  const accessibleLabel = `${t('metrics.forecast.hoursProjected')} ${summary.hoursProjected}, ${t('metrics.forecast.hoursDue')} ${summary.hoursDue}, ${balanceLabel} ${percent}`;
+  const accessibleLabel = `${t('metrics.forecast.hoursProjected')} ${hoursProjected}, ${t('metrics.forecast.hoursDue')} ${hoursDue}, ${balanceLabel} ${percent}`;
 
   return (
     <div className="flex flex-col items-start gap-0.5">
@@ -47,16 +66,16 @@ export const ForecastSummaryMini: React.FC = () => {
           />
         </svg>
         <span className="absolute left-3 top-1.5 text-base font-bold leading-none tracking-tight tabular-nums">
-          {summary.hoursProjected}
+          {hoursProjected}
           <span className="ml-0.5 align-top text-[10px] font-normal text-muted-foreground">h</span>
         </span>
         <span className="absolute bottom-1.5 right-3 text-base font-bold leading-none tracking-tight tabular-nums">
-          {summary.hoursDue}
+          {hoursDue}
           <span className="ml-0.5 align-top text-[10px] font-normal text-muted-foreground">h</span>
         </span>
         <span
           className={`absolute right-0 top-1.5 rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${badgeClass}`}
-          title={`${balanceLabel}: ${summary.totalProjectedBalance} h (${percent})`}
+          title={`${balanceLabel}: ${totalProjectedBalance} h (${percent})`}
           aria-label={`${balanceLabel}: ${percent}`}
         >
           {percent}

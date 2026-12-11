@@ -14,9 +14,9 @@ import ConsistencyHeatmap from "@/components/ConsistencyHeatmap";
 import { ScoreCurve } from "@/components/ScoreCurve";
 import { useConsistencyScore } from "@/hooks/useConsistencyScore";
 import { ALL_LEGEND_KEYS, type LegendKey } from "@/components/ConsistencyLegend";
-import { useAllTasks } from "@/hooks/useAllTasks";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { usePomodoroStats } from "@/hooks/usePomodoroStats";
+import { useAllTasks } from "@/hooks/useAllTasks";
 
 import { useUsersContext } from "@/context/UsersContext";
 import { useUserSettings } from "@/hooks/useUserSettings";
@@ -41,6 +41,11 @@ const PomodoroStatsTab: React.FC<{ userId: string; weekStartDay: 0 | 1 }> = ({ u
   const { t } = useTranslation();
   const { sessions, stats, isLoading, reload } = usePomodoroStats(userId);
   const { data: consistencyData, isLoading: consistencyLoading } = useConsistencyScore(userId, { sessions });
+  // The chart's "task started" (blue) series aggregates timer entries across
+  // all of the user's tasks, not just the tasks referenced by focus sessions,
+  // so it needs the full task list. `useAllTasks` shares one cached read per
+  // tasksChanged batch, so this is a single (or already-loaded) request rather
+  // than a per-session `getTaskById` fan-out.
   const { tasks } = useAllTasks();
   const [legendVisible, setLegendVisible] = React.useState<Set<LegendKey>>(ALL_LEGEND_KEYS);
 
@@ -310,9 +315,9 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
           {/* Graphics area */}
           <div className="flex-1 bg-muted/10 rounded-lg p-4 overflow-auto">
             {activeTab === "forecast" ? (
-              <Forecast userId={selectedUserId} />
+              <Forecast userId={selectedUserId} active={activeView === 'metrics'} />
             ) : activeTab === "hourly-balance" ? (
-              <HourlyBalance userId={selectedUserId} />
+                <HourlyBalance userId={selectedUserId} active={activeView === 'metrics'} />
             ) : activeTab === "vacations" ? (
               <VacationsBalance userId={selectedUserId} />
             ) : activeTab === "individual-qol" ? (

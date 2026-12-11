@@ -20,6 +20,8 @@ import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosit
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
 import { adjustSeriesForAnchorMove, dueDateForOccurrence, filterWorkflowTasks, isOccurrenceDate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
 import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree } from "@/lib/scope-state";
+import { nearestScopeId } from "@/lib/scope-tree";
+import { getCirclesSnapshot } from "./useCircles";
 if (typeof crypto.randomUUID !== 'function') {
   crypto.randomUUID = function () {
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -75,7 +77,6 @@ export type Task = {
 
 let tasks: Task[] = [];
 let isFiltered = false;
-
 
 // Key for localStorage to track if default tasks have been initialized
 export const DEFAULT_TASKS_INITIALIZED_KEY = 'p3fo_default_tasks_initialized';
@@ -2316,7 +2317,20 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   }, []);
 
   const updateTaskFields = React.useCallback(async (taskId: string, patch: Partial<Task>): Promise<Task | null> => {
-    const updated = applyTaskPatches(tasks, [{ id: taskId, patch }]).get(taskId);
+    // A role-linked task belongs to the circle that encloses its role. The
+    // editor only writes `roleId`, so derive the scope here; otherwise the card
+    // stays in its old scope and disappears when navigating to the role's
+    // circle (and the server rejects the mismatched update).
+    let effectivePatch = patch;
+    if (Object.prototype.hasOwnProperty.call(patch, 'roleId')) {
+      // Read the latest circles imperatively: `useTasks` is mounted per rendered
+      // task card, so subscribing it to `circlesChanged` just for this callback
+      // would re-render every card on a circle edit.
+      const roleScope = patch.roleId ? nearestScopeId(getCirclesSnapshot(), patch.roleId) : null;
+      if (roleScope) effectivePatch = { ...patch, scopeCircleId: roleScope };
+    }
+
+    const updated = applyTaskPatches(tasks, [{ id: taskId, patch: effectivePatch }]).get(taskId);
     if (!updated) return null;
 
     tasks = tasks.map((t) => (t.id === taskId ? updated : t));

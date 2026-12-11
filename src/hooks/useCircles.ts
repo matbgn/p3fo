@@ -24,7 +24,7 @@ const subscribeToCirclesSnapshot = (callback: () => void): (() => void) => {
   return () => eventBus.unsubscribe('circlesChanged', handler);
 };
 
-const getCirclesSnapshot = (): CircleEntity[] => circles;
+export const getCirclesSnapshot = (): CircleEntity[] => circles;
 
 /**
  * Cheap read-only circle subscription for components rendered many times

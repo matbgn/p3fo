@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useSettingsContext } from "@/context/SettingsContext";
 import { useUsersContext } from "@/context/UsersContext";
 import { useUserSettings } from "@/hooks/useUserSettings";
+import { useMonthlyBalances } from "@/hooks/useMonthlyBalances";
 import { getVacationsBalances, getMonthProjectionVacations } from "@/utils/projectedHours";
 import VacationsTable from "./VacationsTable";
 import VacationsChart from "./VacationsChart";
@@ -23,7 +24,11 @@ const VacationsBalance: React.FC<VacationsBalanceProps> = ({ userId }) => {
     const [monthsBack, setMonthsBack] = useState(6);
 
     const selectedUser = users.find((u) => u.userId === userId);
-    const monthlyBalances = selectedUser?.monthlyBalances || {};
+    // `null` when the full map is not readable (e.g. a stripped `/api/users`
+    // entry). Reads fall back to an empty map, but writes refuse so a partial
+    // map can never replace the whole stored column.
+    const balances = useMonthlyBalances(userId);
+    const monthlyBalances = balances ?? {};
 
     const userWorkload = selectedUser?.workload ?? settings.userWorkloadPercentage;
     const effectiveSettings = {
@@ -50,7 +55,7 @@ const VacationsBalance: React.FC<VacationsBalanceProps> = ({ userId }) => {
                 : userSettings.username || t("metrics.forecast.selectUser");
 
     const handleUpdate = async (descId: string, field: 'workload' | 'vacationsHourlyTaken' | 'vacationsHourlyBalance', value: number) => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !balances) return;
 
         const currentBalance = monthlyBalances[descId] || {
             workload: userWorkload,
@@ -78,7 +83,7 @@ const VacationsBalance: React.FC<VacationsBalanceProps> = ({ userId }) => {
     };
 
     const handleAddPastRecord = async () => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !balances) return;
 
         const oldestEntry = historyData[0];
         let targetYear: number, targetMonth: number;
@@ -114,7 +119,7 @@ const VacationsBalance: React.FC<VacationsBalanceProps> = ({ userId }) => {
     };
 
     const handleAddFutureRecord = async () => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !balances) return;
 
         const now = new Date();
         const currentDescId = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -152,7 +157,7 @@ const VacationsBalance: React.FC<VacationsBalanceProps> = ({ userId }) => {
     };
 
     const handleDelete = async (descId: string) => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !balances) return;
 
         const updatedMonthlyBalances = { ...monthlyBalances };
         delete updatedMonthlyBalances[descId];

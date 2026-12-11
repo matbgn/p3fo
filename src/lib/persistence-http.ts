@@ -1,6 +1,7 @@
 import Cookies from 'js-cookie';
 import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate } from './persistence-types';
 import type { SprintStateEntity, SprintOutcome } from './sprint-types';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import { DEFAULT_TASKS_INITIALIZED_KEY } from '@/hooks/useTasks';
 import { getActiveScopeId } from './scope-state';
 import { isPublicVoteRoute } from './public-vote-route';
@@ -233,6 +234,24 @@ export class HttpApiPersistence implements PersistenceAdapter {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+  }
+
+  // Person-level metrics
+  async getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult> {
+    const query = new URLSearchParams({
+      userId: params.userId,
+      year: String(params.year),
+      month: String(params.month),
+    });
+    if (params.monthsForward !== undefined) {
+      query.set('monthsForward', String(params.monthsForward));
+    }
+    // Send the client's reference instant so the server classifies the current
+    // month and projects against the user's clock, not its own timezone.
+    if (params.now !== undefined) {
+      query.set('now', String(params.now));
+    }
+    return this.makeRequest(`/api/metrics/individual?${query.toString()}`);
   }
 
   // QoL survey

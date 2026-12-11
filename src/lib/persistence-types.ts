@@ -11,6 +11,7 @@ import type { BudgetConfig } from './budget.js';
 import type { SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
 import type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 import type { QliAggregate } from './qol-scoring.js';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics.js';
 export type { SprintStateEntity } from './sprint-types.js';
 export type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 export type { QliAggregate } from './qol-scoring.js';
@@ -257,6 +258,9 @@ export interface PersistenceAdapter {
   // App settings
   getAppSettings(): Promise<AppSettingsEntity>;
   updateAppSettings(patch: Partial<AppSettingsEntity>): Promise<AppSettingsEntity>;
+
+  // Person-level metrics (forecast / hourly balance across readable scopes)
+  getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult>;
 
   // QoL survey
   getQolSurveyResponse(userId: string): Promise<QolSurveyResponseEntity | null>;

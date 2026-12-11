@@ -1,5 +1,5 @@
 import Holidays from 'date-holidays'
-import { normalizePreferredDays } from './scheduler-utils'
+import { normalizePreferredDays } from '../lib/preferred-days.js'
 
 export function getWorkingDays(year: number, month: number, startDay: number = 1, endDay?: number, country: string = 'CH', region: string = 'BE'): number {
     // Create an instance of the holiday calendar for the specified country and region

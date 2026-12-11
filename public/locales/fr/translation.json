@@ -24,7 +24,8 @@
     "retry": "Réessayer",
     "reload": "Recharger",
     "no": "Non",
-    "yes": "Oui"
+    "yes": "Oui",
+    "dismiss": "Fermer"
   },
   "access": {
     "title": "Contrôle d'accès",
@@ -2523,5 +2524,11 @@
         "description": "Ouvrez les Paramètres pour ajuster votre profil, les modules, les données et les intégrations. Vous pouvez aussi y rejouer cette visite."
       }
     }
+  },
+  "header": {
+    "options": "Options d'en-tête",
+    "language": "Langue",
+    "cardDensity": "Densité des cartes",
+    "focusMode": "Mode focus"
   }
 }

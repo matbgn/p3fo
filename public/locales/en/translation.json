@@ -24,7 +24,8 @@
     "retry": "Retry",
     "reload": "Reload",
     "yes": "Yes",
-    "no": "No"
+    "no": "No",
+    "dismiss": "Dismiss"
   },
   "access": {
     "title": "Access control",
@@ -2523,5 +2524,11 @@
         "description": "Open Settings to tune your profile, modules, data and integrations. You can also replay this tour there."
       }
     }
+  },
+  "header": {
+    "options": "Header options",
+    "language": "Language",
+    "cardDensity": "Card density",
+    "focusMode": "Focus mode"
   }
 }

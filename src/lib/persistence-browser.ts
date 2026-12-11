@@ -11,6 +11,8 @@ import {
   withSnapshotMetrics,
 } from './board-snapshots';
 import type { SprintStateEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
+import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from './individual-metrics';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
   applyClose,
   buildScopeSnapshot,
@@ -296,6 +298,9 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       userId: input.userId || null,
       parentId: input.parentId || null,
       roleId: input.roleId || null,
+      // Preserve the owning circle. Without this every browser-created task
+      // became root-scoped, so tasks created inside a circle vanished from it.
+      scopeCircleId: input.scopeCircleId ?? 'root',
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince ?? null,
@@ -605,6 +610,29 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       console.error('Error updating app settings in localStorage:', error);
       throw error;
     }
+  }
+
+  async getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult> {
+    const [entities, users, settings] = await Promise.all([
+      this.listTasks(),
+      this.listUsers(),
+      this.getAppSettings(),
+    ]);
+
+    const user = findMetricUser(users, params.userId);
+    const { unassigned, refs } = resolveUserTaskRefs(params.userId, user);
+
+    // Match the HTTP path: `db.getTasks` excludes soft-deleted tombstones
+    // (`deletedAt` rows) by default, so drop them here too or recurrence
+    // tombstones would inflate the browser-mode hours.
+    const active = entities.filter((task) => !task.deletedAt);
+    // Browser mode owns the whole local workspace, so the person-level metric
+    // aggregates all of that user's local tasks (no active-scope filter).
+    const tasks = unassigned
+      ? active.filter((task) => !task.userId)
+      : active.filter((task) => task.userId !== null && refs.has(task.userId));
+
+    return computeIndividualMetrics({ ...params, tasks, settings, user });
   }
 
   async getQolSurveyResponse(userId: string): Promise<QolSurveyResponseEntity | null> {

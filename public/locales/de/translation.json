@@ -24,7 +24,8 @@
     "retry": "Erneut versuchen",
     "reload": "Neu laden",
     "no": "Nein",
-    "yes": "Ja"
+    "yes": "Ja",
+    "dismiss": "Schließen"
   },
   "access": {
     "title": "Zugriffsverwaltung",
@@ -2523,5 +2524,11 @@
         "description": "Öffnen Sie die Einstellungen, um Profil, Module, Daten und Integrationen anzupassen. Dort können Sie diese Tour auch erneut starten."
       }
     }
+  },
+  "header": {
+    "options": "Kopfzeilenoptionen",
+    "language": "Sprache",
+    "cardDensity": "Kartendichte",
+    "focusMode": "Fokusmodus"
   }
 }

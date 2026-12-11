@@ -14,6 +14,7 @@ import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffe
 import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
 import { ACCESS_LEVEL_RANK, DEFAULT_ROOT_SCOPE_ID } from '../src/lib/access/types.js';
 import type { AccessLevel } from '../src/lib/access/types.js';
+import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from '../src/lib/individual-metrics.js';
 import {
   nearestScopeId,
   normalizeRootScopeId as normalizeScopeSentinel,
@@ -1572,6 +1573,24 @@ async function requireRequestState(req: Request, res: Response) {
   return loadAccessStateCached(userId);
 }
 
+/**
+ * Single source of truth for who may read another user's monthly work/vacation
+ * balances: the caller themselves, or someone with `users:manage`. Used by
+ * `/api/user-settings/:userId` and `/api/metrics/individual` so the endpoint
+ * gate and the metric computation cannot drift apart.
+ *
+ * Note: `/api/users` intentionally does NOT use this — it strips balances for
+ * everyone (including self), because the caller's own full settings come from
+ * `/api/user-settings/:self`.
+ */
+function canReadUserBalances(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  targetUserId: string,
+): boolean {
+  return targetUserId === state.userId
+    || state.evaluator.can('users', 'manage', state.rootScopeId);
+}
+
 function scopeBearingIds(state: Awaited<ReturnType<typeof loadAccessState>>): string[] {
   // Shared with the sprint scheduler so REST and the scheduler never disagree
   // about which circles carry sprint state.
@@ -2658,6 +2677,105 @@ app.post('/api/tasks/init-defaults', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Person-level forecast/hourly-balance metrics.
+ *
+ * Aggregates the target user's tasks across every scope the caller can read
+ * (per-person semantics, not the active view's subtree) and computes the
+ * projection on the server, so the client never has to download the whole
+ * readable task list just to render the spotlight or the Metrics tabs.
+ */
+app.get('/api/metrics/individual', async (req: Request, res: Response) => {
+  try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+
+    const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
+    if (!userId) {
+      return res.status(400).json({ error: 'userId is required' });
+    }
+    const year = Number.parseInt(String(req.query.year ?? ''), 10);
+    const month = Number.parseInt(String(req.query.month ?? ''), 10);
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      return res.status(400).json({ error: 'A valid year and month are required' });
+    }
+    const monthsForward = Math.min(
+      Math.max(Number.parseInt(String(req.query.monthsForward ?? '0'), 10) || 0, 0),
+      24,
+    );
+
+    const scopeIds = allowedScopeIds(state, 'tasks', 'read');
+    if (!scopeIds) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'read' });
+    }
+
+    let taskEntities: TaskEntity[] = [];
+    // Resolve only the requested user instead of loading and JSON-parsing every
+    // row of `userSettings` on this hot, frequently-refetched path. `userId` is
+    // normally the target's id; fall back to a full scan only when a caller
+    // passes a username that `getUserSettings` cannot resolve by id.
+    let user = userId === 'unassigned' ? null : await db.getUserSettings(userId);
+    if (!user && userId !== 'unassigned') {
+      user = findMetricUser(await db.listUsers(), userId);
+    }
+    // `GET /api/users` strips another user's monthly balances unless the caller
+    // can manage users. Mirror that boundary: the metric may use the target's
+    // vacation balances only for the caller themselves or for a manager.
+    const canReadBalances = canReadUserBalances(state, user?.userId ?? userId);
+    // Single source of truth for id-or-username identity: the caller is "self"
+    // exactly when their id is one of the refs that resolve this user's tasks
+    // (id and username), so the gate cannot drift from task selection.
+    const { unassigned, refs } = resolveUserTaskRefs(userId, user);
+    const metricUser = user && canReadBalances ? user : user ? { ...user, monthlyBalances: {} } : null;
+    if (scopeIds.length > 0) {
+      if (unassigned) {
+        // Filter `userId IS NULL` in SQL instead of loading every readable task
+        // and dropping owned rows in memory.
+        const page = await db.getTasks(undefined, undefined, undefined, undefined, true, { scopeIds, unassigned: true, skipCount: true });
+        taskEntities = page.data;
+      } else {
+        // One query matching every id/username spelling the user may be stored
+        // under, instead of a separate full read (plus COUNT) per ref. The
+        // metrics projection reads only the rows, so skip the unused COUNT scan.
+        const page = await db.getTasks(undefined, undefined, undefined, undefined, true, {
+          scopeIds,
+          userIds: [...refs],
+          skipCount: true,
+        });
+        taskEntities = page.data;
+      }
+    }
+
+    // The client's wall clock decides which month is "current" and how far into
+    // it the projection runs. Prefer its reference instant over the server's
+    // `new Date()` (containers usually run in UTC), clamped so a skewed clock
+    // cannot stray more than two days from server time.
+    const requestedNow = Number.parseInt(String(req.query.now ?? ''), 10);
+    const serverNow = Date.now();
+    const now = Number.isFinite(requestedNow)
+      ? Math.min(
+          Math.max(requestedNow, serverNow - 48 * 60 * 60 * 1000),
+          serverNow + 48 * 60 * 60 * 1000,
+        )
+      : undefined;
+
+    const settings = await db.getAppSettings();
+    return res.json(computeIndividualMetrics({
+      userId,
+      year,
+      month,
+      monthsForward,
+      now,
+      tasks: taskEntities,
+      settings,
+      user: metricUser,
+    }));
+  } catch (error) {
+    console.error('Error computing individual metrics:', error);
+    res.status(500).json({ error: 'Failed to compute individual metrics' });
+  }
+});
+
 // User settings
 app.get('/api/users', async (req: Request, res: Response) => {
   try {
@@ -2687,7 +2805,7 @@ app.get('/api/user-settings/:userId', async (req: Request, res: Response) => {
     const access = await requireRequestState(req, res);
     if (!access) return;
     const { userId } = req.params;
-    if (userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+    if (!canReadUserBalances(access, userId)) {
       return res.status(403).json({ error: 'Forbidden', resource: 'users', level: 'manage' });
     }
     const settings = await db.getUserSettings(userId);
@@ -2707,7 +2825,7 @@ app.post('/api/user-settings/:userId', async (req: Request, res: Response) => {
     const access = await requireRequestState(req, res);
     if (!access) return;
     const { userId } = req.params;
-    if (userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+    if (!canReadUserBalances(access, userId)) {
       return res.status(403).json({ error: 'Forbidden', resource: 'users', level: 'manage' });
     }
     // Identity/security fields are server-controlled. Never accept them from a

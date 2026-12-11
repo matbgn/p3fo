@@ -1305,7 +1305,7 @@ class SqliteClient implements DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1313,6 +1313,16 @@ class SqliteClient implements DbClient {
     if (userId) {
       conditions.push('"userId" = ?');
       params.push(userId);
+    }
+
+    if (options?.unassigned) {
+      conditions.push('"userId" IS NULL');
+    }
+
+    if (options?.userIds && options.userIds.length > 0) {
+      // Match any of the id/username spellings a task may be stored under.
+      conditions.push(`"userId" IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(Array.from(new Set(options.userIds))));
     }
 
     if (options?.parentId) {
@@ -1362,9 +1372,15 @@ class SqliteClient implements DbClient {
 
     const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
 
-    const countSql = `SELECT COUNT(*) as count FROM "tasks"${whereClause}`;
-    const countResult = this.db.prepare(countSql).get(...params) as { count: number };
-    const total = countResult.count;
+    // Skipping the count avoids a second scan for callers that only read the rows
+    // (e.g. the person-metrics projection). Without pagination the total is just
+    // the returned row count, so it is filled after the data query.
+    let total = 0;
+    if (!options?.skipCount) {
+      const countSql = `SELECT COUNT(*) as count FROM "tasks"${whereClause}`;
+      const countResult = this.db.prepare(countSql).get(...params) as { count: number };
+      total = countResult.count;
+    }
 
     let sql = `SELECT * FROM "tasks"${whereClause}`;
     // Priority is ascending (1 = highest). Unprioritized tasks sort last so a
@@ -1384,6 +1400,7 @@ class SqliteClient implements DbClient {
     const rows = this.db.prepare(sql).all(...params) as unknown as TaskDbRow[];
 
     const data = rows.map(mapSqliteTaskRow);
+    if (options?.skipCount) total = data.length;
 
     return { data, total };
   }

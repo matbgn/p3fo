@@ -1314,7 +1314,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | boolean | null | string[])[] = [];
@@ -1323,6 +1323,17 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     if (userId) {
       conditions.push(`"userId" = $${paramIndex++}`);
       params.push(userId);
+    }
+
+    if (options?.unassigned) {
+      conditions.push('"userId" IS NULL');
+    }
+
+    if (options?.userIds && options.userIds.length > 0) {
+      // Match any of the id/username spellings a task may be stored under, in a
+      // single query. One `= ANY` parameter keeps the statement size flat.
+      conditions.push(`"userId" = ANY($${paramIndex++}::text[])`);
+      params.push(Array.from(new Set(options.userIds)));
     }
 
     if (options?.parentId) {
@@ -1373,9 +1384,15 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
     const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
 
-    const countSql = `SELECT COUNT(*) as count FROM "tasks"${whereClause}`;
-    const countResult = await this.pool.query(countSql, params);
-    const total = parseInt(countResult.rows[0].count);
+    // Skipping the count avoids a second full scan for callers that only read the
+    // rows (e.g. the person-metrics projection). Without pagination the total is
+    // just the returned row count, so it is filled after the data query.
+    let total = 0;
+    if (!options?.skipCount) {
+      const countSql = `SELECT COUNT(*) as count FROM "tasks"${whereClause}`;
+      const countResult = await this.pool.query(countSql, params);
+      total = parseInt(countResult.rows[0].count);
+    }
 
     let sql = `SELECT * FROM "tasks"${whereClause}`;
     // Priority is ascending (1 = highest). Unprioritized tasks sort last so a
@@ -1394,6 +1411,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
     const result = await this.pool.query(sql, params);
     const data = result.rows.map(row => this.mapTaskDbRowToEntity(row));
+    if (options?.skipCount) total = data.length;
 
     return { data, total };
   }

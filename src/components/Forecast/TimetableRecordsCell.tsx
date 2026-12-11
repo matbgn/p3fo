@@ -2,40 +2,29 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Task } from "@/hooks/useTasks";
-import { getProjectedHoursForActualMonth } from "@/utils/projectedHours";
-import { CombinedSettings } from "@/context/SettingsContext";
+import { useSettingsContext } from "@/context/SettingsContext";
+import type { ProjectedHoursResult } from "@/utils/projectedHours";
 
 interface TimetableRecordsCellProps {
-    tasks: Task[];
-    settings: CombinedSettings;
-    year: number;
-    month: number;
-    vacationsTaken?: number;
+    /** Server-computed projection for the selected user/month. */
+    projected: ProjectedHoursResult;
+    /** `projected.hourlyBalanceProjection + previousBalance`. */
+    totalProjectedBalance: number;
+    /** `totalProjectedBalance / workload`, from the shared metrics result. */
+    ratio: number;
     previousBalance?: number;
 }
 
 const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
-    tasks,
-    settings,
-    year,
-    month,
-    vacationsTaken = 0,
+    projected,
+    totalProjectedBalance,
+    ratio,
     previousBalance = 0
 }) => {
     const { t } = useTranslation();
-    const projectedHoursResult = getProjectedHoursForActualMonth(
-        year,
-        month,
-        tasks,
-        settings,
-        vacationsTaken
-    );
+    const { settings } = useSettingsContext();
 
-    const balance = projectedHoursResult.hourlyBalanceProjection;
-    const totalProjectedBalance = balance + previousBalance;
-    const workloadPercentage = settings.userWorkloadPercentage;
-    const ratio = totalProjectedBalance / workloadPercentage;
+    const workloadPercentage = projected.workload;
 
     const getBadgeColorClass = (r: number) => {
         const upperLimit = settings.hourlyBalanceLimitUpper;
@@ -65,7 +54,7 @@ const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
                     <CardTitle className="text-sm font-medium">{t("metrics.forecast.hoursDone")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                    <div className="text-2xl font-bold">{projectedHoursResult.totalTimeElapsedForAllMonth}</div>
+                    <div className="text-2xl font-bold">{projected.totalTimeElapsedForAllMonth}</div>
                 </CardContent>
             </Card>
 
@@ -74,7 +63,7 @@ const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
                     <CardTitle className="text-sm font-medium">{t("metrics.forecast.hoursDue")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                    <div className="text-2xl font-bold">{projectedHoursResult.hoursDue}</div>
+                    <div className="text-2xl font-bold">{projected.hoursDue}</div>
                 </CardContent>
             </Card>
 
@@ -83,7 +72,7 @@ const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
                     <CardTitle className="text-sm font-medium">{t("metrics.forecast.hoursProjected")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                    <div className="text-2xl font-bold">{projectedHoursResult.totalTimeExpandedInHours}</div>
+                    <div className="text-2xl font-bold">{projected.totalTimeExpandedInHours}</div>
                 </CardContent>
             </Card>
 
@@ -92,7 +81,7 @@ const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
                     <CardTitle className="text-sm font-medium">{t("metrics.forecast.deltaProjected")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                    <div className="text-2xl font-bold">{projectedHoursResult.actualHourlyBalance}</div>
+                    <div className="text-2xl font-bold">{projected.actualHourlyBalance}</div>
                 </CardContent>
             </Card>
 
