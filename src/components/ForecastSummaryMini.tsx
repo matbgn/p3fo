@@ -10,7 +10,15 @@ import { useSettingsContext } from '@/context/SettingsContext';
  * fraction while spreading vertically like the neighbouring sparklines. The
  * projected hourly balance is reduced to its coloured pill in the corner.
  */
-export const ForecastSummaryMini: React.FC = () => {
+interface ForecastSummaryMiniProps {
+  width?: number;
+  height?: number;
+}
+
+export const ForecastSummaryMini: React.FC<ForecastSummaryMiniProps> = ({
+  width = 132,
+  height = 64,
+}) => {
   const { t } = useTranslation();
   const { settings } = useSettingsContext();
   const summary = useForecastSummary();
@@ -24,7 +32,8 @@ export const ForecastSummaryMini: React.FC = () => {
       <div className="flex flex-col items-start gap-0.5">
         <span className="text-[10px] text-muted-foreground">{t('metrics.tab.forecast', 'Forecast')}</span>
         <div
-          className="flex h-16 w-[132px] items-center justify-center rounded-md border border-dashed px-2 text-center text-xs leading-tight text-muted-foreground"
+          className="flex items-center justify-center rounded-md border border-dashed px-2 text-center text-xs leading-tight text-muted-foreground"
+          style={{ width, height }}
           role="status"
         >
           {t('errors.staleChunk')}
@@ -52,13 +61,13 @@ export const ForecastSummaryMini: React.FC = () => {
   return (
     <div className="flex flex-col items-start gap-0.5">
       <span className="text-[10px] text-muted-foreground">{t('metrics.tab.forecast', 'Forecast')}</span>
-      <div className="relative h-16 w-[132px]" role="img" aria-label={accessibleLabel} title={accessibleLabel}>
-        <svg viewBox="0 0 132 64" className="absolute inset-0 h-full w-full" aria-hidden="true">
+      <div className="relative" style={{ width, height }} role="img" aria-label={accessibleLabel} title={accessibleLabel}>
+        <svg viewBox={`0 0 ${width} ${height}`} className="absolute inset-0 h-full w-full" aria-hidden="true">
           <line
-            x1="48"
-            y1="48"
-            x2="76"
-            y2="20"
+            x1={width * 0.36}
+            y1={height * 0.75}
+            x2={width * 0.58}
+            y2={height * 0.31}
             stroke="hsl(var(--muted-foreground))"
             strokeOpacity={0.35}
             strokeWidth={2}

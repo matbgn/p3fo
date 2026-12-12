@@ -9,6 +9,7 @@ import { useTasks } from '@/hooks/useTasks';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useNonActionPeriod } from '@/hooks/useNonActionPeriod';
 import { useViewNavigation } from '@/hooks/useView';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { isModuleEffectivelyDisabled, type ModuleId } from '@/lib/persistence-types';
 import { adaptTaskToMood, type MoodLevel, type MoodAdaptationResult } from '@/utils/mood-adaptation';
 import { getDifficultyColor } from '@/components/SharedTaskControls';
@@ -37,6 +38,14 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
   const { userId: currentUserId } = useUserSettings();
   const { disabledModules } = useViewNavigation();
   const { isNonAction, isDisabled: isMoodDisabled, updateInteraction } = useNonActionPeriod();
+  const isWide = useMediaQuery('(min-width: 1280px)');
+  const isLaptop = useMediaQuery('(min-width: 1024px)');
+  // Between lg and xl all three charts share the row, so they compact slightly
+  // to keep the text column readable; below lg the CSS breakpoints hide charts
+  // instead and the remaining ones keep their full size.
+  const compactCharts = isLaptop && !isWide;
+  const chartWidth = compactCharts ? 112 : 132;
+  const chartHeight = compactCharts ? 54 : 64;
   const [dismissed, setDismissed] = useState(false);
   const [lastInteraction, setLastInteraction] = useState(Date.now());
   const [showWelcomeBack, setShowWelcomeBack] = useState(false);
@@ -294,9 +303,9 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
             {t('spotlight.welcomeBackBanner')}
           </div>
         )}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center lg:gap-2 xl:gap-3">
           <div className="flex-1 min-w-0 pr-9 sm:pr-0">
-            <div className="flex flex-col gap-0.5 mb-1 sm:flex-row sm:items-center sm:gap-2">
+            <div className="flex flex-col gap-0.5 mb-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-2 sm:gap-y-0.5">
               <span className="text-xs font-medium text-primary uppercase tracking-wide">
                 {greeting}
               </span>
@@ -338,24 +347,24 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
           </div>
           <button
             onClick={onNavigateToBurndown}
-            className="shrink-0 hidden xl:block cursor-pointer hover:opacity-80 transition-opacity"
+            className="shrink-0 hidden lg:block cursor-pointer hover:opacity-80 transition-opacity"
             title={t('spotlight.viewBurndownDetails', 'View sprint burndown')}
           >
-            <SprintBurndownSparkline />
+            <SprintBurndownSparkline width={chartWidth} height={chartHeight} />
           </button>
           <button
             onClick={onNavigateToForecast}
             className="shrink-0 hidden lg:block cursor-pointer hover:opacity-80 transition-opacity"
             title={t('spotlight.viewForecastDetails', 'View forecast details')}
           >
-            <ForecastSummaryMini />
+            <ForecastSummaryMini width={chartWidth} height={chartHeight} />
           </button>
           <button
             onClick={onNavigateToFocusSessions}
             className="shrink-0 hidden md:block cursor-pointer hover:opacity-80 transition-opacity"
             title={t('spotlight.viewConsistencyDetails')}
           >
-            <ConsistencySparkline />
+            <ConsistencySparkline width={chartWidth} height={chartHeight} />
           </button>
           <div className="flex items-center gap-1 shrink-0">
             <Button size="sm" onClick={handleStart} className="gap-1.5 w-full sm:w-auto">
