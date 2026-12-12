@@ -2,7 +2,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { eventBus } from "@/lib/events";
 import { usePersistence } from "@/hooks/usePersistence";
-import { yTasks, yUserSettings, doc, initializeCollaboration, isCollaborationEnabled } from "@/lib/collaboration";
+import { yTasks, yUserSettings, transactResource, initializeCollaboration, isCollaborationEnabled, onCollaborationReady } from "@/lib/collaboration";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { taskToEntity, tasksToEntities, convertEntitiesToTasks, recomputeChildrenFromParentId } from "@/lib/task-conversions";
 import { useReminderStore } from "./useReminders";
@@ -19,6 +19,9 @@ import { compareCarryOverOrder, isCarriedOver } from "@/lib/planner/carry-over";
 import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosition, positionBetween, positionForDrop } from "@/lib/planner/position";
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
 import { adjustSeriesForAnchorMove, dueDateForOccurrence, filterWorkflowTasks, isOccurrenceDate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
+import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree } from "@/lib/scope-state";
+import { nearestScopeId } from "@/lib/scope-tree";
+import { getCirclesSnapshot } from "./useCircles";
 if (typeof crypto.randomUUID !== 'function') {
   crypto.randomUUID = function () {
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -57,6 +60,7 @@ export type Task = {
   priority?: number;
   userId?: string;
   roleId?: string;
+  scopeCircleId?: string | null;
   updatedAt?: number;
   linkedVoteIds?: string[];
   blockedSince?: number;
@@ -73,7 +77,6 @@ export type Task = {
 
 let tasks: Task[] = [];
 let isFiltered = false;
-
 
 // Key for localStorage to track if default tasks have been initialized
 export const DEFAULT_TASKS_INITIALIZED_KEY = 'p3fo_default_tasks_initialized';
@@ -186,9 +189,11 @@ if (!PERSISTENCE_CONFIG.FORCE_BROWSER) {
   initializeCollaboration();
 }
 
-// Observer for Yjs updates - only set up if collaboration is enabled
-if (isCollaborationEnabled()) {
-  yTasks.observe((event) => {
+// Attach the observer unconditionally: it is a no-op until collaboration is
+// enabled. Attaching at import (rather than only if already enabled) means a
+// provider that connects after access loads still delivers live task updates.
+yTasks.observe((event) => {
+    if (!isCollaborationEnabled()) return;
     // Skip Y.js sync when viewing filtered tasks to prevent showing all tasks.
     // This preserves the existing filtered-view behavior.
     if (isFiltered) {
@@ -263,8 +268,7 @@ if (isCollaborationEnabled()) {
       tasks = nextTasks;
       eventBus.publish("tasksChanged");
     }
-  });
-}
+});
 
 
 
@@ -313,21 +317,7 @@ export async function loadTasks() {
     // Only sync to Yjs if collaboration is enabled
     if (isCollaborationEnabled()) {
       // Prioritize Server State: Sync DB tasks to Yjs
-      doc.transact(() => {
-        // 1. Remove tasks from Yjs that are not in the Server DB
-        const dbTaskIds = new Set(tasks.map(t => t.id));
-        const yTaskKeys = Array.from(yTasks.keys());
-        yTaskKeys.forEach(key => {
-          if (!dbTaskIds.has(key)) {
-            yTasks.delete(key);
-          }
-        });
-
-        // 2. Update/Add tasks from Server DB to Yjs
-        tasks.forEach(task => {
-          yTasks.set(task.id, task);
-        });
-      });
+      reconcileTasksToYjs();
     }
 
     // Auto-seeding of default tasks ("Plan vacation") was removed in favor of
@@ -375,8 +365,37 @@ export async function loadTasks() {
   }
 }
 
+// Reconcile the in-memory REST-loaded task store into the connected task rooms.
+// Shared by the initial `loadTasks()` and the collaboration-ready seed so the
+// delete-absent/set-present rule has one implementation and cannot drift.
+function reconcileTasksToYjs(prune = true): void {
+  if (!isCollaborationEnabled()) return;
+  transactResource('tasks', () => {
+    if (prune) {
+      // Remove tasks from Yjs that are not in the Server DB.
+      const dbTaskIds = new Set(tasks.map(t => t.id));
+      for (const key of Array.from(yTasks.keys())) {
+        if (!dbTaskIds.has(key)) {
+          yTasks.delete(key);
+        }
+      }
+    }
+    // Update/Add tasks from the Server DB to Yjs.
+    tasks.forEach(task => yTasks.set(task.id, task));
+  });
+}
+
+// Reconcile the REST-loaded task store into the connected task rooms once
+// collaboration becomes enabled. `loadTasks()` below usually resolves before
+// the access model makes the active scope known, when seeding is skipped.
+function seedLoadedTasksToYjs(): void {
+  if (!isCollaborationEnabled() || isFiltered || tasks.length === 0) return;
+  reconcileTasksToYjs();
+}
+
 // Load tasks on module initialization
 loadTasks();
+onCollaborationReady(seedLoadedTasksToYjs);
 
 
 
@@ -456,6 +475,7 @@ function buildTask(
     priority: newPriority,
     userId: userId ?? parentTask?.userId ?? undefined,
     roleId: parentTask?.roleId ?? undefined,
+    scopeCircleId: parentTask?.scopeCircleId ?? getActiveScopeId(),
     plannedDate: parentTask?.plannedDate ?? null,
     plannedTime: null,
     plannedPosition: null,
@@ -709,7 +729,7 @@ async function createTasksBatch(
     tasks = tasks.map(task => (task.id === updatedParent!.id ? updatedParent! : task));
   }
 
-  doc.transact(() => {
+  transactResource('tasks', () => {
     for (const task of created) {
       syncTaskToYjs(task.id, task);
     }
@@ -1016,7 +1036,7 @@ async function softDeleteOccurrenceTree(occurrenceTaskId: string): Promise<void>
   for (const task of updated) {
     reminderStore.deleteRemindersByTaskId(task.id);
   }
-  doc.transact(() => {
+  transactResource('tasks', () => {
     for (const task of updated) {
       syncTaskToYjs(task.id, task);
     }
@@ -1223,7 +1243,7 @@ async function updateUser(taskId: string, userId: string | undefined) {
 
   // Sync to Yjs using atomic transaction for better consistency
   if (isCollaborationEnabled()) {
-    doc.transact(() => {
+    transactResource('tasks', () => {
       yTasks.set(taskId, updatedTask);
     });
   }
@@ -1243,7 +1263,7 @@ async function updateUser(taskId: string, userId: string | undefined) {
 
     // Revert Yjs on error
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('tasks', () => {
         yTasks.set(taskId, task);
       });
     }
@@ -1296,14 +1316,17 @@ export function getAllTasksSnapshot(): Task[] {
 // The filtered views are derived from the shared store and are needed by every
 // hook consumer (several per rendered card). Cache them per store snapshot so a
 // mutation pays for the full-store pass once instead of once per consumer.
-let visibleTasksCache: { source: Task[]; workflow: Task[]; all: Task[] } | null = null;
+let visibleTasksCache: { source: Task[]; revision: number; workflow: Task[]; all: Task[] } | null = null;
 
 function getVisibleTasks(includeRecurring: boolean): Task[] {
-  if (!visibleTasksCache || visibleTasksCache.source !== tasks) {
+  const revision = getScopeRevision();
+  if (!visibleTasksCache || visibleTasksCache.source !== tasks || visibleTasksCache.revision !== revision) {
+    const scoped = tasks.filter((task) => isScopeInActiveSubtree(task.scopeCircleId));
     visibleTasksCache = {
       source: tasks,
-      workflow: filterWorkflowTasks(tasks),
-      all: uniqueTasksById(tasks),
+      revision,
+      workflow: filterWorkflowTasks(scoped),
+      all: uniqueTasksById(scoped),
     };
   }
 
@@ -1340,11 +1363,15 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   // `tasks` is the shared store array and is replaced on every mutation, so the
   // memo invalidates exactly when task state changes. The expensive filtering is
   // cached per store snapshot in `getVisibleTasks` because this hook runs once
-  // per rendered card.
+  // per rendered card. `scopeRevision` is a dependency too: the active subtree
+  // can change (scope navigation, circle edit) without a task mutation, and the
+  // `tasksChanged` re-render alone would otherwise return the memoized list
+  // filtered against the previous subtree.
+  const scopeRevision = getScopeRevision();
   const visibleTasks = React.useMemo(
     () => getVisibleTasks(includeRecurring),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `tasks` is a module-level store whose array is replaced on every mutation; the reference change is exactly what should invalidate this memo.
-    [includeRecurring, tasks],
+    [includeRecurring, tasks, scopeRevision],
   );
   const [_, setForceRender] = React.useState({});
 
@@ -1486,7 +1513,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
 
     // Sync deletions to Yjs for cross-client propagation
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('tasks', () => {
         for (const id of childrenIds) {
           yTasks.delete(id);
         }
@@ -1622,7 +1649,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     tasks = [];
 
     // Clear Yjs state
-    doc.transact(() => {
+    transactResource('tasks', () => {
       yTasks.clear();
     });
 
@@ -1643,7 +1670,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   const clearAllUsers = React.useCallback(async () => {
     // Clear Yjs state
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('userSettings', () => {
         yUserSettings.clear();
       });
     }
@@ -1675,7 +1702,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
 
       // Sync to Yjs for cross-client synchronization
       if (isCollaborationEnabled()) {
-        doc.transact(() => {
+        transactResource('tasks', () => {
           yTasks.clear();
           importedTasks.forEach(task => {
             yTasks.set(task.id, task);
@@ -2214,7 +2241,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     try {
       const persistence = await import('@/lib/persistence-factory').then(m => m.getPersistenceAdapter());
       const adapter = await persistence;
-      doc.transact(() => {
+      transactResource('tasks', () => {
         for (const task of updates) {
           syncTaskToYjs(task.id, task);
         }
@@ -2236,7 +2263,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     const byId = new Map(tasks.map((task) => [task.id, task]));
     const toCreate: Task[] = [];
 
-    doc.transact(() => {
+    transactResource('tasks', () => {
       for (const snapshot of snapshots) {
         const restored: Task = { ...snapshot, updatedAt: Date.now() };
         if (byId.has(snapshot.id)) {
@@ -2290,7 +2317,20 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   }, []);
 
   const updateTaskFields = React.useCallback(async (taskId: string, patch: Partial<Task>): Promise<Task | null> => {
-    const updated = applyTaskPatches(tasks, [{ id: taskId, patch }]).get(taskId);
+    // A role-linked task belongs to the circle that encloses its role. The
+    // editor only writes `roleId`, so derive the scope here; otherwise the card
+    // stays in its old scope and disappears when navigating to the role's
+    // circle (and the server rejects the mismatched update).
+    let effectivePatch = patch;
+    if (Object.prototype.hasOwnProperty.call(patch, 'roleId')) {
+      // Read the latest circles imperatively: `useTasks` is mounted per rendered
+      // task card, so subscribing it to `circlesChanged` just for this callback
+      // would re-render every card on a circle edit.
+      const roleScope = patch.roleId ? nearestScopeId(getCirclesSnapshot(), patch.roleId) : null;
+      if (roleScope) effectivePatch = { ...patch, scopeCircleId: roleScope };
+    }
+
+    const updated = applyTaskPatches(tasks, [{ id: taskId, patch: effectivePatch }]).get(taskId);
     if (!updated) return null;
 
     tasks = tasks.map((t) => (t.id === taskId ? updated : t));
@@ -2322,7 +2362,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
 
     tasks = tasks.map((task) => byId.get(task.id) ?? task);
 
-    doc.transact(() => {
+    transactResource('tasks', () => {
       for (const task of byId.values()) {
         syncTaskToYjs(task.id, task);
       }
@@ -2510,7 +2550,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
       }
 
       tasks = recomputeChildrenFromParentId([...tasks, ...clones]);
-      doc.transact(() => {
+      transactResource('tasks', () => {
         for (const clone of clones) syncTaskToYjs(clone.id, clone);
       });
       eventBus.publish('tasksChanged');

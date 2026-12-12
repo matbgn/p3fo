@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperativeHandle } from 'react';
 import * as d3 from 'd3';
+import { CIRCLE_NODE_COLORS as NODE_COLORS } from '@/lib/circle-colors';
 import { useTranslation } from 'react-i18next';
 import { useCircles, CircleTreeNode } from '@/hooks/useCircles';
 import { useAllTasks } from '@/hooks/useAllTasks';
@@ -61,14 +62,6 @@ export interface CirclesViewHandle {
   toggleTreePanel: () => void;
   zoomToRoot: () => void;
 }
-
-// Color palette based on OMO2 EasyCIRCLE
-const NODE_COLORS = {
-  organization: 'rgb(61, 168, 169)',  // Teal for root organization
-  circle: 'rgba(255, 255, 255, 0.4)', // Semi-transparent white for circles
-  group: 'rgba(0, 0, 0, 0)',          // Transparent for groups (dashed border)
-  role: 'rgb(255, 204, 0)',           // Yellow default for roles
-};
 
 // Icon component for node types
 const NodeTypeIcon: React.FC<{ nodeType: CircleNodeType; className?: string }> = ({ nodeType, className }) => {

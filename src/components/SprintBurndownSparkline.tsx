@@ -45,7 +45,9 @@ export const SprintBurndownSparkline: React.FC<SprintBurndownSparklineProps> = (
 
   const chartLeft = 3;
   const chartRight = width - 3;
-  const lineEndX = chartLeft + (chartRight - chartLeft) * 0.6;
+  // Compact cards (lg–xl) give the projected-points pill a wider right gutter
+  // so it never crowds the projected line; full-size cards keep the split.
+  const lineEndX = chartLeft + (chartRight - chartLeft) * (width >= 132 ? 0.6 : 0.55);
 
   const zoomStart = Math.max(0, points.length - ZOOM_WINDOW);
   const windowPoints = points.slice(zoomStart);

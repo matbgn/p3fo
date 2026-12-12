@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Switch } from "@/components/ui/switch";
-import { Shuffle, Edit2, User, Upload, Fingerprint, AlertTriangle, MousePointer2 } from "lucide-react";
+import { Shuffle, Edit2, User, Upload, Fingerprint, AlertTriangle, MousePointer2, LogOut } from "lucide-react";
 import { useUserSettings } from "@/hooks/useUserSettings";
 import { useRemoteCursorsPreference } from "@/hooks/useRemoteCursorsPreference";
 import { useTasks } from "@/hooks/useTasks";
@@ -15,7 +15,7 @@ import { cn } from "@/lib/utils";
 import { eventBus } from "@/lib/events";
 import { generateTrigram } from "@/utils/userTrigrams";
 
-export function UserSection() {
+export function UserSection({ inline = false }: { inline?: boolean }) {
   const { t } = useTranslation();
   const { userSettings, updateUsername, updateLogo, regenerateUsername, updateTrigram } = useUserSettings();
   const { showRemoteCursors, setShowRemoteCursors } = useRemoteCursorsPreference();
@@ -166,23 +166,7 @@ export function UserSection() {
     ? (tempTrigram || t('userSection.noTrigram'))
     : (userSettings.trigram || (currentUser as UserWithTrigram | undefined)?.trigram || generateTrigram(userSettings.username.split(' ')[0], userSettings.username.split(' ').slice(1).join(' ') || ''));
 
-  return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <Button variant="ghost" className="flex items-center gap-2 px-2 min-w-0">
-          <Avatar className="h-8 w-8 shrink-0">
-            <AvatarImage
-              src={userSettings.logo}
-              alt={userSettings.username}
-              className="object-cover"
-            />
-            <AvatarFallback className="text-xs font-medium">
-              {displayInitial}
-            </AvatarFallback>
-          </Avatar>
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-80 p-0" align="end">
+  const profileContent = (
         <div className="p-4">
           <div className="flex items-center gap-3 mb-4">
             <Avatar className="h-16 w-16">
@@ -395,8 +379,47 @@ export function UserSection() {
                 />
               </div>
             </div>
+            <div className="border-t pt-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full justify-start gap-2"
+                onClick={async () => {
+                  await fetch('/auth/logout', { method: 'POST', credentials: 'include' });
+                  window.location.reload();
+                }}
+              >
+                <LogOut className="h-4 w-4" />
+                {t('userSection.signOut', 'Sign out')}
+              </Button>
+            </div>
           </div>
         </div>
+  );
+
+  if (inline) {
+    return profileContent;
+  }
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button variant="ghost" className="flex items-center gap-2 px-2 min-w-0 h-11 sm:h-10">
+          <Avatar className="h-8 w-8 shrink-0">
+            <AvatarImage
+              src={userSettings.logo}
+              alt={userSettings.username}
+              className="object-cover"
+            />
+            <AvatarFallback className="text-xs font-medium">
+              {displayInitial}
+            </AvatarFallback>
+          </Avatar>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-[calc(100vw-2rem)] max-w-[20rem] p-0" align="end">
+        {profileContent}
       </PopoverContent>
     </Popover>
   );

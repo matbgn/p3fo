@@ -213,6 +213,7 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
         key={view.id}
         variant="ghost"
         size={isCompact ? 'icon' : 'sm'}
+        aria-label={t(view.labelKey)}
         data-tour={view.id === 'settings' ? 'settings-entry' : undefined}
         className={cn(
           "relative",
@@ -314,7 +315,7 @@ export function ViewSwitcher({ value, onChange, disabledModules = [], utilityIte
   const showUtilityItemsInline = true;
 
   return (
-    <div ref={containerRef} className="flex flex-wrap items-center gap-4 w-full">
+    <div ref={containerRef} className="flex flex-wrap items-center gap-2 sm:gap-4 w-full">
       {/* Logo */}
       <div ref={logoRef} className="flex items-center shrink-0">
         <img

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import "@blocknote/mantine/style.css";
-import { doc, isCollaborationEnabled, provider, yFrameworks } from "@/lib/collaboration";
+import { frameworksDoc, getFrameworkFragment, getResourceProvider, isCollaborationEnabled, yFrameworks } from "@/lib/collaboration";
 import { useUserSettings } from "@/hooks/useUserSettings";
 
 const CURSOR_COLORS = [
@@ -95,8 +95,8 @@ export const FrameworkCategoryView: React.FC<FrameworkCategoryViewProps> = ({
     collaborativeKey && isCollaborationEnabled()
       ? {
           collaboration: {
-            fragment: doc.getXmlFragment(collaborativeKey),
-            provider: provider || undefined,
+            fragment: getFrameworkFragment(collaborativeKey),
+            provider: getResourceProvider('frameworks') || undefined,
             user: {
               name: userSettings.username || "Anonymous",
               color: userColor,
@@ -115,7 +115,7 @@ export const FrameworkCategoryView: React.FC<FrameworkCategoryViewProps> = ({
     if (!collaborativeKey || !isCollaborationEnabled()) return;
     if (!editor) return;
 
-    const fragment = doc.getXmlFragment(collaborativeKey);
+    const fragment = getFrameworkFragment(collaborativeKey);
     const isEmpty = fragment.length === 0;
 
     if (isEmpty && initialBlocks.length > 0) {
@@ -150,7 +150,7 @@ export const FrameworkCategoryView: React.FC<FrameworkCategoryViewProps> = ({
         const match = collaborativeKey.match(/^framework-([^-]+)-(.+)$/);
         if (match) {
           const [, fwId] = match;
-          doc.transact(() => {
+          frameworksDoc.transact(() => {
             const existing = yFrameworks.get(fwId);
             if (existing && typeof existing === "object") {
               yFrameworks.set(fwId, { ...existing });

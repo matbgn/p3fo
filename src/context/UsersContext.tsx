@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useMemo,
 import * as Y from 'yjs';
 import { UserSettingsEntity } from '@/lib/persistence-types';
 import { eventBus } from '@/lib/events';
-import { yUserSettings, isCollaborationEnabled, doc } from '@/lib/collaboration';
+import { yUserSettings, isCollaborationEnabled, transactResource } from '@/lib/collaboration';
 import { assignTrigrams } from '@/utils/userTrigrams';
 import { filterActiveUsers } from '@/lib/user-archive';
 
@@ -106,7 +106,7 @@ export const UsersProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             eventBus.publish('userSettingsChanged');
 
             if (isCollaborationEnabled()) {
-                doc.transact(() => {
+                transactResource('userSettings', () => {
                     yUserSettings.delete(userId);
                 });
             }
@@ -138,7 +138,7 @@ export const UsersProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             eventBus.publish('userSettingsChanged');
 
             if (isCollaborationEnabled()) {
-                doc.transact(() => {
+                transactResource('userSettings', () => {
                     yUserSettings.set(userId, updatedUser);
                 });
             }

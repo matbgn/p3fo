@@ -25,6 +25,8 @@ import TravelerSettings from '@/components/TravelerSettings';
 import FocusModeSettings from '@/components/FocusModeSettings';
 import { TemplateManager } from '@/components/TemplateManager';
 import { WorkspaceLabelsSettings } from '@/components/settings/WorkspaceLabelsSettings';
+import { AccessManagement } from '@/components/access/AccessManagement';
+import { useAccess } from '@/hooks/useAccess';
 import { useTour } from '@/context/TourContext';
 
 const ALL_MODULES: { id: ModuleId; isTopLevel: boolean }[] = [
@@ -61,6 +63,13 @@ const SettingsPage: React.FC = () => {
   const { clearAllTasks, clearAllUsers } = useTasks();
   const { settings, updateSettings } = useSettingsContext();
   const { startTour } = useTour();
+  const { can, rootScopeId } = useAccess();
+  const canWorkspace = can('workspace.settings', 'read', rootScopeId);
+  const canAccess = can('access', 'read', rootScopeId);
+  const canManageUsers = can('users', 'manage', rootScopeId);
+  const canImportData = can('data.import', 'manage', rootScopeId);
+  const canExportData = can('data.export', 'manage', rootScopeId);
+  const canClearData = can('data.clear', 'manage', rootScopeId);
   const [timePickerOpen, setTimePickerOpen] = useState(false);
 
   // Helper to convert "HH:mm" string to timestamp for time picker
@@ -121,12 +130,14 @@ const SettingsPage: React.FC = () => {
           >
             {t('settings.tabs.user')}
           </TabsTrigger>
-          <TabsTrigger
-            value="workspace"
-            className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2"
-          >
-            {t('settings.tabs.workspace')}
-          </TabsTrigger>
+          {canWorkspace && (
+            <TabsTrigger
+              value="workspace"
+              className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2"
+            >
+              {t('settings.tabs.workspace')}
+            </TabsTrigger>
+          )}
         </TabsList>
 
         <div className="flex-1 overflow-auto py-6">
@@ -330,6 +341,7 @@ const SettingsPage: React.FC = () => {
             </div>
           </TabsContent>
 
+          {canWorkspace && (
           <TabsContent value="workspace" className="space-y-8 mt-0">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <span>{t('settings.workspace.version')}</span>
@@ -704,24 +716,37 @@ const SettingsPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="pt-6 border-t">
-              <UserManagement />
-            </div>
-
-            <div className="pt-6 border-t">
-              <h2 className="text-xl font-semibold mb-4">{t('settings.dataManagement.title')}</h2>
-              <p className="text-muted-foreground mb-4">
-                {t('settings.dataManagement.help')}
-              </p>
-              <div className="flex space-x-2">
-                <DataImporter />
-                <DataExporter />
-                <Button variant="destructive" onClick={handleClearData}>
-                  {t('settings.dataManagement.clearAllButton')}
-                </Button>
+            {canAccess && (
+              <div className="pt-6 border-t">
+                <AccessManagement />
               </div>
-            </div>
+            )}
+
+            {canManageUsers && (
+              <div className="pt-6 border-t">
+                <UserManagement />
+              </div>
+            )}
+
+            {(canImportData || canExportData || canClearData) && (
+              <div className="pt-6 border-t">
+                <h2 className="text-xl font-semibold mb-4">{t('settings.dataManagement.title')}</h2>
+                <p className="text-muted-foreground mb-4">
+                  {t('settings.dataManagement.help')}
+                </p>
+                <div className="flex space-x-2">
+                  {canImportData && <DataImporter />}
+                  {canExportData && <DataExporter />}
+                  {canClearData && (
+                    <Button variant="destructive" onClick={handleClearData}>
+                      {t('settings.dataManagement.clearAllButton')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
           </TabsContent>
+          )}
         </div>
       </Tabs>
       {/* Time Picker Dialog for split time */}

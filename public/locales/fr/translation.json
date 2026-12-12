@@ -22,7 +22,86 @@
       "planner": "Planificateur de jour"
     },
     "retry": "Réessayer",
-    "reload": "Recharger"
+    "reload": "Recharger",
+    "no": "Non",
+    "yes": "Oui",
+    "dismiss": "Fermer"
+  },
+  "access": {
+    "title": "Contrôle d'accès",
+    "activeScope": "Cercle actif",
+    "circleNavigator": "Navigateur de cercles",
+    "circleMapLabel": "Hiérarchie des cercles",
+    "help": "Les rôles combinent les droits de lecture, d'écriture et de gestion avec des règles de refus explicites. Les attributions associent un rôle à un utilisateur sur une portée.",
+    "readOnly": "Vous pouvez consulter les rôles et les attributions, mais seul un propriétaire peut les modifier.",
+    "rolesTitle": "Rôles",
+    "newRole": "Nouveau rôle",
+    "newRolePrompt": "Nom du nouveau rôle",
+    "roleDraftHint": "Vérifiez les autorisations, puis enregistrez le nouveau rôle.",
+    "roleSaved": "Rôle enregistré.",
+    "roleDeleted": "Rôle supprimé.",
+    "deleteRoleConfirm": "Supprimer ce rôle et ses attributions ?",
+    "roleName": "Nom",
+    "roleDescription": "Description",
+    "systemRole": "système",
+    "systemRoleReadOnly": "Les rôles système sont immuables. Clonez ce rôle pour le personnaliser.",
+    "roleSummary": "{{read}} lecture · {{write}} écriture · {{manage}} gestion",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lire",
+      "write": "Écrire",
+      "manage": "Gérer",
+      "forbidden": "Refuser"
+    },
+    "scopeLevel": {
+      "circle": "Cercle",
+      "root": "Espace de travail",
+      "self": "Personnel"
+    },
+    "workspaceScope": "Espace de travail",
+    "grantsTitle": "Attributions",
+    "user": "Utilisateur",
+    "role": "Rôle",
+    "scope": "Portée",
+    "effect": {
+      "allow": "Autoriser",
+      "deny": "Refuser"
+    },
+    "includeDescendants": "Sous-cercles",
+    "addGrant": "Ajouter",
+    "grantSaved": "Attribution enregistrée.",
+    "grantDeleted": "Attribution supprimée.",
+    "deleteGrantConfirm": "Supprimer cette attribution d'accès ?",
+    "resources": {
+      "tasks": "Tâches",
+      "boardsDream": "Tableau de rêve",
+      "boardsFertilization": "Tableau de fertilisation",
+      "boardsSnapshots": "Instantanés des tableaux",
+      "votes": "Votes",
+      "frameworks": "Cadres",
+      "salary": "Salaire",
+      "circles": "Cercles",
+      "roles": "Rôles",
+      "sprints": "Sprints",
+      "metrics": "Métriques",
+      "timetable": "Tableau des heures",
+      "resources": "Ressources",
+      "workspaceSettings": "Paramètres de l'espace de travail",
+      "users": "Utilisateurs",
+      "access": "Contrôle d'accès",
+      "dataImport": "Importation de données",
+      "dataExport": "Exportation de données",
+      "dataClear": "Effacer toutes les données",
+      "mcp": "Intégration MCP",
+      "selfSettings": "Mes paramètres",
+      "selfFilters": "Mes filtres",
+      "selfQol": "Mon sondage qualité de vie",
+      "selfReminders": "Mes rappels",
+      "selfTemplates": "Mes modèles",
+      "selfTimer": "Mon minuteur",
+      "selfPomodoro": "Mon pomodoro",
+      "selfTraveler": "Mon minuteur Voyageur"
+    }
   },
   "errors": {
     "staleChunk": "Cette vue n'a pas pu être chargée, probablement parce qu'une nouvelle version a été déployée. Rechargez pour obtenir la dernière version."
@@ -240,6 +319,7 @@
     "collaborativeTitle": "Métriques collaboratives",
     "individualTitle": "Métriques individuelles",
     "subview": {
+      "label": "Vue des métriques",
       "collaborative": "Collaboratif",
       "individual": "Individuel"
     },
@@ -258,6 +338,7 @@
     "resetStatsDescription": "Cela supprimera définitivement tout votre historique de sessions de focus, y compris la carte thermique et les statistiques. Cette action est irréversible.",
     "deleteAllSessionsButton": "Supprimer toutes les sessions",
     "tab": {
+      "label": "Onglets de détail des métriques",
       "forecast": "Prévision",
       "hourlyBalance": "Solde horaire",
       "vacations": "Vacances",
@@ -277,7 +358,12 @@
       "qliError": "Erreur",
       "qliNoData": "Aucune donnée",
       "qliNoDataDescription": "Aucune donnée LQI disponible",
-      "qliDescription": "Objectif : {{goal}}%"
+      "qliDescription": "Objectif : {{goal}}%",
+      "status": {
+        "success": "Dans l'objectif",
+        "warning": "Proche de l'objectif",
+        "danger": "Hors objectif"
+      }
     },
     "forecast": {
       "user": "Utilisateur·rice",
@@ -680,7 +766,8 @@
     "switch": "Changer",
     "removeLogo": "Supprimer le logo",
     "remoteCursors": "Curseurs distants",
-    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée."
+    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée.",
+    "signOut": "Se déconnecter"
   },
   "salary": {
     "loading": "Chargement…",
@@ -968,7 +1055,6 @@
     "placeholders": {
       "refineNextRound": "Modifiez le texte de la proposition pour le prochain tour..."
     },
-    "newPrefix": "Nouveau",
     "finalizedPrefix": "Finalisé",
     "draftResults": "Résultats provisoires",
     "draftIncludedHint": "Inclut {{count}} sélection(s) en cours. Seuls les votes envoyés comptent à la clôture.",
@@ -2180,6 +2266,8 @@
     "newSprint": "Nouveau sprint",
     "noSprint": "Pas encore de sprint",
     "noSprintHelp": "Créez un brouillon, choisissez le périmètre, puis démarrez-le.",
+    "stepsLabel": "Étapes de la cérémonie de sprint",
+    "loading": "Chargement du sprint…",
     "createDraft": "Créer un brouillon",
     "scope": "Périmètre",
     "scopeEmpty": "Aucun périmètre sélectionné.",
@@ -2191,6 +2279,11 @@
       "close": "Clôture",
       "retro": "Rétro",
       "open": "Ouverture"
+    },
+    "status": {
+      "draft": "Brouillon",
+      "active": "Actif",
+      "closed": "Clôturé"
     },
     "kpi": {
       "committed": "Engagé",
@@ -2218,6 +2311,8 @@
       "costPerDay": "Coût par jour d'impediment",
       "impediments": "Impediments en jours",
       "impedimentLabel": "Libellé",
+      "addImpediment": "Ajouter un impediment",
+      "removeImpediment": "Supprimer {{label}}",
       "people": "Personnes % (ETP contrat)",
       "practiceHelp": "Le % pratique est le pourcentage réellement atteignable en raison des microtâches non traçables. Il est généralement inférieur à la charge théorique / contractuelle."
     },
@@ -2237,7 +2332,8 @@
       "bullet3": "Les éléments reportés conservent sprintTarget ; les autres sont effacés.",
       "bullet4": "La vélocité est calculée à partir des tâches High Impact terminées, Admin exclu.",
       "close": "Clôturer le sprint",
-      "openGoals": "Objectifs ouverts"
+      "openGoals": "Objectifs ouverts",
+      "outcomeFor": "Issue pour {{title}}"
     },
     "retro": {
       "title": "Rétrospective",
@@ -2258,7 +2354,8 @@
       "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
       "who5None": "Aucune réponse pour l'instant",
       "who5Privacy": "Une réponse par personne et par sprint. Seul l'agrégat d'équipe est visible ; les réponses individuelles ne sont jamais affichées.",
-      "who5Title": "Indice de bien-être WHO-5"
+      "who5Title": "Indice de bien-être WHO-5",
+      "saveNext": "Enregistrer & continuer"
     },
     "open": {
       "closeFirst": "Clôturez le sprint actif avant d'ouvrir le suivant.",
@@ -2305,6 +2402,12 @@
         "carry-all": "Chaque objectif ouvert passe au prochain brouillon.",
         "backlog-all": "Chaque objectif ouvert retourne au backlog."
       },
+      "policyLabel": {
+        "preselected": "Issues préparées",
+        "storyboard": "Ordre du Storyboard",
+        "carry-all": "Tout reporter",
+        "backlog-all": "Tout remettre au backlog"
+      },
       "createDraft": "Créer le prochain brouillon",
       "notify": "Notifier l'équipe",
       "preview": "Aperçu",
@@ -2321,12 +2424,15 @@
     },
     "burndown": {
       "title": "Burndown des Impacts",
+      "label": "Graphique burndown du sprint",
+      "expand": "Agrandir le burndown",
       "hint": "Toutes les tâches Impact terminées · cible {{target}} pts",
       "actual": "Réel",
       "ideal": "Idéal",
       "projected": "Projeté"
     },
     "who5": {
+      "answerLabel": "Réponse pour : {{question}}",
       "q1": "Je me suis senti(e) joyeux(se) et de bonne humeur",
       "q2": "Je me suis senti(e) calme et détendu(e)",
       "q3": "Je me suis senti(e) actif(ve) et vigoureux(se)",
@@ -2445,5 +2551,11 @@
         "description": "Ouvrez les Paramètres pour ajuster votre profil, les modules, les données et les intégrations. Vous pouvez aussi y rejouer cette visite."
       }
     }
+  },
+  "header": {
+    "options": "Options d'en-tête",
+    "language": "Langue",
+    "cardDensity": "Densité des cartes",
+    "focusMode": "Mode focus"
   }
 }

@@ -3,12 +3,59 @@ import express, { Request, Response, NextFunction } from 'express';
 import compression from 'compression';
 import cors from 'cors';
 import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
-import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput } from '../src/lib/persistence-types.js';
+import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity } from '../src/lib/persistence-types.js';
+import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
+import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
+import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
+import { ACCESS_LEVEL_RANK, DEFAULT_ROOT_SCOPE_ID } from '../src/lib/access/types.js';
+import type { AccessLevel } from '../src/lib/access/types.js';
+import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from '../src/lib/individual-metrics.js';
+import {
+  nearestScopeId,
+  normalizeRootScopeId as normalizeScopeSentinel,
+  pickOrganizationRootId,
+  resolveRootScopeId,
+  resolveScopeSnapshot,
+  scopeBearingIds as sharedScopeBearingIds,
+  visibleScopeIds,
+} from '../src/lib/scope-tree.js';
+import {
+  COLLAB_RESOURCE_ROOMS,
+  ROW_SCOPED_RESOURCE_KEYS,
+  parseRoomName,
+  publicVoteRoomName,
+  resourceRoomName,
+  rowScopeKey,
+} from '../src/lib/collaboration-rooms.js';
+import {
+  assertAuthConfiguration,
+  authMode,
+  buildClearSessionCookie,
+  buildOidcStateCookie,
+  buildSessionCookie,
+  clearSessionLookupCache,
+  createSession,
+  devUserId,
+  isSecureRequest,
+  readOidcStateCookie,
+  resolveAuth,
+  resolveAuthFromCookieHeader,
+  revokeSessionFromRequest,
+} from './auth/session.js';
+import {
+  buildLoginRedirect,
+  completeLogin,
+  isOidcConfigured,
+  safeReturnTo,
+} from './auth/oidc.js';
+import { resolveMcpAuth } from './auth/mcp.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/lib/schema-version.js';
+import { computeQliAggregate } from '../src/lib/qol-scoring.js';
 import {
   BoardSnapshotNotFoundError,
   MAX_SNAPSHOT_PAYLOAD_BYTES,
@@ -45,7 +92,7 @@ import { withSprintStateLock } from './sprint-state-lock.js';
 import { z } from 'zod';
 import QRCode from 'qrcode';
 import { WebSocketServer } from 'ws';
-import { setupWSConnection, getYDoc } from 'y-websocket/bin/utils';
+import { setupWSConnection, getYDoc, docs as collabDocs } from 'y-websocket/bin/utils';
 import * as Y from 'yjs';
 
 import {
@@ -99,7 +146,19 @@ import {
 import { EVENT_RSVP_PROPOSAL_ID } from '../src/lib/vote-tally.js';
 import { MAX_DISPLAY_NAME_LENGTH, attendanceCapacityError, sanitizeAttendanceData, validateAttendanceAnswers } from '../src/lib/attendance.js';
 
-const YJS_ROOM = 'p3fo-room';
+/**
+ * Task live state belongs to the tasks resource room for the task's circle, so
+ * a client subscribed only to (say) salary never receives task data.
+ */
+const tasksRoom = (scopeId: string | null | undefined): string =>
+  resourceRoomName(scopeId, 'tasks');
+// A vote's live state must reach both the votes resource room for its circle and
+// the public vote room. They are separate rooms now, not the shared scope room.
+const voteRooms = (vote: { slug?: string | null; scopeCircleId?: string | null }): string[] => {
+  const rooms = new Set<string>([resourceRoomName(vote.scopeCircleId, 'votes')]);
+  if (vote.slug) rooms.add(publicVoteRoomName(vote.slug));
+  return [...rooms];
+};
 
 function entityToClientTask(entity: TaskEntity): Record<string, unknown> {
   const toMillis = (value: unknown): number | undefined => {
@@ -136,12 +195,12 @@ function entityToClientTask(entity: TaskEntity): Record<string, unknown> {
 // in real-time via WebSocket, without needing to reload the browser.
 function broadcastTaskToYjs(task: unknown) {
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
+    const clientTask = entityToClientTask(task as TaskEntity);
+    const doc = getYDoc(tasksRoom((clientTask.scopeCircleId as string | null | undefined) ?? 'root')) as Y.Doc;
     const yTasks = doc.getMap('tasks');
     // Persistence entities store timestamps as ISO strings, while the client
     // Task shape uses epoch milliseconds. Broadcasting the raw entity made
     // consumers crash (e.g. TimePickerDialog) and could drop live updates.
-    const clientTask = entityToClientTask(task as TaskEntity);
     yTasks.set(clientTask.id as string, clientTask);
   } catch {
     // Yjs doc may not exist yet (no connected clients) — safe to skip
@@ -149,9 +208,9 @@ function broadcastTaskToYjs(task: unknown) {
 }
 
 // Notify connected clients that a task was deleted.
-function broadcastTaskDeletionToYjs(taskId: string) {
+function broadcastTaskDeletionToYjs(taskId: string, scopeId: string | null | undefined = 'root') {
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
+    const doc = getYDoc(tasksRoom(scopeId)) as Y.Doc;
     const yTasks = doc.getMap('tasks');
     yTasks.delete(taskId);
   } catch {
@@ -203,17 +262,20 @@ function broadcastVoteResponseToYjs(vote: VoteEntity, response: VoteResponseEnti
 function broadcastVoteResponsesToYjs(vote: VoteEntity, responses: VoteResponseEntity[]) {
   if (responses.length === 0) return;
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    const map = doc.getMap('voteResponses');
-    doc.transact(() => {
-      for (const response of responses) {
-        const safeResponse = shareVoteResponse(
-          vote.id,
-          hidePokerValueForVote(vote, redactVoteResponseForVote(vote, response)),
-        );
-        map.set(safeResponse.id, safeResponse);
-      }
-    });
+    rememberVoteRowScope(vote);
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      const map = doc.getMap('voteResponses');
+      doc.transact(() => {
+        for (const response of responses) {
+          const safeResponse = shareVoteResponse(
+            vote.id,
+            hidePokerValueForVote(vote, redactVoteResponseForVote(vote, response)),
+          );
+          map.set(safeResponse.id, safeResponse);
+        }
+      });
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
@@ -308,14 +370,19 @@ async function withVoteWriteLock<T>(voteId: string, task: () => Promise<T>): Pro
  * deleted ids, so this never re-reads or re-broadcasts the rest of the vote's
  * responses (a Y.Map.set creates a new item even for an unchanged value).
  */
-function broadcastVoteResponsesRemovedFromYjs(responseIds: string[]) {
+function broadcastVoteResponsesRemovedFromYjs(
+  vote: Pick<VoteEntity, 'id' | 'scopeCircleId' | 'slug'>,
+  responseIds: string[],
+) {
   if (responseIds.length === 0) return;
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    const map = doc.getMap('voteResponses');
-    doc.transact(() => {
-      for (const id of responseIds) map.delete(id);
-    });
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      const map = doc.getMap('voteResponses');
+      doc.transact(() => {
+        for (const id of responseIds) map.delete(id);
+      });
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
@@ -413,9 +480,9 @@ function pokerEstimateChangesAreFrozen(
  * `voteProposals.config.poker.revealedAt` cannot make a value-bearing row
  * survive the rewrite.
  */
-function scrubLegacyVoteResponseTokensFromYjs() {
+function scrubVoteResponseTokensInRoom(room: string) {
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
+    const doc = getYDoc(room) as Y.Doc;
     const map = doc.getMap('voteResponses');
     const scrubKeys = (keys: Iterable<string>) => {
       const stale: Array<[string, VoteResponseEntity]> = [];
@@ -464,9 +531,9 @@ function scrubLegacyVoteResponseTokensFromYjs() {
  * an earlier version left behind (the draft rows could still carry a raw voter
  * token; the presence rows expose who joined when).
  */
-function purgeLegacyVoteLiveMapsFromYjs() {
+function purgeLegacyVoteLiveMapsInRoom(room: string) {
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
+    const doc = getYDoc(room) as Y.Doc;
     for (const mapName of ['voteResponseDrafts', 'voteParticipation']) {
       const legacy = doc.getMap(mapName);
       const purge = () => {
@@ -484,36 +551,347 @@ function purgeLegacyVoteLiveMapsFromYjs() {
   }
 }
 
+const sanitizedVoteRooms = new Set<string>();
 /**
- * Tell connected clients that a vote's draft set changed. The value is only a
- * revision counter: draft content stays behind the moderator capability and is
- * fetched by the viewer after this signal arrives. A monotonic counter (not a
- * timestamp) guarantees a visible change even for two writes in the same ms.
+ * Attach the vote-room scrubs to a votes room exactly once. With per-resource
+ * rooms, a vote's data lives in its circle's votes room (and the public vote
+ * room), so the legacy-token/poker scrub and the legacy live-map purge must run
+ * for every such room, not only the old global root room.
  */
-const draftRevisionCounters = new Map<string, number>();
-const presenceRevisionCounters = new Map<string, number>();
+function ensureVoteRoomSanitizers(room: string): void {
+  if (sanitizedVoteRooms.has(room)) return;
+  sanitizedVoteRooms.add(room);
+  scrubVoteResponseTokensInRoom(room);
+  purgeLegacyVoteLiveMapsInRoom(room);
+}
 
-function bumpVoteLiveRevision(
-  mapName: 'voteDraftRevisions' | 'votePresenceRevisions',
-  counters: Map<string, number>,
-  voteId: string,
-) {
+const sanitizedUserSettingsRooms = new Set<string>();
+/**
+ * The cross-client user-settings map must never carry identity secrets. Even
+ * though the room is gated on `users:manage`, stripping email and OIDC
+ * identifiers here guarantees a record written by any client (including a stale
+ * or buggy one) cannot fan them out to the room.
+ */
+function ensureUserSettingsSanitizer(room: string): void {
+  if (sanitizedUserSettingsRooms.has(room)) return;
+  sanitizedUserSettingsRooms.add(room);
+  const doc = getYDoc(room) as Y.Doc;
+  const map = doc.getMap('userSettings');
+  const scrubKeys = (keys: Iterable<string>) => {
+    const updates: Array<[string, Record<string, unknown>]> = [];
+    for (const key of keys) {
+      const record = yjsValueToRecord<Record<string, unknown>>(map.get(key));
+      if (!record) continue;
+      if ('email' in record || 'oidcSub' in record || 'oidcIssuer' in record) {
+        const { email: _email, oidcSub: _oidcSub, oidcIssuer: _oidcIssuer, ...rest } = record;
+        updates.push([key, rest]);
+      }
+    }
+    if (updates.length === 0) return;
+    doc.transact(() => {
+      for (const [key, value] of updates) map.set(key, value);
+    });
+  };
+  scrubKeys(Array.from(map.keys()));
+  map.observe((event) => scrubKeys(event.keysChanged));
+}
+
+const sanitizedScopeRooms = new Set<string>();
+
+/** Room keys whose rows carry a per-row scope we can validate server-side. */
+const SCOPED_ROOM_RESOURCES = ROW_SCOPED_RESOURCE_KEYS as ReadonlySet<string>;
+
+/**
+ * The scope a room-map entry claims to belong to, or null when the resource
+ * carries no per-row scope for this map (the whole room is one board/state
+ * document) or the key was just removed.
+ *
+ * A row whose `scopeCircleId` is missing or non-string is a legacy root row, so
+ * it is reported as the `'root'` sentinel — never as null. Null is reserved for
+ * "no per-row scope": treating a missing scope as null let a writable member
+ * smuggle a row past the sanitizer (and into another scope's readers) simply by
+ * omitting the field instead of relabelling it.
+ */
+function mapEntryScope(
+  resource: string,
+  mapName: string,
+  key: string,
+  entry: Record<string, unknown> | null,
+): string | null {
+  return rowScopeKey(resource, mapName, key, entry);
+}
+
+/**
+ * Drop rows a client wrote into a per-(scope, resource) room whose own scope
+ * does not match the room. Without this, a collaborator who can write scope X
+ * could relabel a row as scope Y and have the X room broadcast Y's data to
+ * members who cannot read Y. Mirrors the other room sanitizers: scan the rows
+ * already in the room once, then only the keys each incoming update touches.
+ */
+function ensureRoomScopeSanitizer(
+  room: string,
+  roomScopeId: string,
+  rootScopeId: string,
+  resource: string,
+): void {
+  if (!SCOPED_ROOM_RESOURCES.has(resource)) return;
+  if (sanitizedScopeRooms.has(room)) return;
+  sanitizedScopeRooms.add(room);
   try {
-    const next = (counters.get(voteId) ?? 0) + 1;
-    counters.set(voteId, next);
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    doc.getMap(mapName).set(voteId, { voteId, revision: next });
+    const doc = getYDoc(room) as Y.Doc;
+    const meta = COLLAB_RESOURCE_ROOMS[resource as keyof typeof COLLAB_RESOURCE_ROOMS];
+    if (!meta) return;
+    const expected = normalizeScopeSentinel(roomScopeId, rootScopeId);
+    for (const mapName of meta.maps) {
+      const map = doc.getMap(mapName);
+      const scrubKeys = (keys: Iterable<string>) => {
+        const toDelete: string[] = [];
+        for (const key of keys) {
+          const entry = yjsValueToRecord<Record<string, unknown>>(map.get(key));
+          const entryScope = mapEntryScope(resource, mapName, key, entry);
+          if (entryScope === null) continue;
+          if (normalizeScopeSentinel(entryScope, rootScopeId) !== expected) {
+            toDelete.push(key);
+          }
+        }
+        if (toDelete.length === 0) return;
+        doc.transact(() => {
+          for (const key of toDelete) map.delete(key);
+        });
+      };
+      scrubKeys(Array.from(map.keys()));
+      map.observe((event) => scrubKeys(event.keysChanged));
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
 }
 
-function broadcastVoteDraftRevision(voteId: string) {
-  scheduleVoteLiveRevision('voteDraftRevisions', draftRevisionCounters, voteId);
+/**
+ * DB-backed scope check for the vote-derived maps.
+ *
+ * `voteResponses`/`voteLoops`/`voteRankingState`/revision rows are keyed by row
+ * id and carry only a `voteId`; the owning scope lives on the persisted vote.
+ * `rowScopeKey` therefore returns null for them and the generic room sanitizer
+ * cannot validate them, which would let a writable member of one scope forward
+ * another scope's vote data through this room. Resolve each vote id once
+ * (batched and cached) and drop rows whose vote belongs to another scope.
+ */
+const voteRowScopeCache = new Map<string, string | null>(); // voteId -> persisted scope; null = unknown vote
+// Bound the vote-scope cache. It is populated from every vote row ever written
+// into a votes room, including forged/unknown `voteId`s (stored as `null` when
+// the DB does not know them), so a writable member could otherwise grow it for
+// the process lifetime. Evicting the oldest entries is safe: a re-seen id is
+// re-resolved from the DB on its next row update.
+const VOTE_ROW_SCOPE_CACHE_MAX = 5000;
+function setVoteRowScope(voteId: string, scope: string | null): void {
+  // Delete first so a re-set entry moves to the newest position.
+  voteRowScopeCache.delete(voteId);
+  voteRowScopeCache.set(voteId, scope);
+  if (voteRowScopeCache.size <= VOTE_ROW_SCOPE_CACHE_MAX) return;
+  const excess = voteRowScopeCache.size - VOTE_ROW_SCOPE_CACHE_MAX;
+  let removed = 0;
+  for (const key of voteRowScopeCache.keys()) {
+    if (removed >= excess) break;
+    voteRowScopeCache.delete(key);
+    removed += 1;
+  }
+}
+const voteRoomSubMapScrubbers = new Map<string, () => void>();
+const pendingVoteRowScopeIds = new Set<string>();
+let voteRowScopeTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Seed the vote-scope cache from a server broadcast so the rows the server just
+ * wrote are not re-resolved over the DB, and so a stale or reconnecting client
+ * cannot shadow a known vote with a different scope.
+ */
+function rememberVoteRowScope(vote: { id: string; scopeCircleId?: string | null }): void {
+  setVoteRowScope(vote.id, vote.scopeCircleId ?? 'root');
 }
 
-function broadcastVotePresenceRevision(voteId: string) {
-  scheduleVoteLiveRevision('votePresenceRevisions', presenceRevisionCounters, voteId);
+function scheduleVoteRowScopeCheck(): void {
+  if (voteRowScopeTimer) return;
+  voteRowScopeTimer = setTimeout(() => {
+    voteRowScopeTimer = null;
+    void resolvePendingVoteRowScopes();
+  }, 150);
+}
+
+async function resolvePendingVoteRowScopes(): Promise<void> {
+  const ids = [...pendingVoteRowScopeIds];
+  pendingVoteRowScopeIds.clear();
+  if (ids.length === 0) return;
+  try {
+    const votes = await db.getVotesByIds(ids);
+    const found = new Set<string>();
+    for (const vote of votes) {
+      setVoteRowScope(vote.id, vote.scopeCircleId ?? 'root');
+      found.add(vote.id);
+    }
+    for (const id of ids) if (!found.has(id)) setVoteRowScope(id, null);
+  } catch {
+    // The rows are quarantined (off the shared doc), so a DB error cannot leak
+    // them; retry the scope resolution so a legitimate row is restored once the
+    // database answers instead of staying hidden until an unrelated update.
+    for (const id of ids) pendingVoteRowScopeIds.add(id);
+    scheduleVoteRowScopeCheck();
+    return;
+  }
+  for (const recheck of voteRoomSubMapScrubbers.values()) recheck();
+}
+
+function ensureVoteSubMapScopeSanitizer(
+  room: string,
+  roomScopeId: string,
+  rootScopeId: string,
+): void {
+  if (voteRoomSubMapScrubbers.has(room)) return;
+  try {
+    const doc = getYDoc(room) as Y.Doc;
+    const expected = normalizeScopeSentinel(roomScopeId, rootScopeId);
+    // The proposal row carries its own scopeCircleId and is handled by the
+    // generic sanitizer; every other vote map is vote-scoped.
+    const mapNames = COLLAB_RESOURCE_ROOMS.votes.maps.filter((name) => name !== 'voteProposals');
+    const maps = mapNames.map((name) => doc.getMap(name));
+    // Rows whose owning vote scope is not known yet are quarantined *off* the
+    // shared document until the DB resolves them, then re-added only when the
+    // scope matches this room. Holding them in place (the previous behaviour)
+    // meant a forged cross-scope row written by any room reader was applied and
+    // broadcast to every subscriber for at least one async round-trip, and
+    // indefinitely whenever that recheck errored. Server-authored rows are
+    // always pre-seeded via `rememberVoteRowScope`, so a legitimate row that
+    // arrives here unseeded is reconciled by the deferred DB lookup below.
+    interface QuarantinedRow {
+      mapIndex: number;
+      key: string;
+      value: unknown;
+    }
+    const quarantined = new Map<string, QuarantinedRow>();
+
+    const check = (mapIndex: number, keys: Iterable<string>): void => {
+      const map = maps[mapIndex];
+      const toDelete: string[] = [];
+      for (const key of keys) {
+        const value = map.get(key);
+        const record = yjsValueToRecord<{ voteId?: unknown }>(value);
+        const voteId = typeof record?.voteId === 'string' ? record.voteId : null;
+        if (!voteId) continue; // removed key or a row without a vote id
+        if (!voteRowScopeCache.has(voteId)) {
+          // Pull the unverified row out of the doc now and remember its value
+          // so it can be restored after the DB confirms it belongs to a room
+          // the caller can read.
+          quarantined.set(`${mapNames[mapIndex]}\u0000${key}`, { mapIndex, key, value });
+          pendingVoteRowScopeIds.add(voteId);
+          scheduleVoteRowScopeCheck();
+          toDelete.push(key);
+          continue;
+        }
+        const scope = voteRowScopeCache.get(voteId);
+        if (scope === null || normalizeScopeSentinel(scope, rootScopeId) !== expected) {
+          toDelete.push(key);
+        }
+      }
+      if (toDelete.length > 0) {
+        doc.transact(() => {
+          for (const key of toDelete) map.delete(key);
+        });
+      }
+    };
+
+    for (let i = 0; i < maps.length; i += 1) {
+      check(i, Array.from(maps[i].keys()));
+      maps[i].observe((event) => check(i, event.keysChanged));
+    }
+
+    voteRoomSubMapScrubbers.set(room, () => {
+      const entries = [...quarantined.values()];
+      quarantined.clear();
+      const toRestore: QuarantinedRow[] = [];
+      for (const entry of entries) {
+        const record = yjsValueToRecord<{ voteId?: unknown }>(entry.value);
+        const voteId = typeof record?.voteId === 'string' ? record.voteId : null;
+        if (!voteId) continue;
+        const scope = voteRowScopeCache.get(voteId);
+        if (!scope || normalizeScopeSentinel(scope, rootScopeId) !== expected) {
+          continue; // unknown or other-scope vote: leave it dropped
+        }
+        // A newer write may already have re-populated the key; never clobber it.
+        if (!maps[entry.mapIndex].has(entry.key)) toRestore.push(entry);
+      }
+      if (toRestore.length > 0) {
+        doc.transact(() => {
+          for (const entry of toRestore) maps[entry.mapIndex].set(entry.key, entry.value);
+        });
+      }
+    });
+  } catch {
+    // Yjs doc may not exist yet — safe to skip
+  }
+}
+
+/**
+ * Reclaim idle room documents.
+ *
+ * The server never configures y-websocket persistence, so y-websocket's
+ * `closeConn` intentionally keeps a doc after its last client leaves. Broadcast
+ * helpers call `getYDoc` for every target room (including one public room per
+ * vote) on each write, so without a sweep the doc map grows for the process
+ * lifetime. Destroying a doc only when it has zero connections is safe because
+ * REST is authoritative: the next client that joins syncs a fresh doc and then
+ * loads its state from REST. Each per-room sanitizer is registered by name in a
+ * set/map; the entry must be cleared here so a recreated room is sanitized
+ * again instead of being silently skipped.
+ */
+function sweepIdleCollabDocs(): void {
+  for (const [room, doc] of collabDocs) {
+    const conns = (doc as { conns?: Map<unknown, unknown> }).conns;
+    if (conns && conns.size > 0) continue;
+    sanitizedVoteRooms.delete(room);
+    sanitizedUserSettingsRooms.delete(room);
+    sanitizedScopeRooms.delete(room);
+    voteRoomSubMapScrubbers.delete(room);
+    try {
+      doc.destroy();
+    } catch {
+      // Already destroyed; just drop the registry entry.
+    }
+    collabDocs.delete(room);
+  }
+}
+
+const draftRevisionCounters = new Map<string, number>();
+const presenceRevisionCounters = new Map<string, number>();
+
+type VoteLiveTarget = Pick<VoteEntity, 'id' | 'scopeCircleId' | 'slug'>;
+
+function bumpVoteLiveRevision(
+  mapName: 'voteDraftRevisions' | 'votePresenceRevisions',
+  counters: Map<string, number>,
+  vote: VoteLiveTarget,
+) {
+  try {
+    const voteId = vote.id;
+    rememberVoteRowScope(vote);
+    const next = (counters.get(voteId) ?? 0) + 1;
+    counters.set(voteId, next);
+    // The revision signal is vote-scoped: it must reach the vote's circle room
+    // and the public vote room, not a single global room.
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      doc.getMap(mapName).set(voteId, { voteId, revision: next });
+    }
+  } catch {
+    // Yjs doc may not exist yet — safe to skip
+  }
+}
+
+function broadcastVoteDraftRevision(vote: VoteLiveTarget) {
+  scheduleVoteLiveRevision('voteDraftRevisions', draftRevisionCounters, vote);
+}
+
+function broadcastVotePresenceRevision(vote: VoteLiveTarget) {
+  scheduleVoteLiveRevision('votePresenceRevisions', presenceRevisionCounters, vote);
 }
 
 /**
@@ -530,7 +908,7 @@ const pendingLiveRevisions = new Map<
   {
     mapName: 'voteDraftRevisions' | 'votePresenceRevisions';
     counters: Map<string, number>;
-    voteId: string;
+    vote: VoteLiveTarget;
     timer: ReturnType<typeof setTimeout>;
   }
 >();
@@ -538,8 +916,9 @@ const pendingLiveRevisions = new Map<
 function scheduleVoteLiveRevision(
   mapName: 'voteDraftRevisions' | 'votePresenceRevisions',
   counters: Map<string, number>,
-  voteId: string,
+  vote: VoteLiveTarget,
 ) {
+  const voteId = vote.id;
   const key = `${mapName}:${voteId}`;
   // Throttle, not debounce: a pending timer is not reset by later writes. Draft
   // autosave (300ms per participant) and presence heartbeats (30s per
@@ -550,15 +929,15 @@ function scheduleVoteLiveRevision(
   if (pendingLiveRevisions.has(key)) return;
   const timer = setTimeout(() => {
     pendingLiveRevisions.delete(key);
-    bumpVoteLiveRevision(mapName, counters, voteId);
+    bumpVoteLiveRevision(mapName, counters, vote);
   }, LIVE_REVISION_COALESCE_MS);
-  pendingLiveRevisions.set(key, { mapName, counters, voteId, timer });
+  pendingLiveRevisions.set(key, { mapName, counters, vote, timer });
 }
 
 /** Drop a vote's coalesced revision timers so a deleted vote cannot be bumped. */
 function cancelPendingVoteLiveRevisions(voteId: string) {
   for (const [key, pending] of pendingLiveRevisions) {
-    if (pending.voteId === voteId) {
+    if (pending.vote.id === voteId) {
       clearTimeout(pending.timer);
       pendingLiveRevisions.delete(key);
     }
@@ -566,8 +945,9 @@ function cancelPendingVoteLiveRevisions(voteId: string) {
 }
 
 /** Remove all live data attached to a vote (reset/delete). */
-function clearVoteFromYjs(voteId: string) {
+function clearVoteFromYjs(vote: VoteLiveTarget) {
   try {
+    const voteId = vote.id;
     draftRevisionCounters.delete(voteId);
     presenceRevisionCounters.delete(voteId);
     cancelPendingVoteLiveRevisions(voteId);
@@ -579,22 +959,25 @@ function clearVoteFromYjs(voteId: string) {
       pendingRankingLiveBroadcasts.delete(voteId);
     }
     rankingLiveRevisions.delete(voteId);
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    // Shared registry (see src/lib/vote-yjs-maps.ts) so the client's clear path
-    // and this one cannot drift.
-    doc.transact(() => {
-      for (const mapName of VOTE_SCOPED_YJS_MAPS) {
-        const map = doc.getMap(mapName);
-        const keysToDelete: string[] = [];
-        map.forEach((value, key) => {
-          const parsed = yjsValueToRecord<{ voteId?: string }>(value);
-          if (parsed?.voteId === voteId) keysToDelete.push(key as string);
-        });
-        // One transaction for every map: deleting a vote with many live rows
-        // must emit one update, not one per key.
-        keysToDelete.forEach((key) => map.delete(key));
-      }
-    });
+    // A vote's live data lives in its circle room and the public vote room.
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      // Shared registry (see src/lib/vote-yjs-maps.ts) so the client's clear
+      // path and this one cannot drift.
+      doc.transact(() => {
+        for (const mapName of VOTE_SCOPED_YJS_MAPS) {
+          const map = doc.getMap(mapName);
+          const keysToDelete: string[] = [];
+          map.forEach((value, key) => {
+            const parsed = yjsValueToRecord<{ voteId?: string }>(value);
+            if (parsed?.voteId === voteId) keysToDelete.push(key as string);
+          });
+          // One transaction for every map: deleting a vote with many live rows
+          // must emit one update, not one per key.
+          keysToDelete.forEach((key) => map.delete(key));
+        }
+      });
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
@@ -618,6 +1001,7 @@ async function broadcastRankingLiveState(
     // (four `json_extract` calls per row) and this runs on the autosave write
     // path, so it must not scale with payload size.
     const seen = await db.countVoteRankingParticipants(vote.id);
+    rememberVoteRowScope(vote);
     const now = Date.now();
     const previous = rankingLiveRevisions.get(vote.id) ?? { participation: 0, results: 0 };
     const next = {
@@ -625,13 +1009,15 @@ async function broadcastRankingLiveState(
       results: options.resultsChanged ? now : previous.results,
     };
     rankingLiveRevisions.set(vote.id, next);
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    doc.getMap('voteRankingState').set(vote.id, {
-      voteId: vote.id,
-      participationRevision: next.participation,
-      resultsRevision: next.results,
-      participantCount: seen,
-    });
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      doc.getMap('voteRankingState').set(vote.id, {
+        voteId: vote.id,
+        participationRevision: next.participation,
+        resultsRevision: next.results,
+        participantCount: seen,
+      });
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
@@ -688,12 +1074,126 @@ const DB_SQLITE_FILE = process.env.P3FO_DB_SQLITE_FILE || './p3fo.db';
 // without it the main index chunk ships ~2.8 MiB uncompressed on every cold
 // load, which dominates first paint on slow links.
 app.use(compression({ threshold: 1024 }));
+// Only allow credentialed cross-origin requests from explicitly configured
+// origins. Reflecting any Origin while sending Access-Control-Allow-Credentials
+// lets a sibling origin (which still receives SameSite=Lax cookies) read every
+// authenticated API response. The SPA is served same-origin in the normal
+// deployment, so no CORS entry is needed there; operators fronting the API on a
+// different origin must list it in P3FO_CORS_ORIGINS (or P3FO_PUBLIC_ORIGIN).
+const corsAllowedOrigins = new Set(
+  `${process.env.P3FO_CORS_ORIGINS ?? ''},${process.env.P3FO_PUBLIC_ORIGIN ?? ''}`
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
 app.use(cors({
-  origin: true,
-  allowedHeaders: ['Content-Type', 'traceparent', 'tracestate', 'X-API-Key', 'Authorization', 'X-Voter-Token', 'X-Moderator-Token', 'X-Removal-Token'],
+  origin: (origin, callback) => {
+    // Non-browser clients send no Origin header; CORS does not apply to them.
+    if (!origin) return callback(null, true);
+    return callback(null, corsAllowedOrigins.has(origin));
+  },
+  credentials: true,
+  allowedHeaders: ['Content-Type', 'traceparent', 'tracestate', 'X-API-Key', 'Authorization', 'X-Voter-Token', 'X-Moderator-Token', 'X-Removal-Token', 'X-P3FO-User-Id', 'X-CSRF-Token'],
   exposedHeaders: ['traceparent', 'tracestate'],
 }));
+
+interface OriginRequestInfo {
+  protocol?: string | null;
+  host?: string | string[] | null;
+  forwardedProto?: string | string[] | null;
+  forwardedHost?: string | string[] | null;
+  encrypted?: boolean;
+}
+
+function firstHeaderValue(value: string | string[] | null | undefined): string | undefined {
+  if (!value) return undefined;
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function normalizeOrigin(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+/** The public origin the app is served from, or the one implied by the request. */
+function resolveRequestOrigin(info: OriginRequestInfo): string | null {
+  const configured = process.env.P3FO_PUBLIC_ORIGIN?.trim();
+  if (configured) return configured;
+  const host = firstHeaderValue(info.forwardedHost) ?? firstHeaderValue(info.host);
+  if (!host) return null;
+  const forwardedProto = firstHeaderValue(info.forwardedProto)?.split(',')[0]?.trim();
+  const proto = forwardedProto || info.protocol || (info.encrypted ? 'https' : 'http');
+  return `${proto}://${host}`;
+}
+
+/**
+ * Single source of truth for whether an `Origin` is trusted: an explicitly
+ * allowed CORS origin or the public origin (configured, or implied by the
+ * request's forwarded/host headers). Both the REST CSRF middleware and the
+ * WebSocket upgrade gate call this so the two cannot accept different origins
+ * for the same deployment. An absent Origin is *not* trusted here; callers that
+ * must allow non-browser clients decide that themselves.
+ */
+function isTrustedOrigin(origin: string | null | undefined, info: OriginRequestInfo): boolean {
+  if (!origin) return false;
+  if (corsAllowedOrigins.has(origin)) return true;
+  const normalizedOrigin = normalizeOrigin(origin);
+  const requestOrigin = normalizeOrigin(resolveRequestOrigin(info));
+  return normalizedOrigin !== null && requestOrigin !== null && normalizedOrigin === requestOrigin;
+}
+
 app.use(express.json({ limit: '10mb' }));
+
+app.use(async (req, res, next) => {
+  if (!req.path.startsWith('/api') && !req.path.startsWith('/auth') && !req.path.startsWith('/mcp')) {
+    return next();
+  }
+  try {
+    res.locals.auth = await resolveAuth(db, req);
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.use((req, res, next) => {
+  if (authMode() !== 'oidc' || !res.locals.auth?.session) return next();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (req.path.startsWith('/auth/') || req.path.startsWith('/api/public/') || req.path.startsWith('/mcp/')) {
+    return next();
+  }
+  const expected = res.locals.auth.csrfToken;
+  const provided = req.get('X-CSRF-Token');
+  const origin = req.get('Origin');
+  const referer = req.get('Referer');
+  const requestOriginInfo: OriginRequestInfo = {
+    protocol: req.protocol,
+    host: req.get('host'),
+    forwardedProto: req.get('x-forwarded-proto'),
+    forwardedHost: req.get('x-forwarded-host'),
+  };
+  // Compare the parsed Referer origin, not a string prefix: a value like
+  // "https://app.example.com.attacker.test/" starts with the public origin but is
+  // a different origin and would otherwise pass the CSRF guard.
+  let refererOrigin: string | null = null;
+  if (referer) {
+    try {
+      refererOrigin = new URL(referer).origin;
+    } catch {
+      refererOrigin = null;
+    }
+  }
+  const sameOrigin =
+    isTrustedOrigin(origin, requestOriginInfo) ||
+    (refererOrigin !== null && isTrustedOrigin(refererOrigin, requestOriginInfo));
+  if (provided && expected && provided === expected) return next();
+  if (sameOrigin) return next();
+  return res.status(403).json({ error: 'Invalid CSRF token or origin' });
+});
 
 // --- MCP API-key auth + /mcp path rewrite ---
 // Routes mounted under /mcp are protected by a shared API key (P3FO_API_KEY)
@@ -702,8 +1202,28 @@ app.use(express.json({ limit: '10mb' }));
 const P3FO_API_KEY = process.env.P3FO_API_KEY;
 const MCP_PREFIX = '/mcp';
 
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   if (!req.path.startsWith(MCP_PREFIX + '/')) return next();
+
+  if (authMode() === 'oidc' || process.env.P3FO_MCP_OIDC_AUDIENCE) {
+    try {
+      const mcp = await resolveMcpAuth(req);
+      if (!mcp) {
+        return res.status(401).json({ error: 'Unauthorized: invalid or missing OIDC service token' });
+      }
+      res.locals.auth = {
+        userId: mcp.userId,
+        session: null,
+        claims: mcp.claims,
+        csrfToken: null,
+        authMode: 'oidc',
+      };
+      req.url = req.url.replace(MCP_PREFIX, '');
+      return next();
+    } catch (error) {
+      return res.status(401).json({ error: 'Unauthorized: invalid service token' });
+    }
+  }
 
   if (P3FO_API_KEY) {
     const provided =
@@ -764,12 +1284,731 @@ if (process.env.NODE_ENV === 'production') {
 // Initialize database client
 let db: DbClient;
 
+// In `none` auth mode the API is documented as unauthenticated: there is no
+// login and any client-supplied dev identity is accepted. Callers that send no
+// identity at all (curl, the load bench, a fresh browser) still need a stable
+// user to evaluate RBAC against, so fall back to a single local identity. OIDC
+// mode never takes this path: an unauthenticated request must stay anonymous.
+const DEFAULT_DEV_USER_ID = 'default-user';
+
+function getRequestUserId(req: Request): string | null {
+  const auth = req.res?.locals?.auth as { userId?: string } | undefined;
+  if (auth?.userId) return auth.userId;
+  if (authMode() === 'oidc') return null;
+  // Reuse the session module's resolution (header, cookie, query) so the dev
+  // identity cannot drift between the session bootstrap and this gate.
+  return devUserId(req) ?? DEFAULT_DEV_USER_ID;
+}
+
+async function linkOidcUser(claims: {
+  sub: string;
+  iss: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  preferred_username?: string;
+}): Promise<{ user: Awaited<ReturnType<typeof db.getUserSettings>>; created: boolean }> {
+  const users = await db.listUsers();
+  const bySub = users.find((user) => user.oidcIssuer === claims.iss && user.oidcSub === claims.sub);
+  if (bySub) return { user: bySub, created: false };
+
+  if (claims.email_verified && claims.email) {
+    const matches = users.filter(
+      (user) =>
+        !user.oidcSub &&
+        user.email &&
+        user.email.toLowerCase() === claims.email!.toLowerCase(),
+    );
+    if (matches.length === 1) {
+      const linked = await db.updateUserSettings(matches[0].userId, {
+        oidcSub: claims.sub,
+        oidcIssuer: claims.iss,
+        email: claims.email,
+        emailVerified: true,
+      });
+      return { user: linked, created: false };
+    }
+  }
+
+  const userId = crypto.randomUUID();
+  const user = await db.updateUserSettings(userId, {
+    userId,
+    username: claims.preferred_username || claims.name || claims.email || 'User',
+    logo: '',
+    hasCompletedOnboarding: false,
+    oidcSub: claims.sub,
+    oidcIssuer: claims.iss,
+    email: claims.email ?? null,
+    emailVerified: Boolean(claims.email_verified),
+  });
+  return { user, created: true };
+}
+
+async function ensureAccessRoles(): Promise<AccessRoleEntity[]> {
+  const roles = await db.listAccessRoles();
+  if (roles.length === 0) {
+    const seeded = createDefaultAccessRoles();
+    await db.importAccessRoles(seeded);
+    return seeded;
+  }
+  const merged = mergeDefaultAccessRoles(roles);
+  if (merged.some((role) => !roles.includes(role))) {
+    await db.importAccessRoles(merged);
+  }
+  return merged;
+}
+
+/**
+ * Insert the default grant for a user who has none: Owner when the workspace
+ * still has no owner, otherwise Member. Callers must have already decided that
+ * a grant is appropriate (new user, or unauthenticated dev bootstrap); this
+ * helper does not re-check revocation so it can be used at account creation.
+ */
+async function insertDefaultAccessGrant(
+  userId: string,
+  roles: AccessRoleEntity[],
+  rootScopeId: string,
+  hasOwner: boolean,
+): Promise<AccessGrantEntity | null> {
+  const roleId = hasOwner ? MEMBER_ROLE_ID : OWNER_ROLE_ID;
+  if (!roles.some((role) => role.id === roleId)) return null;
+  const now = new Date().toISOString();
+  const grant: AccessGrantEntity = {
+    id: crypto.randomUUID(),
+    userId,
+    roleId,
+    scopeCircleId: rootScopeId,
+    effect: 'allow',
+    includeDescendants: true,
+    createdBy: 'system',
+    createdAt: now,
+    updatedAt: now,
+  };
+  await db.upsertAccessGrant(grant);
+  return grant;
+}
+
+/**
+ * Provision the default grant for a user that was just created by the OIDC
+ * callback. New users follow the plan's decision 15: a Member grant at the root
+ * when an owner already exists. The bootstrap Owner is granted only when
+ * `P3FO_ALLOW_FIRST_LOGIN_OWNER=true`, so an upgraded workspace cannot be
+ * claimed by whichever account authenticates first. This is the only place an
+ * OIDC account is auto-provisioned, so revoking every grant of an existing user
+ * actually revokes access instead of being undone on the next request.
+ */
+async function provisionNewUserAccess(userId: string): Promise<void> {
+  const roles = await ensureAccessRoles();
+  const circles = await db.getCircles();
+  const rootScopeId = resolveRootScopeId(circles, DEFAULT_ROOT_SCOPE_ID);
+  const userGrants = await db.listAccessGrants(userId);
+  if (userGrants.length > 0) return;
+  const allGrants = await db.listAccessGrants();
+  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
+  // A new account in a workspace that still has no owner (an upgrade whose new
+  // grants table starts empty) must not become Owner just by authenticating
+  // first. Only the documented escape hatch may claim the bootstrap owner; in a
+  // workspace that already has an owner the new user gets Member below.
+  if (!hasOwner && authMode() === 'oidc' && !allowFirstLoginOwner()) {
+    warnMissingOwnerOnce();
+    return;
+  }
+  await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
+}
+
+/** Log the missing-owner refusal once per process instead of per request. */
+let warnedMissingOwner = false;
+
+function warnMissingOwnerOnce(): void {
+  if (warnedMissingOwner) return;
+  warnedMissingOwner = true;
+  console.warn(
+    '[access] No owner grant exists and P3FO_ALLOW_FIRST_LOGIN_OWNER is not "true". ' +
+      'Refusing to auto-promote the first authenticated user; seed an owner grant ' +
+      '(POST /api/access/grants) or set the escape hatch for a local/dev workspace.',
+  );
+}
+
+/**
+ * Whether an authenticated user with zero grants may claim Owner on a workspace
+ * that still has no owner. The RBAC plan makes this an explicit local/dev escape
+ * hatch (`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`) because, without it, upgrading an
+ * existing deployment (empty new grants table) would hand Owner to whichever
+ * account authenticated first. Default off so an upgrade fails closed.
+ */
+function allowFirstLoginOwner(): boolean {
+  return process.env.P3FO_ALLOW_FIRST_LOGIN_OWNER === 'true';
+}
+
+async function ensureUserAccessGrant(
+  userId: string,
+  roles: AccessRoleEntity[],
+  rootScopeId: string,
+): Promise<AccessGrantEntity[]> {
+  // Evaluation only ever needs the current user's grants, so never load the
+  // whole table on the hot path. A full read is required only to decide whether
+  // this workspace already has an owner when bootstrapping a brand-new user.
+  const userGrants = await db.listAccessGrants(userId);
+  if (userGrants.length > 0) return userGrants;
+
+  const allGrants = await db.listAccessGrants();
+  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
+  // In OIDC mode a real account with zero grants has been revoked (or was never
+  // provisioned). Do not silently hand it Member access: that would undo an
+  // admin's revocation on the very next request.
+  if (authMode() === 'oidc' && hasOwner) return userGrants;
+  // Bootstrap the first owner only through the documented escape hatch. Without
+  // it, an upgraded workspace whose new grants table starts empty would promote
+  // the first authenticated user to Owner — a silent privilege escalation.
+  if (authMode() === 'oidc' && !hasOwner && !allowFirstLoginOwner()) {
+    warnMissingOwnerOnce();
+    return userGrants;
+  }
+
+  const grant = await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
+  return grant ? [...userGrants, grant] : userGrants;
+}
+
+async function loadAccessState(userId: string) {
+  const roles = await ensureAccessRoles();
+  const circles = await db.getCircles();
+  // Deterministic root shared with `startServer`, the scheduler and the browser
+  // (`resolveRootScopeId`), so a concurrent startup that leaves two roots cannot
+  // make REST, the WS gate and the client disagree about the root scope. The
+  // root + scopeParents snapshot is built by the shared helper so it cannot
+  // drift from the browser's derivation.
+  const { rootScopeId, scopeParents } = resolveScopeSnapshot(circles, DEFAULT_ROOT_SCOPE_ID);
+  const grants = await ensureUserAccessGrant(userId, roles, rootScopeId);
+  const evaluator = createAccessEvaluator({
+    userId,
+    roles,
+    grants,
+    scopeParents,
+    rootScopeId,
+  });
+  return { userId, roles, grants, circles, rootScopeId, scopeParents, evaluator };
+}
+
+/**
+ * A browser opens one WebSocket per readable resource room (presence plus up
+ * to ~10 resource rooms) within a few milliseconds, and a single page fires
+ * many concurrent REST requests. Re-running the role, circle and grant queries
+ * plus access evaluation for every socket and request multiplies DB load.
+ * Coalesce the per-user evaluation across a short window; every access mutation
+ * calls `closeAccessConnections`, which clears this cache, so a revocation is
+ * still applied on the very next request rather than after the TTL.
+ */
+const ACCESS_STATE_TTL_MS = 3000;
+const accessStateCache = new Map<
+  string,
+  { expires: number; state: Awaited<ReturnType<typeof loadAccessState>> }
+>();
+// A page opens many sockets and REST requests within a few milliseconds. Without
+// coalescing, every request that misses the 3s cache runs `loadAccessState`
+// concurrently, so the DB load multiplies by the number of rooms. Share one
+// in-flight evaluation per user instead.
+const accessStateInflight = new Map<
+  string,
+  Promise<Awaited<ReturnType<typeof loadAccessState>>>
+>();
+
+function clearAccessStateCache(): void {
+  accessStateCache.clear();
+  accessStateInflight.clear();
+}
+
+async function loadAccessStateCached(userId: string) {
+  const now = Date.now();
+  const cached = accessStateCache.get(userId);
+  if (cached && cached.expires > now) return cached.state;
+  const inflight = accessStateInflight.get(userId);
+  if (inflight) return inflight;
+  const promise = loadAccessState(userId)
+    .then((state) => {
+      // Only publish when a revocation did not clear this evaluation mid-flight;
+      // otherwise a request that started before the revocation would repopulate
+      // the cache with stale permissions.
+      if (accessStateInflight.get(userId) === promise) {
+        if (accessStateCache.size > 1000) {
+          for (const [key, entry] of accessStateCache) {
+            if (entry.expires <= Date.now()) accessStateCache.delete(key);
+          }
+        }
+        accessStateCache.set(userId, { expires: Date.now() + ACCESS_STATE_TTL_MS, state });
+      }
+      return state;
+    })
+    .finally(() => {
+      if (accessStateInflight.get(userId) === promise) accessStateInflight.delete(userId);
+    });
+  accessStateInflight.set(userId, promise);
+  return promise;
+}
+
+async function requireAccess(
+  req: Request,
+  res: Response,
+  resource: AccessResource,
+  level: AccessLevel,
+) {
+  const userId = getRequestUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Missing user identity' });
+    return null;
+  }
+  const state = await loadAccessStateCached(userId);
+  if (!state.evaluator.can(resource, level, state.rootScopeId)) {
+    res.status(403).json({ error: 'Forbidden', resource, level });
+    return null;
+  }
+  return state;
+}
+
+async function requireRequestState(req: Request, res: Response) {
+  const userId = getRequestUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Missing user identity', authMode: authMode() });
+    return null;
+  }
+  return loadAccessStateCached(userId);
+}
+
+/**
+ * Single source of truth for who may read another user's monthly work/vacation
+ * balances: the caller themselves, or someone with `users:manage`. Used by
+ * `/api/user-settings/:userId` and `/api/metrics/individual` so the endpoint
+ * gate and the metric computation cannot drift apart.
+ *
+ * Note: `/api/users` intentionally does NOT use this — it strips balances for
+ * everyone (including self), because the caller's own full settings come from
+ * `/api/user-settings/:self`.
+ */
+function canReadUserBalances(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  targetUserId: string,
+): boolean {
+  return targetUserId === state.userId
+    || state.evaluator.can('users', 'manage', state.rootScopeId);
+}
+
+function scopeBearingIds(state: Awaited<ReturnType<typeof loadAccessState>>): string[] {
+  // Shared with the sprint scheduler so REST and the scheduler never disagree
+  // about which circles carry sprint state.
+  return sharedScopeBearingIds(state.circles, state.rootScopeId);
+}
+
+function visibleCircles(state: Awaited<ReturnType<typeof loadAccessState>>) {
+  // Shared with the browser scope navigator so REST visibility and the client
+  // tree cannot disagree about which circles a user may see or navigate to.
+  // Ancestors are included only so a readable descendant's path can be drawn:
+  // for an ancestor the caller cannot read, return a structural stub without the
+  // circle's purpose/missions/authorityScope/assignments so REST does not leak
+  // content the user has no grant on. Evaluate `can` once per circle and reuse
+  // the result: `visibleScopeIds` returns ancestors too, so its id set cannot
+  // distinguish a readable circle from a path-only ancestor.
+  const readable = new Set<string>();
+  const ids = visibleScopeIds(state.circles, (id) => {
+    const allowed = state.evaluator.can('circles', 'read', id);
+    if (allowed) readable.add(id);
+    return allowed;
+  });
+  return state.circles
+    .filter((circle) => ids.has(circle.id))
+    .map((circle) => (readable.has(circle.id) ? circle : circleStub(circle)));
+}
+
+/**
+ * Minimal structural view of a circle the caller may only see as an ancestor.
+ * Keeps the fields the tree/path renderer needs and drops the role content and
+ * membership that require a `circles:read` grant.
+ */
+function circleStub(circle: CircleEntity): CircleEntity {
+  return {
+    id: circle.id,
+    name: circle.name,
+    parentId: circle.parentId,
+    nodeType: circle.nodeType,
+    modifier: circle.modifier,
+    color: circle.color,
+    size: circle.size,
+    order: circle.order,
+    createdAt: circle.createdAt,
+    updatedAt: circle.updatedAt,
+  };
+}
+
+/**
+ * The visible circle list plus the `scopeParents` map filtered to those same
+ * circles. Shared by `/api/access/me` and `/api/structure` so the two endpoints
+ * cannot diverge on which hierarchy a user may see.
+ */
+function visibleStructure(state: Awaited<ReturnType<typeof loadAccessState>>) {
+  const circles = visibleCircles(state);
+  const visibleIds = new Set(circles.map((circle) => circle.id));
+  const scopeParents = Object.fromEntries(
+    Object.entries(state.scopeParents).filter(([id]) => visibleIds.has(id)),
+  );
+  return { circles, scopeParents };
+}
+
+function allowedScopeIds(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  resource: AccessResource,
+  level: AccessLevel,
+  requestedScope?: string | null,
+): string[] | null {
+  if (requestedScope) {
+    // Normalize the legacy 'root' sentinel before building the list: a client
+    // that still requests `?scope=root` must read the real root's rows (the
+    // admin migration rewrites legacy rows to that id), not a stranded 'root'
+    // row that no longer exists.
+    const scopeId = normalizeScopeSentinel(requestedScope, state.rootScopeId);
+    if (!state.evaluator.can(resource, level, scopeId)) return null;
+    const ids = [scopeId];
+    if (scopeId === state.rootScopeId) ids.push('root');
+    return ids;
+  }
+  const ids = [...state.evaluator.allowedScopes(resource, level, scopeBearingIds(state))];
+  // `root` is the legacy scope sentinel used before the real root circle id
+  // existed. A root reader owns that data, so keep it visible until the boot
+  // migration rewrites it, instead of silently hiding rows restored from a
+  // pre-upgrade backup or written by an old replica during a rollout.
+  if (ids.includes(state.rootScopeId) && !ids.includes('root')) ids.push('root');
+  return ids;
+}
+
+function requestedScope(req: Request, body?: Record<string, unknown>): string | null {
+  const queryScope = typeof req.query.scope === 'string' ? req.query.scope : null;
+  if (queryScope) return queryScope;
+  if (body && typeof body.scopeCircleId === 'string' && body.scopeCircleId) return body.scopeCircleId;
+  return null;
+}
+
+function scopeForRole(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  roleId: string | null | undefined,
+): string | null {
+  return nearestScopeId(state.circles, roleId);
+}
+
+/**
+ * Normalize a requested write scope and reject values that cannot own a row.
+ * The legacy `'root'` sentinel maps to the real root id so a client cannot keep
+ * writing pre-migration rows, and role nodes are rejected: a grant on their
+ * parent makes them look writable, but list endpoints exclude role nodes, so a
+ * row persisted there is orphaned from every list.
+ */
+function resolveWritableScope(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  scopeId: string,
+): string | null {
+  const normalized = normalizeScopeSentinel(scopeId, state.rootScopeId);
+  if (normalized === state.rootScopeId) return normalized;
+  const circle = state.circles.find((entry) => entry.id === normalized);
+  if (!circle || circle.nodeType === 'role') return null;
+  return normalized;
+}
+
+type AccessState = Awaited<ReturnType<typeof loadAccessState>>;
+
+/**
+ * Resolve the requested read scope (normalizing the legacy `'root'` sentinel)
+ * and authorize `resource` at read level. Returns the scope id, or `null` after
+ * writing the 403 so the caller can return early. Shared by the board, sprint
+ * and snapshot routes so their `?scope` handling cannot silently diverge.
+ */
+function authorizeScopedRead(
+  state: AccessState,
+  resource: AccessResource,
+  req: Request,
+  res: Response,
+  body?: Record<string, unknown>,
+): string | null {
+  const scopeId = normalizeScopeSentinel(requestedScope(req, body), state.rootScopeId);
+  if (!state.evaluator.can(resource, 'read', scopeId)) {
+    res.status(403).json({ error: 'Forbidden', resource, level: 'read', scopeId });
+    return null;
+  }
+  return scopeId;
+}
+
+/**
+ * Resolve and authorize a scoped-state write. `resolveWritableScope` rejects
+ * role nodes and unknown scopes; the evaluator then checks `resource` at
+ * `level`. Returns the scope id, or `null` after writing the response.
+ * `invalidMessage` preserves each route's 400 wording while the logic lives in
+ * one place.
+ */
+function authorizeScopedWrite(
+  state: AccessState,
+  resource: AccessResource,
+  level: AccessLevel,
+  req: Request,
+  res: Response,
+  invalidMessage: string,
+): string | null {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const scopeId = resolveWritableScope(state, requestedScope(req, body) ?? state.rootScopeId);
+  if (!scopeId) {
+    res.status(400).json({ error: invalidMessage });
+    return null;
+  }
+  if (!state.evaluator.can(resource, level, scopeId)) {
+    res.status(403).json({ error: 'Forbidden', resource, level, scopeId });
+    return null;
+  }
+  return scopeId;
+}
+
+/**
+ * Resolve the scope a task update should land in and authorize the move. Both
+ * the PATCH route and the POST alias share this so a tightening on one path
+ * cannot silently leave the other weaker.
+ */
+function resolveTaskUpdateScope(
+  state: Awaited<ReturnType<typeof loadAccessState>>,
+  current: Pick<TaskEntity, 'scopeCircleId'>,
+  body: Record<string, unknown>,
+): { nextScope: string } | { forbiddenScope: string } {
+  const currentScope = current.scopeCircleId ?? 'root';
+  const requestedNext =
+    (typeof body.scopeCircleId === 'string' && body.scopeCircleId) ||
+    scopeForRole(state, typeof body.roleId === 'string' ? body.roleId : null) ||
+    currentScope;
+  if (requestedNext === currentScope) return { nextScope: currentScope };
+  const nextScope = resolveWritableScope(state, requestedNext);
+  if (!nextScope || !state.evaluator.can('tasks', 'write', nextScope)) {
+    return { forbiddenScope: requestedNext };
+  }
+  return { nextScope };
+}
+
+/**
+ * Highest access level the caller currently holds for `resource` at `scopeId`.
+ * `can` nests levels (manage implies write implies read), so probe the strongest
+ * level first and return the first that passes.
+ */
+function callerAccessLevel(
+  state: AccessState,
+  resource: AccessResource,
+  scopeId: string,
+): number {
+  for (const level of ['manage', 'write', 'read'] as const) {
+    if (state.evaluator.can(resource, level, scopeId)) return ACCESS_LEVEL_RANK[level];
+  }
+  return 0;
+}
+
+/**
+ * Whether assigning `role` would grant permissions the caller does not already
+ * hold at `scopeId` — a privilege-amplification guard for every access write.
+ *
+ * A delegated `access:manage` holder (the default Admin role, or a custom
+ * access-manager role) must not be able to grant itself the root-only Owner
+ * role and then remove the real owner, nor mint/import a role carrying
+ * `data.clear`/`data.export`/`mcp` it does not itself have. Without this the
+ * last-owner guard only guarantees *an* owner exists, not that a non-owner
+ * cannot become one. Real owners hold every resource, so this is a no-op for
+ * them.
+ *
+ * Self-scoped resources are skipped: they are personal to each user and cannot
+ * escalate access over anyone else. At a circle-scoped grant only circle
+ * resources are compared, because root-only resources cannot take effect there.
+ */
+function rolePermissionsExceedCaller(
+  state: AccessState,
+  roles: readonly AccessRoleEntity[],
+  role: AccessRoleEntity,
+  scopeId: string,
+): boolean {
+  const expanded = expandAccessRoles(roles).get(role.id);
+  if (!expanded) return true;
+  const atRoot = scopeId === state.rootScopeId;
+  for (const resource of ACCESS_RESOURCES) {
+    const meta = ACCESS_RESOURCE_META[resource];
+    if (meta.scope === 'self') continue;
+    if (!atRoot && meta.scope !== 'circle') continue;
+    const roleLevel = effectiveAccessLevel(expanded, resource);
+    if (roleLevel === 0) continue;
+    if (roleLevel > callerAccessLevel(state, resource, scopeId)) return true;
+  }
+  return false;
+}
+
+/**
+ * Detect a circle-set change that would move the workspace root or drop its
+ * organization root. Both the PATCH and import routes must reject this: a moved
+ * root orphans every root grant and root-scoped row, and a dropped organization
+ * root makes `startServer` bootstrap a new root on the next restart (via
+ * `pickOrganizationRootId`) even when `resolveRootScopeId` still resolves to the
+ * old id because it falls back to the smallest parentless circle. One helper
+ * keeps the two guards from diverging (the import route previously omitted the
+ * organization-root comparison).
+ */
+function workspaceRootChange(
+  currentCircles: readonly { id: string; parentId?: string | null; nodeType?: string }[],
+  prospectiveCircles: readonly { id: string; parentId?: string | null; nodeType?: string }[],
+  rootScopeId: string,
+): { changed: boolean; nextRootScopeId: string } {
+  const nextRootScopeId = resolveRootScopeId(prospectiveCircles, rootScopeId);
+  const organizationRootChanged =
+    pickOrganizationRootId(prospectiveCircles) !== pickOrganizationRootId(currentCircles);
+  return {
+    changed: nextRootScopeId !== rootScopeId || organizationRootChanged,
+    nextRootScopeId,
+  };
+}
+
+/**
+ * A task's linked role node must live in the task's scope. The role picker can
+ * show roles from other circles, and `scopeCircleId` shadows the scope derived
+ * from `roleId` when both are sent. Without this check the create/update routes
+ * would silently persist a task in scope X that points at a role in scope Y,
+ * which the access plan treats as a cross-scope move requiring write on both
+ * scopes. Reject the mismatch instead of storing an inconsistent row.
+ *
+ * Unknown/deleted role ids are left to the caller: only a role that resolves to
+ * a real scope outside the task scope is a mismatch.
+ */
+function taskRoleScopeMismatch(
+  state: AccessState,
+  roleId: unknown,
+  scopeId: string,
+): string | null {
+  if (typeof roleId !== 'string' || !roleId) return null;
+  const roleScope = scopeForRole(state, roleId);
+  if (!roleScope) return null;
+  return roleScope === scopeId ? null : 'Role must belong to the task scope';
+}
+
+/**
+ * Task creation rejects a child whose scope differs from its parent's. A move
+ * through the update routes must uphold the same invariant, otherwise a task
+ * can be re-scoped away from its parent (or away from its children) and drift
+ * out of the subtree filters that list and render it.
+ */
+async function taskScopeMoveConflict(
+  current: Pick<TaskEntity, 'id' | 'parentId' | 'scopeCircleId'>,
+  nextScope: string,
+  rootScopeId: string,
+  nextParentId?: string,
+): Promise<string | null> {
+  // Normalize both sides: a pre-migration row still carries `'root'`/NULL while
+  // `nextScope` is the resolved real root id.
+  const targetScope = normalizeScopeSentinel(nextScope, rootScopeId);
+  const scopeChanged = normalizeScopeSentinel(current.scopeCircleId, rootScopeId) !== targetScope;
+  // A request that reparents the task must satisfy the same parent/child scope
+  // invariant as creation, even when the task's own scope is unchanged. Without
+  // this a PATCH that only changes `parentId` to a task in another scope slips
+  // past the early return below and drifts the child out of its parent's subtree.
+  // Skip the lookup when the parent and scope are unchanged: the invariant
+  // already held for the stored row, and the client sends the full task entity
+  // (including `parentId`) on every save, so always fetching the parent added a
+  // redundant `SELECT` to the autosave path for every subtask update.
+  if (nextParentId && (nextParentId !== (current.parentId ?? undefined) || scopeChanged)) {
+    const parent = await db.getTaskById(nextParentId);
+    if (parent && normalizeScopeSentinel(parent.scopeCircleId, rootScopeId) !== targetScope) {
+      return 'Parent and child tasks must share a scope';
+    }
+  } else if (scopeChanged && current.parentId) {
+    const parent = await db.getTaskById(current.parentId);
+    if (parent && normalizeScopeSentinel(parent.scopeCircleId, rootScopeId) !== targetScope) {
+      return 'Parent and child tasks must share a scope';
+    }
+  }
+  if (!scopeChanged) return null;
+  const children = await db.getTasks(undefined, undefined, undefined, undefined, undefined, {
+    parentId: current.id,
+  });
+  if (children.data.some((child) => normalizeScopeSentinel(child.scopeCircleId, rootScopeId) !== targetScope)) {
+    return 'Parent and child tasks must share a scope';
+  }
+  return null;
+}
+
 async function initializeDb() {
   console.log(`Initializing database: ${DB_CLIENT}`);
   db = await createDbClient(DB_CLIENT, DB_URL, DB_SQLITE_FILE);
   await db.initialize();
   console.log('Database initialized successfully');
 }
+
+// Auth routes
+app.get('/auth/login', async (req: Request, res: Response) => {
+  if (!isOidcConfigured()) {
+    return res.redirect(safeReturnTo(typeof req.query.returnTo === 'string' ? req.query.returnTo : '/'));
+  }
+  try {
+    const secure = isSecureRequest(req);
+    const login = await buildLoginRedirect(
+      safeReturnTo(typeof req.query.returnTo === 'string' ? req.query.returnTo : '/'),
+    );
+    res.append('Set-Cookie', buildOidcStateCookie(login.stateCookie, secure));
+    return res.redirect(login.url);
+  } catch (error) {
+    console.error('OIDC login failed:', error);
+    return res.status(500).json({ error: 'Failed to start login' });
+  }
+});
+
+app.get('/auth/callback', async (req: Request, res: Response) => {
+  try {
+    const code = typeof req.query.code === 'string' ? req.query.code : null;
+    const state = typeof req.query.state === 'string' ? req.query.state : null;
+    const stateToken = readOidcStateCookie(req);
+    if (!code || !state || !stateToken) {
+      return res.status(400).json({ error: 'Invalid OIDC callback' });
+    }
+    const { claims, returnTo } = await completeLogin({ code, state, stateToken });
+    const { user, created } = await linkOidcUser(claims);
+    if (!user) {
+      return res.status(500).json({ error: 'Failed to link user' });
+    }
+    // Provision the default grant exactly once, at account creation. Existing
+    // users with no grants have been revoked and must stay without access.
+    if (created) await provisionNewUserAccess(user.userId);
+    await loadAccessState(user.userId);
+    const { token } = await createSession(db, user.userId, {
+      sub: claims.sub,
+      iss: claims.iss,
+      email: claims.email,
+      name: claims.name,
+      preferred_username: claims.preferred_username,
+    });
+    const secure = isSecureRequest(req);
+    res.append('Set-Cookie', buildSessionCookie(token, secure));
+    res.append('Set-Cookie', buildOidcStateCookie('', secure));
+    return res.redirect(safeReturnTo(returnTo));
+  } catch (error) {
+    console.error('OIDC callback failed:', error);
+    return res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+app.post('/auth/logout', async (req: Request, res: Response) => {
+  try {
+    await revokeSessionFromRequest(db, req);
+  } catch (error) {
+    console.error('Logout failed:', error);
+  }
+  res.append('Set-Cookie', buildClearSessionCookie(isSecureRequest(req)));
+  if (req.get('Accept')?.includes('text/html')) return res.redirect('/');
+  return res.status(204).end();
+});
+
+app.get('/api/auth/me', async (req: Request, res: Response) => {
+  const auth = res.locals.auth as { userId?: string; authMode?: string; csrfToken?: string | null } | undefined;
+  if (!auth?.userId) {
+    return res.status(401).json({ authMode: authMode(), error: 'Unauthenticated' });
+  }
+  const user = await db.getUserSettings(auth.userId);
+  return res.json({
+    authMode: auth.authMode ?? authMode(),
+    userId: auth.userId,
+    user,
+    csrfToken: auth.csrfToken ?? null,
+  });
+});
 
 // API Routes
 app.get('/api/health', async (req: Request, res: Response) => {
@@ -788,6 +2027,340 @@ app.get('/api/health', async (req: Request, res: Response) => {
       error: 'Database connection failed',
       mode: DB_CLIENT
     });
+  }
+});
+
+// Access control routes
+function closeAccessConnections(): void {
+  // A role/grant change invalidates the coalesced access state so a revocation
+  // or upgrade applies on the next REST request instead of after the TTL.
+  clearAccessStateCache();
+  wsServer?.clients.forEach((client) => client.close(4001, 'access changed'));
+}
+
+app.get('/api/access/me', async (req: Request, res: Response) => {
+  try {
+    const userId = getRequestUserId(req);
+    if (!userId) {
+      return res.status(401).json({ error: 'Missing user identity' });
+    }
+    const state = await loadAccessStateCached(userId);
+    const user = await db.getUserSettings(userId);
+    // Only expose circles (and their hierarchy) the caller may read. Without
+    // this the endpoint bypassed the per-circle `circles:read` check that
+    // `/api/circles` and `/api/structure` enforce.
+    const { circles, scopeParents } = visibleStructure(state);
+    res.json({
+      userId,
+      user,
+      roles: state.roles,
+      grants: state.grants.filter((grant) => grant.userId === userId),
+      circles,
+      rootScopeId: state.rootScopeId,
+      scopeParents,
+      isOwner: state.evaluator.isOwner,
+    });
+  } catch (error) {
+    console.error('Error loading access state:', error);
+    res.status(500).json({ error: 'Failed to load access state' });
+  }
+});
+
+app.get('/api/access/roles', async (req: Request, res: Response) => {
+  try {
+    const userId = getRequestUserId(req);
+    if (!userId) return res.status(401).json({ error: 'Missing user identity' });
+    const state = await loadAccessStateCached(userId);
+    res.json(state.roles);
+  } catch (error) {
+    console.error('Error listing access roles:', error);
+    res.status(500).json({ error: 'Failed to list access roles' });
+  }
+});
+
+app.post('/api/access/roles', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    const input = req.body as Partial<AccessRoleEntity>;
+    if (!input || typeof input.id !== 'string' || !input.id.trim() || typeof input.name !== 'string' || !input.name.trim()) {
+      return res.status(400).json({ error: 'Role id and name are required' });
+    }
+    const existing = state.roles.find((role) => role.id === input.id);
+    if (!existing && input.system) {
+      return res.status(400).json({ error: 'Cannot create a system role' });
+    }
+    const now = new Date().toISOString();
+    let role: AccessRoleEntity = {
+      id: input.id,
+      name: input.name.trim(),
+      description: typeof input.description === 'string' ? input.description : existing?.description,
+      permissions: {
+        read: uniqueResources(input.permissions?.read ?? existing?.permissions.read ?? []),
+        write: uniqueResources(input.permissions?.write ?? existing?.permissions.write ?? []),
+        manage: uniqueResources(input.permissions?.manage ?? existing?.permissions.manage ?? []),
+        forbidden: uniqueResources(input.permissions?.forbidden ?? existing?.permissions.forbidden ?? []),
+      },
+      parentRoleIds: Array.isArray(input.parentRoleIds)
+        ? input.parentRoleIds.filter((id): id is string => typeof id === 'string' && id !== input.id)
+        : (existing?.parentRoleIds ?? []),
+      features: input.features && typeof input.features === 'object' ? input.features : (existing?.features ?? {}),
+      system: false,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    // System roles are immutable: overlay the stored protected fields instead of
+    // persisting the caller's copy. Shared with the browser save path.
+    if (existing?.system) role = mergeSystemRole(existing, role);
+    const prospectiveRoles = state.roles.filter((entry) => entry.id !== role.id).concat(role);
+    if (rolePermissionsExceedCaller(state, prospectiveRoles, role, state.rootScopeId)) {
+      return res.status(403).json({ error: 'Cannot define a role with permissions you do not hold' });
+    }
+    // A role's permissions feed `hasEffectiveOwner` (a role that forbids `access`
+    // neutralizes its holders), so editing a role the last effective owner holds
+    // can lock the workspace out just like deleting its grant. The grant routes
+    // guard this; role mutations must too. Read, check and write under the grant
+    // lock so a concurrent role/grant change cannot race the invariant.
+    const saved = await db.withAccessGrantLock(async () => {
+      const allGrants = await db.listAccessGrants();
+      const hadOwner = hasEffectiveOwner(allGrants, state.rootScopeId, state.roles);
+      if (hadOwner && !hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return null;
+      return db.upsertAccessRole(role);
+    });
+    if (!saved) {
+      return res.status(400).json({ error: 'At least one effective owner must remain' });
+    }
+    closeAccessConnections();
+    res.json(saved);
+  } catch (error) {
+    console.error('Error saving access role:', error);
+    res.status(500).json({ error: 'Failed to save access role' });
+  }
+});
+
+app.delete('/api/access/roles/:id', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    const role = state.roles.find((entry) => entry.id === req.params.id);
+    if (!role) return res.status(404).json({ error: 'Role not found' });
+    if (role.system) return res.status(400).json({ error: 'System roles cannot be deleted' });
+    await db.deleteAccessRole(role.id);
+    closeAccessConnections();
+    res.status(204).end();
+  } catch (error) {
+    console.error('Error deleting access role:', error);
+    res.status(500).json({ error: 'Failed to delete access role' });
+  }
+});
+
+app.post('/api/access/roles/import', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    const roles = Array.isArray(req.body) ? req.body as AccessRoleEntity[] : [];
+    // System roles (Owner, Admin, …) are immutable: the single-save route
+    // overlays their protected fields, so an import must refuse a changed
+    // definition instead of silently overwriting it. Re-importing the default
+    // roles unchanged stays a no-op (the documented backup-restore path).
+    const prospectiveRolesById = new Map(state.roles.map((entry) => [entry.id, entry]));
+    for (const role of roles) {
+      if (!role || typeof role.id !== 'string') continue;
+      const existing = state.roles.find((entry) => entry.id === role.id);
+      if (existing?.system && systemRoleDefinitionChanged(existing, role)) {
+        return res.status(400).json({ error: 'System roles cannot be modified' });
+      }
+      prospectiveRolesById.set(role.id, role);
+    }
+    const prospectiveRoles = [...prospectiveRolesById.values()];
+    for (const role of roles) {
+      if (!role || typeof role.id !== 'string') continue;
+      const existing = state.roles.find((entry) => entry.id === role.id);
+      // Re-importing an existing role unchanged is a no-op, not an escalation
+      // (this is what lets an admin restore a backup that includes the default
+      // Owner role); only a changed definition is checked.
+      if (existing && !systemRoleDefinitionChanged(existing, role)) continue;
+      if (rolePermissionsExceedCaller(state, prospectiveRoles, role, state.rootScopeId)) {
+        return res.status(403).json({ error: 'Import contains a role with permissions you do not hold' });
+      }
+    }
+    // Changing a role's permissions can neutralize the last effective owner (a
+    // role that forbids `access` denies its holders), so re-assert the invariant
+    // against the retained grants under the same lock the grant import uses.
+    const applied = await db.withAccessGrantLock(async () => {
+      const allGrants = await db.listAccessGrants();
+      if (!hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return false;
+      await db.importAccessRoles(roles);
+      return true;
+    });
+    if (!applied) {
+      return res.status(400).json({ error: 'Import must retain an effective owner grant' });
+    }
+    closeAccessConnections();
+    res.status(204).end();
+  } catch (error) {
+    console.error('Error importing access roles:', error);
+    res.status(500).json({ error: 'Failed to import access roles' });
+  }
+});
+
+app.get('/api/access/grants', async (req: Request, res: Response) => {
+  try {
+    const userId = getRequestUserId(req);
+    if (!userId) return res.status(401).json({ error: 'Missing user identity' });
+    const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+    if (requestedUserId && requestedUserId !== userId) {
+      const state = await requireAccess(req, res, 'access', 'read');
+      if (!state) return;
+      // The evaluator only carries the caller's own grants, so a manager must
+      // read the full table to see another user's grants.
+      const allGrants = await db.listAccessGrants();
+      return res.json(allGrants.filter((grant) => grant.userId === requestedUserId));
+    }
+    const state = await loadAccessStateCached(userId);
+    const canManage = state.evaluator.can('access', 'read', state.rootScopeId);
+    // Owners/admins manage access across the workspace; everyone else only ever
+    // sees their own grants.
+    const grants = canManage ? await db.listAccessGrants() : state.grants;
+    if (requestedUserId) {
+      return res.json(grants.filter((grant) => grant.userId === requestedUserId));
+    }
+    res.json(
+      canManage ? grants : grants.filter((grant) => grant.userId === userId),
+    );
+  } catch (error) {
+    console.error('Error listing access grants:', error);
+    res.status(500).json({ error: 'Failed to list access grants' });
+  }
+});
+
+app.post('/api/access/grants', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    const input = req.body as Partial<AccessGrantEntity>;
+    if (!input || typeof input.userId !== 'string' || typeof input.roleId !== 'string') {
+      return res.status(400).json({ error: 'userId and roleId are required' });
+    }
+    const role = state.roles.find((entry) => entry.id === input.roleId);
+    if (!role) return res.status(400).json({ error: 'Unknown access role' });
+    const scopeCircleId = typeof input.scopeCircleId === 'string' && input.scopeCircleId
+      ? input.scopeCircleId
+      : state.rootScopeId;
+    const scopeNode = state.circles.find((circle) => circle.id === scopeCircleId);
+    if (scopeNode?.nodeType === 'role') {
+      return res.status(400).json({ error: 'Grants cannot target a role node' });
+    }
+    if (!scopeNode && scopeCircleId !== state.rootScopeId) {
+      return res.status(400).json({ error: 'Unknown scope' });
+    }
+    if (role.id === OWNER_ROLE_ID && scopeCircleId !== state.rootScopeId) {
+      return res.status(400).json({ error: 'The owner role is only valid at the root scope' });
+    }
+    // A delegated access manager must not grant itself (or anyone) a role whose
+    // permissions it does not already hold: otherwise it could assign the
+    // root-only Owner role and then remove the real owner. Deny grants only
+    // reduce access, so they are exempt.
+    if (input.effect !== 'deny' && rolePermissionsExceedCaller(state, state.roles, role, scopeCircleId)) {
+      return res.status(403).json({ error: 'Cannot grant a role with permissions you do not hold' });
+    }
+    const now = new Date().toISOString();
+    // Access is managed across the workspace, so the update and the "an owner
+    // must remain" invariant must consider every user's grants, not just the
+    // caller's (the evaluator only carries the caller's own rows). The read,
+    // check and write run under one lock so two concurrent mutations cannot
+    // each observe the other's owner grant and both remove it.
+    const saved = await db.withAccessGrantLock(async () => {
+      const allGrants = await db.listAccessGrants();
+      const existing = typeof input.id === 'string'
+        ? allGrants.find((grant) => grant.id === input.id)
+        : undefined;
+      const grant: AccessGrantEntity = {
+        id: existing?.id ?? crypto.randomUUID(),
+        userId: input.userId,
+        roleId: role.id,
+        scopeCircleId,
+        effect: input.effect === 'deny' ? 'deny' : 'allow',
+        includeDescendants: input.includeDescendants !== false,
+        createdBy: existing?.createdBy ?? state.userId,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      const nextGrants = allGrants.filter((entry) => entry.id !== grant.id).concat(grant);
+      // Use the deny-aware check: a deny grant (or an allow grant of a role that
+      // forbids `access`) that neutralizes the owner still leaves the owner
+      // allow row in place, so `hasOwnerGrant` alone is bypassable.
+      if (!hasEffectiveOwner(nextGrants, state.rootScopeId, state.roles)) return null;
+      return db.upsertAccessGrant(grant);
+    });
+    if (!saved) {
+      return res.status(400).json({ error: 'At least one owner grant must remain' });
+    }
+    closeAccessConnections();
+    res.json(saved);
+  } catch (error) {
+    console.error('Error saving access grant:', error);
+    res.status(500).json({ error: 'Failed to save access grant' });
+  }
+});
+
+app.delete('/api/access/grants/:id', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    // Serialize the read-check-delete so two concurrent deletes of the final
+    // owner grants cannot each see the other as still present.
+    const outcome = await db.withAccessGrantLock(async (): Promise<'not-found' | 'last-owner' | 'deleted'> => {
+      const allGrants = await db.listAccessGrants();
+      const grant = allGrants.find((entry) => entry.id === req.params.id);
+      if (!grant) return 'not-found';
+      const remaining = allGrants.filter((entry) => entry.id !== grant.id);
+      if (!hasEffectiveOwner(remaining, state.rootScopeId, state.roles)) return 'last-owner';
+      await db.deleteAccessGrant(grant.id);
+      return 'deleted';
+    });
+    if (outcome === 'not-found') return res.status(404).json({ error: 'Grant not found' });
+    if (outcome === 'last-owner') {
+      return res.status(400).json({ error: 'At least one owner grant must remain' });
+    }
+    closeAccessConnections();
+    res.status(204).end();
+  } catch (error) {
+    console.error('Error deleting access grant:', error);
+    res.status(500).json({ error: 'Failed to delete access grant' });
+  }
+});
+
+app.post('/api/access/grants/import', async (req: Request, res: Response) => {
+  try {
+    const state = await requireAccess(req, res, 'access', 'manage');
+    if (!state) return;
+    const grants = Array.isArray(req.body) ? req.body as AccessGrantEntity[] : [];
+    if (!hasEffectiveOwner(grants, state.rootScopeId, state.roles)) {
+      return res.status(400).json({ error: 'Import must retain an effective owner grant' });
+    }
+    // Same privilege-amplification guard as POST /api/access/grants: importing a
+    // backup must not let a delegated manager add an allow grant of a role (for
+    // example the root-only Owner role) that carries permissions it lacks.
+    for (const grant of grants) {
+      if (!grant || grant.effect === 'deny' || typeof grant.roleId !== 'string') continue;
+      const role = state.roles.find((entry) => entry.id === grant.roleId);
+      if (!role) continue;
+      const scope = typeof grant.scopeCircleId === 'string' && grant.scopeCircleId
+        ? normalizeScopeSentinel(grant.scopeCircleId, state.rootScopeId)
+        : state.rootScopeId;
+      if (rolePermissionsExceedCaller(state, state.roles, role, scope)) {
+        return res.status(403).json({ error: 'Import contains a grant with permissions you do not hold' });
+      }
+    }
+    // Serialize with the delete/save paths so an import cannot interleave with
+    // a concurrent removal of the last owner grant.
+    await db.withAccessGrantLock(() => db.importAccessGrants(grants));
+    closeAccessConnections();
+    res.status(204).end();
+  } catch (error) {
+    console.error('Error importing access grants:', error);
+    res.status(500).json({ error: 'Failed to import access grants' });
   }
 });
 
@@ -833,7 +2406,13 @@ app.get('/api/tasks', async (req: Request, res: Response) => {
       ? { limit, offset }
       : undefined;
 
-    const result = await db.getTasks(userId, pagination, excludeStatuses, triageStatuses, includeSubtasks, { search, active, includeDeleted });
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const scopeIds = allowedScopeIds(state, 'tasks', 'read', requestedScope(req));
+    if (!scopeIds) return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'read' });
+    if (scopeIds.length === 0) return res.json({ data: [], total: 0 });
+
+    const result = await db.getTasks(userId, pagination, excludeStatuses, triageStatuses, includeSubtasks, { search, active, includeDeleted, scopeIds });
     res.json(result);
   } catch (error) {
     console.error('Error fetching tasks:', error);
@@ -843,7 +2422,31 @@ app.get('/api/tasks', async (req: Request, res: Response) => {
 
 app.post('/api/tasks', async (req: Request, res: Response) => {
   try {
-    const task = await db.createTask(req.body);
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const requestedScopeId =
+      (typeof body.scopeCircleId === 'string' && body.scopeCircleId) ||
+      scopeForRole(state, typeof body.roleId === 'string' ? body.roleId : null) ||
+      state.rootScopeId;
+    const scopeId = resolveWritableScope(state, requestedScopeId);
+    if (!scopeId) {
+      return res.status(400).json({ error: 'Invalid scope: a role node cannot own a task' });
+    }
+    const roleMismatch = taskRoleScopeMismatch(state, body.roleId, scopeId);
+    if (roleMismatch) {
+      return res.status(400).json({ error: roleMismatch });
+    }
+    if (!state.evaluator.can('tasks', 'write', scopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'write', scopeId });
+    }
+    if (typeof body.parentId === 'string' && body.parentId) {
+      const parent = await db.getTaskById(body.parentId);
+      if (parent && normalizeScopeSentinel(parent.scopeCircleId, state.rootScopeId) !== scopeId) {
+        return res.status(400).json({ error: 'Parent and child tasks must share a scope' });
+      }
+    }
+    const task = await db.createTask({ ...body, scopeCircleId: scopeId } as Partial<TaskEntity>);
     broadcastTaskToYjs(task as unknown);
     res.status(201).json(task);
   } catch (error) {
@@ -854,8 +2457,14 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
 
 app.get('/api/tasks/:id', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
     const task = await db.getTaskById(req.params.id);
     if (!task) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+    const taskScope = task.scopeCircleId ?? 'root';
+    if (!state.evaluator.can('tasks', 'read', taskScope)) {
       return res.status(404).json({ error: 'Task not found' });
     }
     res.json(task);
@@ -865,51 +2474,70 @@ app.get('/api/tasks/:id', async (req: Request, res: Response) => {
   }
 });
 
-app.patch('/api/tasks/:id', async (req: Request, res: Response) => {
+// Single update flow shared by PATCH and the POST alias below. Keeping one
+// handler means a future change to the scope-move or parent-conflict checks
+// cannot silently leave one of the two routes weaker.
+async function handleTaskUpdate(req: Request, res: Response) {
   try {
-    console.log('API: Update task request received:', {
-      id: req.params.id,
-      body: req.body,
-      timestamp: new Date().toISOString()
-    });
-
-    const task = await db.updateTask(req.params.id, req.body);
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const current = await db.getTaskById(req.params.id);
+    if (!current) return res.status(404).json({ error: 'Task not found' });
+    const currentScope = current.scopeCircleId ?? 'root';
+    if (!state.evaluator.can('tasks', 'write', currentScope)) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const resolved = resolveTaskUpdateScope(state, current, body);
+    if ('forbiddenScope' in resolved) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'write', scopeId: resolved.forbiddenScope });
+    }
+    const roleMismatch = taskRoleScopeMismatch(state, body.roleId, resolved.nextScope);
+    if (roleMismatch) {
+      return res.status(400).json({ error: roleMismatch });
+    }
+    const nextParentId = typeof body.parentId === 'string' && body.parentId ? body.parentId : undefined;
+    const scopeConflict = await taskScopeMoveConflict(current, resolved.nextScope, state.rootScopeId, nextParentId);
+    if (scopeConflict) {
+      return res.status(400).json({ error: scopeConflict });
+    }
+    const task = await db.updateTask(req.params.id, { ...body, scopeCircleId: resolved.nextScope } as Partial<TaskEntity>);
 
     if (!task) {
-      console.log('API: Task not found:', req.params.id);
       return res.status(404).json({ error: 'Task not found' });
     }
 
-    console.log('API: Task updated successfully:', task);
+    // The row lives in its scope's room. On a cross-scope move the old room
+    // still holds a copy, so delete it there before broadcasting the new one.
+    if (resolved.nextScope !== currentScope) {
+      broadcastTaskDeletionToYjs(task.id, currentScope);
+    }
     broadcastTaskToYjs(task as unknown);
     res.json(task);
   } catch (error) {
     console.error('API: Error updating task:', error);
     res.status(500).json({ error: 'Failed to update task', details: (error as Error).message });
   }
-});
+}
+
+app.patch('/api/tasks/:id', handleTaskUpdate);
 
 // POST-based alias for task updates, so MCP clients behind HTTP/1.1 proxies
 // that don't forward PATCH (e.g. Caddy routing HTTP/1.1 to a uvicorn backend)
 // can still update tasks via POST.
-app.post('/api/tasks/:id/update', async (req: Request, res: Response) => {
-  try {
-    const task = await db.updateTask(req.params.id, req.body);
-    if (!task) {
-      return res.status(404).json({ error: 'Task not found' });
-    }
-    broadcastTaskToYjs(task as unknown);
-    res.json(task);
-  } catch (error) {
-    console.error('API: Error updating task (POST alias):', error);
-    res.status(500).json({ error: 'Failed to update task', details: (error as Error).message });
-  }
-});
+app.post('/api/tasks/:id/update', handleTaskUpdate);
 
 app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const current = await db.getTaskById(req.params.id);
+    if (!current) return res.status(404).json({ error: 'Task not found' });
+    if (!state.evaluator.can('tasks', 'manage', current.scopeCircleId ?? 'root')) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
     await db.deleteTask(req.params.id);
-    broadcastTaskDeletionToYjs(req.params.id);
+    broadcastTaskDeletionToYjs(req.params.id, current.scopeCircleId ?? "root");
     res.status(204).send();
   } catch (error) {
     console.error('Error deleting task:', error);
@@ -920,8 +2548,15 @@ app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
 // POST-based alias for task deletion (same rationale as the update alias).
 app.post('/api/tasks/:id/delete', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const current = await db.getTaskById(req.params.id);
+    if (!current) return res.status(404).json({ error: 'Task not found' });
+    if (!state.evaluator.can('tasks', 'manage', current.scopeCircleId ?? 'root')) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
     await db.deleteTask(req.params.id);
-    broadcastTaskDeletionToYjs(req.params.id);
+    broadcastTaskDeletionToYjs(req.params.id, current.scopeCircleId ?? "root");
     res.status(204).send();
   } catch (error) {
     console.error('Error deleting task (POST alias):', error);
@@ -931,7 +2566,24 @@ app.post('/api/tasks/:id/delete', async (req: Request, res: Response) => {
 
 app.post('/api/tasks/bulk-priorities', async (req: Request, res: Response) => {
   try {
-    const { items } = req.body;
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    const items = (req.body as { items?: Array<{ id: string; priority: number | undefined }> })?.items;
+    if (!Array.isArray(items)) {
+      return res.status(400).json({ error: 'items must be an array of { id, priority }' });
+    }
+    // Authorize every row before mutating any: a bulk update must not let a
+    // caller reach a task in a scope they cannot write. Load the whole batch in
+    // one query so a reorder of N tasks is one round-trip, not N+1.
+    const priorityTasks = await db.getTasksByIds(items.map(item => item.id));
+    const priorityById = new Map(priorityTasks.map(task => [task.id, task]));
+    for (const item of items) {
+      const current = priorityById.get(item.id);
+      if (!current) return res.status(404).json({ error: 'Task not found' });
+      if (!state.evaluator.can('tasks', 'write', normalizeScopeSentinel(current.scopeCircleId, state.rootScopeId))) {
+        return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'write' });
+      }
+    }
     await db.bulkUpdateTaskPriorities(items);
     res.json({ success: true });
   } catch (error) {
@@ -942,6 +2594,8 @@ app.post('/api/tasks/bulk-priorities', async (req: Request, res: Response) => {
 
 app.post('/api/tasks/bulk-sprint-targets', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
     const items = req.body?.items;
     const valid =
       Array.isArray(items) &&
@@ -953,10 +2607,25 @@ app.post('/api/tasks/bulk-sprint-targets', async (req: Request, res: Response) =
       res.status(400).json({ error: 'items must be an array of { id, sprintTarget }' });
       return;
     }
+    // Load and authorize once; reuse the rows for the post-update broadcast.
+    // One batch query keeps the endpoint O(1) round-trips regardless of N.
+    const sprintItemList = items as Array<{ id: string; sprintTarget: boolean }>;
+    const loadedTasks = await db.getTasksByIds(sprintItemList.map(item => item.id));
+    const tasks = new Map<string, TaskEntity>(loadedTasks.map(task => [task.id, task]));
+    for (const item of sprintItemList) {
+      const current = tasks.get(item.id);
+      if (!current) return res.status(404).json({ error: 'Task not found' });
+      if (!state.evaluator.can('tasks', 'write', normalizeScopeSentinel(current.scopeCircleId, state.rootScopeId))) {
+        return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'write' });
+      }
+    }
     await db.bulkUpdateSprintTargets(items);
-    for (const item of items) {
-      const task = await db.getTaskById(item.id);
-      if (task) broadcastTaskToYjs(task);
+    for (const item of sprintItemList) {
+      const task = tasks.get(item.id);
+      if (task) {
+        task.sprintTarget = item.sprintTarget;
+        broadcastTaskToYjs(task);
+      }
     }
     res.json({ success: true });
   } catch (error) {
@@ -967,6 +2636,11 @@ app.post('/api/tasks/bulk-sprint-targets', async (req: Request, res: Response) =
 
 app.post('/api/tasks/import', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    if (!state.evaluator.can('data.import', 'manage', state.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'data.import', level: 'manage' });
+    }
     const tasks = req.body;
     await db.importTasks(tasks);
     res.json({ success: true });
@@ -978,6 +2652,11 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
 
 app.post('/api/tasks/clear', async (req: Request, res: Response) => {
   try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+    if (!state.evaluator.can('data.clear', 'manage', state.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'data.clear', level: 'manage' });
+    }
     await db.clearAllTasks();
     res.json({ success: true });
   } catch (error) {
@@ -998,11 +2677,123 @@ app.post('/api/tasks/init-defaults', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Person-level forecast/hourly-balance metrics.
+ *
+ * Aggregates the target user's tasks across every scope the caller can read
+ * (per-person semantics, not the active view's subtree) and computes the
+ * projection on the server, so the client never has to download the whole
+ * readable task list just to render the spotlight or the Metrics tabs.
+ */
+app.get('/api/metrics/individual', async (req: Request, res: Response) => {
+  try {
+    const state = await requireRequestState(req, res);
+    if (!state) return;
+
+    const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
+    if (!userId) {
+      return res.status(400).json({ error: 'userId is required' });
+    }
+    const year = Number.parseInt(String(req.query.year ?? ''), 10);
+    const month = Number.parseInt(String(req.query.month ?? ''), 10);
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      return res.status(400).json({ error: 'A valid year and month are required' });
+    }
+    const monthsForward = Math.min(
+      Math.max(Number.parseInt(String(req.query.monthsForward ?? '0'), 10) || 0, 0),
+      24,
+    );
+
+    const scopeIds = allowedScopeIds(state, 'tasks', 'read');
+    if (!scopeIds) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'tasks', level: 'read' });
+    }
+
+    let taskEntities: TaskEntity[] = [];
+    // Resolve only the requested user instead of loading and JSON-parsing every
+    // row of `userSettings` on this hot, frequently-refetched path. `userId` is
+    // normally the target's id; fall back to a full scan only when a caller
+    // passes a username that `getUserSettings` cannot resolve by id.
+    let user = userId === 'unassigned' ? null : await db.getUserSettings(userId);
+    if (!user && userId !== 'unassigned') {
+      user = findMetricUser(await db.listUsers(), userId);
+    }
+    // `GET /api/users` strips another user's monthly balances unless the caller
+    // can manage users. Mirror that boundary: the metric may use the target's
+    // vacation balances only for the caller themselves or for a manager.
+    const canReadBalances = canReadUserBalances(state, user?.userId ?? userId);
+    // Single source of truth for id-or-username identity: the caller is "self"
+    // exactly when their id is one of the refs that resolve this user's tasks
+    // (id and username), so the gate cannot drift from task selection.
+    const { unassigned, refs } = resolveUserTaskRefs(userId, user);
+    const metricUser = user && canReadBalances ? user : user ? { ...user, monthlyBalances: {} } : null;
+    if (scopeIds.length > 0) {
+      if (unassigned) {
+        // Filter `userId IS NULL` in SQL instead of loading every readable task
+        // and dropping owned rows in memory.
+        const page = await db.getTasks(undefined, undefined, undefined, undefined, true, { scopeIds, unassigned: true, skipCount: true });
+        taskEntities = page.data;
+      } else {
+        // One query matching every id/username spelling the user may be stored
+        // under, instead of a separate full read (plus COUNT) per ref. The
+        // metrics projection reads only the rows, so skip the unused COUNT scan.
+        const page = await db.getTasks(undefined, undefined, undefined, undefined, true, {
+          scopeIds,
+          userIds: [...refs],
+          skipCount: true,
+        });
+        taskEntities = page.data;
+      }
+    }
+
+    // The client's wall clock decides which month is "current" and how far into
+    // it the projection runs. Prefer its reference instant over the server's
+    // `new Date()` (containers usually run in UTC), clamped so a skewed clock
+    // cannot stray more than two days from server time.
+    const requestedNow = Number.parseInt(String(req.query.now ?? ''), 10);
+    const serverNow = Date.now();
+    const now = Number.isFinite(requestedNow)
+      ? Math.min(
+          Math.max(requestedNow, serverNow - 48 * 60 * 60 * 1000),
+          serverNow + 48 * 60 * 60 * 1000,
+        )
+      : undefined;
+
+    const settings = await db.getAppSettings();
+    return res.json(computeIndividualMetrics({
+      userId,
+      year,
+      month,
+      monthsForward,
+      now,
+      tasks: taskEntities,
+      settings,
+      user: metricUser,
+    }));
+  } catch (error) {
+    console.error('Error computing individual metrics:', error);
+    res.status(500).json({ error: 'Failed to compute individual metrics' });
+  }
+});
+
 // User settings
 app.get('/api/users', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const users = await db.listUsers();
-    res.json(users);
+    if (access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.json(users);
+    }
+    return res.json(users.map((user) => ({
+      userId: user.userId,
+      username: user.username,
+      logo: user.logo,
+      trigram: user.trigram,
+      archived: user.archived,
+      workload: user.workload,
+      preferredWorkingDays: user.preferredWorkingDays,
+    })));
   } catch (error) {
     console.error('Error fetching users:', error);
     res.status(500).json({ error: 'Failed to fetch users' });
@@ -1011,7 +2802,12 @@ app.get('/api/users', async (req: Request, res: Response) => {
 
 app.get('/api/user-settings/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { userId } = req.params;
+    if (!canReadUserBalances(access, userId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'users', level: 'manage' });
+    }
     const settings = await db.getUserSettings(userId);
     if (settings) {
       res.json(settings);
@@ -1026,8 +2822,25 @@ app.get('/api/user-settings/:userId', async (req: Request, res: Response) => {
 
 app.post('/api/user-settings/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { userId } = req.params;
-    const settings = await db.updateUserSettings(userId, req.body);
+    if (!canReadUserBalances(access, userId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'users', level: 'manage' });
+    }
+    // Identity/security fields are server-controlled. Never accept them from a
+    // client body: trusting client-supplied email/oidcSub here would let a user
+    // pre-claim another person's email and hijack the OIDC auto-link path.
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const {
+      userId: _ignoredUserId,
+      oidcSub: _ignoredOidcSub,
+      oidcIssuer: _ignoredOidcIssuer,
+      email: _ignoredEmail,
+      emailVerified: _ignoredEmailVerified,
+      ...safePatch
+    } = body;
+    const settings = await db.updateUserSettings(userId, safePatch);
     res.json(settings);
   } catch (error) {
     console.error('Error updating user settings:', error);
@@ -1037,9 +2850,30 @@ app.post('/api/user-settings/:userId', async (req: Request, res: Response) => {
 
 app.post('/api/users/migrate', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'users', 'manage');
+    if (!access) return;
     const { oldUserId, newUserId } = req.body;
     if (!oldUserId || !newUserId) {
       return res.status(400).json({ error: 'Missing oldUserId or newUserId' });
+    }
+    // Migration deletes the old identity, so only the account itself may rewrite
+    // its own id; anything else requires Owner (`data.clear`). Without this an
+    // Admin holding only `users:manage` could target any user, including the
+    // owner, and delete their identity row.
+    const canClearData = access.evaluator.can('data.clear', 'manage', access.rootScopeId);
+    if (oldUserId !== access.userId && !canClearData) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'data.clear', level: 'manage' });
+    }
+    // `migrateUser` deletes the old `userSettings` identity (used by the OIDC
+    // auto-link path) but leaves the old user's grants behind. Doing that to a
+    // grant holder orphans the grant; doing it to the owner silently removes the
+    // only identity able to hold Owner, so refuse before the destructive write.
+    const oldGrants = await db.listAccessGrants(oldUserId);
+    if (hasOwnerGrant(oldGrants, access.rootScopeId)) {
+      return res.status(400).json({
+        error:
+          'Refusing to migrate a user that holds the workspace owner grant: it would orphan the owner identity and lock the workspace out. Transfer access explicitly instead.',
+      });
     }
     await db.migrateUser(oldUserId, newUserId);
     res.json({ success: true });
@@ -1051,8 +2885,38 @@ app.post('/api/users/migrate', async (req: Request, res: Response) => {
 
 app.delete('/api/users/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'users', 'manage');
+    if (!access) return;
     const { userId } = req.params;
-    await db.deleteUser(userId);
+    // Do not let the last owner be deleted: the workspace would be left with no
+    // owner grant and nobody able to manage access. Guard on the grants the
+    // target user actually holds, so deleting a non-owner is never blocked by a
+    // workspace that simply has no owner yet. The read-check-delete runs under
+    // the same access-grant lock as the grant endpoints, otherwise two
+    // concurrent deletes of two different owners each see the other still
+    // present and both remove the last owner.
+    const outcome = await db.withAccessGrantLock(async (): Promise<'last-owner' | 'deleted'> => {
+      const allGrants = await db.listAccessGrants();
+      const ownsRoot = hasEffectiveOwner(
+        allGrants.filter((grant) => grant.userId === userId),
+        access.rootScopeId,
+        access.roles,
+      );
+      if (ownsRoot) {
+        const remaining = allGrants.filter((grant) => grant.userId !== userId);
+        if (!hasEffectiveOwner(remaining, access.rootScopeId, access.roles)) return 'last-owner';
+      }
+      await db.deleteUser(userId);
+      return 'deleted';
+    });
+    if (outcome === 'last-owner') {
+      return res.status(400).json({ error: 'At least one owner grant must remain' });
+    }
+    // The DB rows are gone, but the access-state cache and the short-lived
+    // session lookup cache may still hold the deleted user. Drop both and close
+    // any open WebSocket so the account loses access immediately.
+    clearSessionLookupCache();
+    closeAccessConnections();
     res.status(204).send();
   } catch (error) {
     console.error('Error deleting user:', error);
@@ -1062,8 +2926,25 @@ app.delete('/api/users/:userId', async (req: Request, res: Response) => {
 
 app.post('/api/users/clear', async (req: Request, res: Response) => {
   try {
+    // Clearing every user is a workspace-wide destructive reset, so it requires
+    // the same Owner-level `data.clear` permission as clear-all-data rather than
+    // the Admin-held `users:manage`.
+    const access = await requireAccess(req, res, 'data.clear', 'manage');
+    if (!access) return;
+    // This drops every account, session and access grant. In OIDC mode that
+    // leaves nobody able to sign back in as owner, exactly like clear-all-data,
+    // so apply the same lockout guard instead of silently bricking the deploy.
+    if (authMode() === 'oidc' && !allowFirstLoginOwner()) {
+      return res.status(409).json({
+        error:
+          'Refusing to clear all users in OIDC mode: it would delete every account and access grant and lock all users out. ' +
+          'Set P3FO_ALLOW_FIRST_LOGIN_OWNER=true (and restart) to allow the first login to reclaim Owner, or reset the database directly.',
+      });
+    }
     if (db.clearAllUsers) {
       await db.clearAllUsers();
+      clearSessionLookupCache();
+      closeAccessConnections();
       res.json({ success: true });
     } else {
       res.status(501).json({ error: 'Not implemented' });
@@ -1076,8 +2957,29 @@ app.post('/api/users/clear', async (req: Request, res: Response) => {
 
 app.post('/api/admin/clear-all-data', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.clear', 'manage');
+    if (!access) return;
     if (db.clearAllData) {
+      // This reset drops the access tables, every session and the OIDC
+      // identity rows. In OIDC mode that leaves no account holding a grant, so
+      // nobody can sign back in as owner and the workspace is unrecoverable
+      // unless the first-login owner escape hatch is enabled. Refuse rather
+      // than silently locking every user out.
+      if (authMode() === 'oidc' && !allowFirstLoginOwner()) {
+        return res.status(409).json({
+          error:
+            'Refusing to clear all data in OIDC mode: it would drop every access grant and session and lock all users out. ' +
+            'Set P3FO_ALLOW_FIRST_LOGIN_OWNER=true (and restart) to allow the first login to reclaim Owner, or reset the database directly.',
+        });
+      }
       await db.clearAllData();
+      // clearAllData drops the sessions and accessGrants tables, so the
+      // session lookup cache and the coalesced access state still hold rows the
+      // database no longer has. Drop both and close open WebSockets, exactly as
+      // /api/users/clear and DELETE /api/users/:userId do, so a purged workspace
+      // does not keep authorizing cached identities or live rooms.
+      clearSessionLookupCache();
+      closeAccessConnections();
       res.json({ success: true });
     } else {
       res.status(501).json({ error: 'Not implemented' });
@@ -1091,6 +2993,8 @@ app.post('/api/admin/clear-all-data', async (req: Request, res: Response) => {
 // App settings routes
 app.get('/api/settings', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const settings = await db.getAppSettings();
     res.json(settings);
   } catch (error) {
@@ -1101,6 +3005,8 @@ app.get('/api/settings', async (req: Request, res: Response) => {
 
 app.patch('/api/settings', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'workspace.settings', 'manage');
+    if (!access) return;
     const settings = await db.updateAppSettings(req.body);
     res.json(settings);
   } catch (error) {
@@ -1110,8 +3016,13 @@ app.patch('/api/settings', async (req: Request, res: Response) => {
 });
 
 // QoL survey routes
+// Raw, identified per-user wellbeing answers are personal: only an operator
+// with `data.export` may read the full set (the backup path), and another user's
+// single row needs `metrics:manage`. The metrics card gets the aggregate below.
 app.get('/api/qol/all', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.export', 'read');
+    if (!access) return;
     if (db.getAllQolSurveyResponses) {
       const responses = await db.getAllQolSurveyResponses();
       res.json(responses);
@@ -1124,9 +3035,33 @@ app.get('/api/qol/all', async (req: Request, res: Response) => {
   }
 });
 
+// Server-computed QLI so `metrics:read` holders (every member/viewer) can render
+// the metric without receiving raw per-user answers. Must be declared before the
+// `/api/qol/:userId` route so it is not captured as a user id.
+app.get('/api/qol/aggregate', async (req: Request, res: Response) => {
+  try {
+    const access = await requireAccess(req, res, 'metrics', 'read');
+    if (!access) return;
+    if (db.getAllQolSurveyResponses) {
+      const responses = await db.getAllQolSurveyResponses();
+      res.json(computeQliAggregate(responses));
+    } else {
+      res.json(null);
+    }
+  } catch (error) {
+    console.error('Error computing QoL survey aggregate:', error);
+    res.status(500).json({ error: 'Failed to compute QoL survey aggregate' });
+  }
+});
+
 app.get('/api/qol/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { userId } = req.params;
+    if (userId !== access.userId && !access.evaluator.can('metrics', 'manage', access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'metrics', level: 'manage' });
+    }
     const response = await db.getQolSurveyResponse(userId);
     res.json(response);
   } catch (error) {
@@ -1137,7 +3072,19 @@ app.get('/api/qol/:userId', async (req: Request, res: Response) => {
 
 app.put('/api/qol/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { userId } = req.params;
+    // A user may always write their own survey. Restoring a workspace backup
+    // replays every user's stored answers through this endpoint, so a
+    // `data.import` manager must be able to write other users' rows as well;
+    // otherwise the documented export/import round-trip fails partway through.
+    if (
+      userId !== access.userId &&
+      !access.evaluator.can('data.import', 'manage', access.rootScopeId)
+    ) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'self.qol', level: 'write' });
+    }
     await db.saveQolSurveyResponse(userId, req.body);
     res.json({ success: true });
   } catch (error) {
@@ -1149,6 +3096,8 @@ app.put('/api/qol/:userId', async (req: Request, res: Response) => {
 // Filters routes
 app.get('/api/filters', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const filters = await db.getFilters();
     res.json(filters);
   } catch (error) {
@@ -1159,6 +3108,8 @@ app.get('/api/filters', async (req: Request, res: Response) => {
 
 app.put('/api/filters', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     await db.saveFilters(req.body);
     res.json({ success: true });
   } catch (error) {
@@ -1169,6 +3120,8 @@ app.put('/api/filters', async (req: Request, res: Response) => {
 
 app.delete('/api/filters', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     await db.clearFilters();
     res.status(204).send();
   } catch (error) {
@@ -1180,7 +3133,11 @@ app.delete('/api/filters', async (req: Request, res: Response) => {
 // Fertilization Board routes
 app.get('/api/fertilization-board', async (req: Request, res: Response) => {
   try {
-    const state = await db.getFertilizationBoardState();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'boards.fertilization', req, res);
+    if (!scopeId) return;
+    const state = await db.getFertilizationBoardState(scopeId);
     res.json(state);
   } catch (error: unknown) {
     console.error('Error fetching fertilization board state:', error);
@@ -1191,7 +3148,12 @@ app.get('/api/fertilization-board', async (req: Request, res: Response) => {
 
 app.put('/api/fertilization-board', async (req: Request, res: Response) => {
   try {
-    await db.updateFertilizationBoardState(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(access, 'boards.fertilization', 'write', req, res, 'Invalid scope for board state');
+    if (!scopeId) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    await db.updateFertilizationBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error updating fertilization board state:', error);
@@ -1203,7 +3165,11 @@ app.put('/api/fertilization-board', async (req: Request, res: Response) => {
 // Dream Board routes
 app.get('/api/dream-board', async (req: Request, res: Response) => {
   try {
-    const state = await db.getDreamBoardState();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'boards.dream', req, res);
+    if (!scopeId) return;
+    const state = await db.getDreamBoardState(scopeId);
     res.json(state);
   } catch (error: unknown) {
     console.error('Error fetching dream board state:', error);
@@ -1214,7 +3180,12 @@ app.get('/api/dream-board', async (req: Request, res: Response) => {
 
 app.put('/api/dream-board', async (req: Request, res: Response) => {
   try {
-    await db.updateDreamBoardState(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(access, 'boards.dream', 'write', req, res, 'Invalid scope for board state');
+    if (!scopeId) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    await db.updateDreamBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error updating dream board state:', error);
@@ -1226,7 +3197,11 @@ app.put('/api/dream-board', async (req: Request, res: Response) => {
 // Salary Board routes
 app.get('/api/salary-board', async (req: Request, res: Response) => {
   try {
-    const state = await db.getSalaryBoardState();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'salary', req, res);
+    if (!scopeId) return;
+    const state = await db.getSalaryBoardState(scopeId);
     res.json(state);
   } catch (error: unknown) {
     console.error('Error fetching salary board state:', error);
@@ -1237,7 +3212,12 @@ app.get('/api/salary-board', async (req: Request, res: Response) => {
 
 app.put('/api/salary-board', async (req: Request, res: Response) => {
   try {
-    await db.updateSalaryBoardState(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(access, 'salary', 'write', req, res, 'Invalid scope for board state');
+    if (!scopeId) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    await db.updateSalaryBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error updating salary board state:', error);
@@ -1294,7 +3274,11 @@ app.get('/api/board-snapshots', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid boardType' });
   }
   try {
-    const data = await db.listBoardSnapshots(parsed.data);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'boards.snapshots', req, res);
+    if (!scopeId) return;
+    const data = await db.listBoardSnapshots(parsed.data, scopeId);
     res.json({ data });
   } catch (error: unknown) {
     console.error('Error listing board snapshots:', error);
@@ -1312,9 +3296,33 @@ app.post('/api/board-snapshots/import', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Snapshot boardType mismatch' });
   }
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const snapshots = parsed.data.snapshots as unknown as BoardSnapshot[];
+    const requested = requestedScope(req);
+    // Import replaces every snapshot for a board type in each touched scope, so
+    // authorize every scope actually present, not just the first snapshot. An
+    // explicit `?scope` pins the whole import to that single scope. Normalize the
+    // legacy 'root' sentinel and reject role nodes so an import cannot recreate
+    // stranded 'root' rows after the admin migration.
+    const resolvedScopes = (snapshots.length > 0 ? snapshots : [null]).map((snapshot) =>
+      resolveWritableScope(
+        access,
+        requested ?? (snapshot?.scopeCircleId ?? access.rootScopeId),
+      ),
+    );
+    if (resolvedScopes.some((scopeId) => !scopeId)) {
+      return res.status(400).json({ error: 'Invalid scope in snapshot import' });
+    }
+    const scopeIds = new Set<string>(resolvedScopes as string[]);
+    for (const scopeId of scopeIds) {
+      if (!access.evaluator.can('boards.snapshots', 'manage', scopeId)) {
+        return res.status(403).json({ error: 'Forbidden', resource: 'boards.snapshots', level: 'manage', scopeId });
+      }
+    }
     await db.importBoardSnapshots(
       parsed.data.boardType,
-      parsed.data.snapshots as unknown as BoardSnapshot[],
+      snapshots.map((snapshot, index) => ({ ...snapshot, scopeCircleId: resolvedScopes[index] as string })),
     );
     res.json({ success: true });
   } catch (error: unknown) {
@@ -1333,8 +3341,20 @@ app.post('/api/board-snapshots', async (req: Request, res: Response) => {
     return res.status(413).json({ error: 'Board snapshot payload too large' });
   }
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'boards.snapshots',
+      'write',
+      req,
+      res,
+      'Invalid scope for board snapshot',
+    );
+    if (!scopeId) return;
     const summary = await db.createBoardSnapshot({
       boardType: parsed.data.boardType,
+      scopeCircleId: scopeId,
       title: parsed.data.title,
       createdBy: parsed.data.createdBy ?? null,
       createdByLabel: parsed.data.createdByLabel ?? null,
@@ -1352,8 +3372,13 @@ app.post('/api/board-snapshots', async (req: Request, res: Response) => {
 
 app.get('/api/board-snapshots/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const snapshot = await db.getBoardSnapshot(req.params.id);
     if (!snapshot) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
+    if (!access.evaluator.can('boards.snapshots', 'read', snapshot.scopeCircleId ?? access.rootScopeId)) {
       return res.status(404).json({ error: 'Board snapshot not found' });
     }
     res.json(snapshot);
@@ -1370,6 +3395,13 @@ app.patch('/api/board-snapshots/:id', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid snapshot title' });
   }
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const snapshot = await db.getBoardSnapshot(req.params.id);
+    if (!snapshot) return res.status(404).json({ error: 'Board snapshot not found' });
+    if (!access.evaluator.can('boards.snapshots', 'write', snapshot.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
     await db.renameBoardSnapshot(req.params.id, parsed.data.title);
     res.json({ success: true });
   } catch (error: unknown) {
@@ -1384,6 +3416,13 @@ app.patch('/api/board-snapshots/:id', async (req: Request, res: Response) => {
 
 app.delete('/api/board-snapshots/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const snapshot = await db.getBoardSnapshot(req.params.id);
+    if (!snapshot) return res.status(404).json({ error: 'Board snapshot not found' });
+    if (!access.evaluator.can('boards.snapshots', 'manage', snapshot.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(404).json({ error: 'Board snapshot not found' });
+    }
     await db.deleteBoardSnapshot(req.params.id);
     res.status(204).send();
   } catch (error: unknown) {
@@ -1397,9 +3436,13 @@ app.delete('/api/board-snapshots/:id', async (req: Request, res: Response) => {
 });
 
 // Sprint ceremony routes
-app.get('/api/sprint-state', async (_req: Request, res: Response) => {
+app.get('/api/sprint-state', async (req: Request, res: Response) => {
   try {
-    const state = await db.getSprintState();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res);
+    if (!scopeId) return;
+    const state = await db.getSprintState(scopeId);
     res.json(state);
   } catch (error: unknown) {
     console.error('Error fetching sprint state:', error);
@@ -1454,6 +3497,10 @@ const sprintStateBodySchema = z
 
 app.put('/api/sprint-state', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(access, 'sprints', 'manage', req, res, 'Invalid scope for sprint state');
+    if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const force = body.force === true;
     const baseUpdatedAt = typeof body.baseUpdatedAt === 'string' ? body.baseUpdatedAt : undefined;
@@ -1469,7 +3516,7 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
     const incoming = parsed.data as unknown as SprintStateEntity;
 
     await withSprintStateLock(async () => {
-      const current = await db.getSprintState();
+      const current = await db.getSprintState(scopeId);
       if (current && !force) {
         if (current.updatedAt && baseUpdatedAt !== current.updatedAt) {
           res.status(409).json({ error: 'Sprint state changed since it was loaded' });
@@ -1526,7 +3573,7 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
         }
       }
 
-      await db.updateSprintState(incoming);
+      await db.updateSprintState({ ...incoming, scopeCircleId: scopeId }, scopeId);
       res.json({ success: true });
     });
   } catch (error: unknown) {
@@ -1538,8 +3585,19 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
 
 app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'sprints',
+      'manage',
+      req,
+      res,
+      'Invalid scope for sprint close',
+    );
+    if (!scopeId) return;
     await withSprintStateLock(async () => {
-      const state: SprintStateEntity = (await db.getSprintState()) ?? createEmptySprintState();
+      const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
       const { sprintId, outcomes = {} } = req.body as {
         sprintId?: string;
         outcomes?: Record<string, 'done' | 'carried' | 'backlog' | 'dropped'>;
@@ -1553,7 +3611,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
         res.status(409).json({ error: 'Only an active sprint can be closed' });
         return;
       }
-      const entities = (await db.getTasks()).data;
+      const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
       const tasks = toSprintTasks(entities);
       const appSettings = await db.getAppSettings();
       const timeZone = appSettings?.timezone ?? 'Europe/Zurich';
@@ -1586,7 +3644,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
           if (entity) broadcastTaskToYjs({ ...entity, sprintTarget: update.sprintTarget });
         }
       }
-      await db.updateSprintState(next);
+      await db.updateSprintState({ ...next, scopeCircleId: scopeId }, scopeId);
       res.json(next);
     });
   } catch (error: unknown) {
@@ -1598,13 +3656,20 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
 
 app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { sprintId } = req.params;
     const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
     if (!userId) {
       res.status(400).json({ error: 'userId is required' });
       return;
     }
-    const state = await db.getSprintState();
+    if (userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'self.qol', level: 'read' });
+    }
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res);
+    if (!scopeId) return;
+    const state = await db.getSprintState(scopeId);
     if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
       res.status(404).json({ error: 'Sprint not found' });
       return;
@@ -1625,11 +3690,11 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
 
 app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const { sprintId } = req.params;
-    const { userId, answers } = req.body as { userId?: string; answers?: unknown };
-    const resolvedUserId = typeof userId === 'string' ? userId : '';
+    const { answers } = req.body as { answers?: unknown };
     const valid =
-      Boolean(resolvedUserId) &&
       Array.isArray(answers) &&
       answers.length === WHO5_QUESTIONS.length &&
       answers.every((value) => Number.isInteger(value) && value >= 0 && value <= 5);
@@ -1637,12 +3702,14 @@ app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) 
       res.status(400).json({ error: 'A userId and five integer answers between 0 and 5 are required' });
       return;
     }
-    const state = await db.getSprintState();
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res, req.body as Record<string, unknown>);
+    if (!scopeId) return;
+    const state = await db.getSprintState(scopeId);
     if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
       res.status(404).json({ error: 'Sprint not found' });
       return;
     }
-    await db.submitSprintWellbeing(sprintId, resolvedUserId, answers as number[]);
+    await db.submitSprintWellbeing(sprintId, access.userId, answers as number[]);
     const stored = await db.getSprintWellbeing(sprintId);
     res.json({
       answered: true,
@@ -1657,8 +3724,19 @@ app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) 
 
 app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'sprints',
+      'manage',
+      req,
+      res,
+      'Invalid scope for sprint start',
+    );
+    if (!scopeId) return;
     await withSprintStateLock(async () => {
-      const state: SprintStateEntity = (await db.getSprintState()) ?? createEmptySprintState();
+      const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
       const { sprintId, taskIds } = req.body as { sprintId?: string; taskIds?: string[] };
       const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
       if (!sprint) {
@@ -1673,7 +3751,11 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
         res.status(409).json({ error: 'Another sprint is already active' });
         return;
       }
-      const entities = (await db.getTasks()).data;
+      // Load only this circle's tasks. Using the whole workspace list here made
+      // the sprintTarget reconciliation below clear the flag on tasks that belong
+      // to another circle's active sprint, and let request taskIds from other
+      // scopes leak into the scope snapshot.
+      const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
       const tasks = toSprintTasks(entities);
       const sprintTasksById = new Map(tasks.map((task) => [task.id, task]));
       const candidateIds = (taskIds ?? sprint.scope.map((item) => item.taskId)).filter(
@@ -1709,7 +3791,7 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
           if (entity) broadcastTaskToYjs({ ...entity, sprintTarget: update.sprintTarget });
         }
       }
-      await db.updateSprintState(next);
+      await db.updateSprintState({ ...next, scopeCircleId: scopeId }, scopeId);
       res.json(next);
     });
   } catch (error: unknown) {
@@ -1722,8 +3804,9 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
 // Circles routes (EasyCIRCLE)
 app.get('/api/circles', async (req: Request, res: Response) => {
   try {
-    const circles = await db.getCircles();
-    res.json(circles);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    res.json(visibleCircles(access));
   } catch (error: unknown) {
     console.error('Error fetching circles:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -1733,7 +3816,24 @@ app.get('/api/circles', async (req: Request, res: Response) => {
 
 app.post('/api/circles', async (req: Request, res: Response) => {
   try {
-    const circle = await db.createCircle(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId : access.rootScopeId;
+    // Mirror the PATCH validation: a role node may be covered by an
+    // includeDescendants manage grant on its parent, but it is not a valid
+    // structural parent. Creating under it would produce a circle the list
+    // routes exclude and that the scope helpers walk past.
+    const parent = access.circles.find((circle) => circle.id === parentId);
+    if (!parent || parent.nodeType === 'role') {
+      return res.status(400).json({ error: 'Invalid destination parent' });
+    }
+    if (!access.evaluator.can('circles', 'manage', parentId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'circles', level: 'manage', scopeId: parentId });
+    }
+    // Persist the scope we authorized against. Passing the raw body through
+    // would store `parentId: null` when it was absent, creating a parentless
+    // circle (a second workspace root) outside the root's subtree.
+    const circle = await db.createCircle({ ...req.body, parentId });
     res.status(201).json(circle);
   } catch (error: unknown) {
     console.error('Error creating circle:', error);
@@ -1744,12 +3844,17 @@ app.post('/api/circles', async (req: Request, res: Response) => {
 
 app.get('/api/circles/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const circle = await db.getCircleById(req.params.id);
-    if (!circle) {
+    const visible = circle ? visibleCircles(access).find((entry) => entry.id === circle.id) : undefined;
+    if (!circle || !visible) {
       return res.status(404).json({ error: 'Circle not found' });
     }
-    res.json(circle);
-  } catch (error: unknown) {
+    // Return the visibility-filtered view (a stub for an unreadable ancestor) so
+    // a direct fetch cannot bypass the list filter and leak its content.
+    res.json(visible);
+  } catch (error) {
     console.error('Error fetching circle:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to fetch circle', details: message });
@@ -1758,10 +3863,90 @@ app.get('/api/circles/:id', async (req: Request, res: Response) => {
 
 app.patch('/api/circles/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const existing = await db.getCircleById(req.params.id);
+    if (!existing || !access.evaluator.can('circles', 'manage', existing.id)) {
+      return res.status(404).json({ error: 'Circle not found' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let hierarchyChanged = false;
+    // Reparenting authorizes the source circle above, but the move also writes
+    // into a different scope. Require manage on the destination too, reject role
+    // nodes as parents and reject cycles before persisting.
+    if (Object.prototype.hasOwnProperty.call(body, 'parentId')) {
+      const nextParentId = typeof body.parentId === 'string' && body.parentId ? body.parentId : null;
+      if (nextParentId !== (existing.parentId ?? null)) {
+        hierarchyChanged = true;
+        if (nextParentId && nextParentId === existing.id) {
+          return res.status(400).json({ error: 'A circle cannot be its own parent' });
+        }
+        if (nextParentId) {
+          const parent = access.circles.find((circle) => circle.id === nextParentId);
+          if (!parent || parent.nodeType === 'role') {
+            return res.status(400).json({ error: 'Invalid destination parent' });
+          }
+          if (!access.evaluator.can('circles', 'manage', nextParentId)) {
+            return res.status(403).json({ error: 'Forbidden', resource: 'circles', level: 'manage', scopeId: nextParentId });
+          }
+          const byId = new Map(access.circles.map((circle) => [circle.id, circle]));
+          let current: CircleEntity | undefined = parent;
+          const seen = new Set<string>();
+          while (current && !seen.has(current.id)) {
+            if (current.id === existing.id) {
+              return res.status(400).json({ error: 'A circle cannot be moved under its own descendant' });
+            }
+            seen.add(current.id);
+            current = current.parentId ? byId.get(current.parentId) : undefined;
+          }
+        } else if (!access.evaluator.can('circles', 'manage', access.rootScopeId)) {
+          return res.status(403).json({ error: 'Forbidden', resource: 'circles', level: 'manage', scopeId: access.rootScopeId });
+        }
+      }
+    }
+    // Changing the parent or nodeType can move the workspace root that
+    // `resolveRootScopeId` picks. The import route rejects that exact hazard
+    // because every root grant and root-scoped row would then point at the old
+    // id. This path needs the same guard: a circles:manage holder must not be
+    // able to reparent (or retype) the organization root and orphan every
+    // grant, locking all accounts out of the access model.
+    if (
+      Object.prototype.hasOwnProperty.call(body, 'parentId') ||
+      typeof body.nodeType === 'string'
+    ) {
+      const currentCircles = await db.getCircles();
+      const prospective = currentCircles.map((circle) =>
+        circle.id === existing.id
+          ? {
+              ...circle,
+              ...(Object.prototype.hasOwnProperty.call(body, 'parentId')
+                ? { parentId: typeof body.parentId === 'string' && body.parentId ? body.parentId : null }
+                : {}),
+              ...(typeof body.nodeType === 'string' ? { nodeType: body.nodeType } : {}),
+            }
+          : circle,
+      );
+      const { changed, nextRootScopeId: resolvedRootScopeId } = workspaceRootChange(
+        currentCircles,
+        prospective,
+        access.rootScopeId,
+      );
+      if (changed) {
+        return res.status(409).json({
+          error: 'Changing the circle hierarchy would change the workspace root and orphan access grants',
+          currentRootScopeId: access.rootScopeId,
+          nextRootScopeId: resolvedRootScopeId,
+        });
+      }
+    }
     const circle = await db.updateCircle(req.params.id, req.body);
     if (!circle) {
       return res.status(404).json({ error: 'Circle not found' });
     }
+    // A reparent moves a whole subtree between scopes, changing which rooms a
+    // user's includeDescendants grants cover. Drop the access-state cache and
+    // close live WebSockets so an already-open per-scope room is re-authorized.
+    if (hierarchyChanged) closeAccessConnections();
     res.json(circle);
   } catch (error: unknown) {
     console.error('Error updating circle:', error);
@@ -1772,7 +3957,26 @@ app.patch('/api/circles/:id', async (req: Request, res: Response) => {
 
 app.delete('/api/circles/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const existing = await db.getCircleById(req.params.id);
+    if (!existing || !access.evaluator.can('circles', 'manage', existing.id)) {
+      return res.status(404).json({ error: 'Circle not found' });
+    }
+    // Deleting the workspace root would cascade the whole hierarchy and leave
+    // `resolveRootScopeId`/the startup bootstrap to create a new root, orphaning
+    // every root-scoped grant — the same lockout the PATCH and import guards
+    // prevent. Require an explicit root transfer first.
+    if (existing.id === access.rootScopeId) {
+      return res.status(409).json({
+        error: 'Cannot delete the workspace root circle; transfer the root first',
+      });
+    }
     await db.deleteCircle(req.params.id);
+    // Removing a circle drops a subtree from every includeDescendants grant.
+    // Invalidate cached access and close live rooms so subscribers of the
+    // deleted scope stop receiving its data.
+    closeAccessConnections();
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error deleting circle:', error);
@@ -1781,9 +3985,59 @@ app.delete('/api/circles/:id', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/migrate-legacy-scopes', async (req: Request, res: Response) => {
+  try {
+    // Heavyweight data migration: require a workspace-level manage permission.
+    // The server does NOT run this at boot, so this endpoint is the only way to
+    // rewrite pre-upgrade `'root'` rows and must be triggered explicitly.
+    const access = await requireAccess(req, res, 'access', 'manage');
+    if (!access) return;
+    await db.migrateLegacyScopes(access.rootScopeId);
+    const stranded = await db.findStrandedLegacyScopes(access.rootScopeId);
+    if (stranded.length > 0) {
+      // A scoped board/sprint write happened before the migration, so the
+      // legacy 'root' row can no longer be renamed without discarding data. Do
+      // not report a clean success: tell the operator exactly what to reconcile.
+      return res.status(409).json({
+        error: 'Legacy "root" rows are shadowed by a real-root row and need manual reconciliation',
+        conflicts: stranded,
+      });
+    }
+    res.status(204).end();
+  } catch (error) {
+    console.error('Error migrating legacy scopes:', error);
+    res.status(500).json({ error: 'Failed to migrate legacy scopes' });
+  }
+});
+
+app.get('/api/structure', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    // The circle hierarchy is only as visible as the circles it describes.
+    // Returning the raw scopeParents leaked every scope id and parent link to
+    // any authenticated user, bypassing the per-circle read filter that
+    // /api/access/me applies.
+    const { circles, scopeParents } = visibleStructure(access);
+    res.json({
+      rootScopeId: access.rootScopeId,
+      scopeParents,
+      circles,
+    });
+  } catch (error) {
+    console.error('Error fetching structure:', error);
+    res.status(500).json({ error: 'Failed to fetch structure' });
+  }
+});
+
 app.post('/api/circles/clear', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.clear', 'manage');
+    if (!access) return;
     await db.clearAllCircles();
+    // Wiping the hierarchy removes every scope from every includeDescendants
+    // grant; close live rooms so nobody keeps receiving a deleted scope's data.
+    closeAccessConnections();
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error clearing circles:', error);
@@ -1794,11 +4048,39 @@ app.post('/api/circles/clear', async (req: Request, res: Response) => {
 
 app.post('/api/circles/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
-    const circles = req.body;
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
+    const circles = req.body as CircleEntity[];
     if (!Array.isArray(circles)) {
       return res.status(400).json({ error: 'Expected an array of circles' });
     }
+    // Import upserts circles, so a foreign backup/sample that introduces a
+    // smaller organization root would move `resolveRootScopeId` off the current
+    // root. Every root grant and root-scoped row would then point at the old id
+    // and the workspace would be locked out of its own access model. Reject the
+    // import rather than silently changing the root; the operator must reconcile
+    // the hierarchy deliberately.
+    const currentCircles = await db.getCircles();
+    const prospective = new Map(currentCircles.map((circle) => [circle.id, circle]));
+    for (const circle of circles) {
+      if (circle && typeof circle.id === 'string') prospective.set(circle.id, circle);
+    }
+    const { changed, nextRootScopeId } = workspaceRootChange(
+      currentCircles,
+      [...prospective.values()],
+      access.rootScopeId,
+    );
+    if (changed) {
+      return res.status(409).json({
+        error: 'Import would change the workspace root and orphan access grants',
+        currentRootScopeId: access.rootScopeId,
+        nextRootScopeId,
+      });
+    }
     await db.importCircles(circles);
+    // Import can replace the whole hierarchy, so cached access and any open
+    // per-scope rooms may now cover scopes the user can no longer read.
+    closeAccessConnections();
     res.json({ ok: true });
   } catch (error: unknown) {
     console.error('Failed to import circles:', error);
@@ -1810,8 +4092,13 @@ app.post('/api/circles/import', express.json({ limit: '10mb' }), async (req: Req
 // Frameworks routes
 app.get('/api/frameworks', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const frameworkType = req.query.frameworkType as string | undefined;
-    const frameworks = await db.getFrameworks(frameworkType);
+    const scopeIds = allowedScopeIds(access, 'frameworks', 'read', requestedScope(req));
+    if (!scopeIds) return res.status(403).json({ error: 'Forbidden', resource: 'frameworks', level: 'read' });
+    if (scopeIds.length === 0) return res.json([]);
+    const frameworks = await db.getFrameworks(frameworkType, scopeIds);
     res.json(frameworks);
   } catch (error: unknown) {
     console.error('Error fetching frameworks:', error);
@@ -1822,7 +4109,18 @@ app.get('/api/frameworks', async (req: Request, res: Response) => {
 
 app.post('/api/frameworks', async (req: Request, res: Response) => {
   try {
-    const framework = await db.createFramework(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'frameworks',
+      'write',
+      req,
+      res,
+      'Invalid scope: a role node cannot own a framework',
+    );
+    if (!scopeId) return;
+    const framework = await db.createFramework({ ...req.body, scopeCircleId: scopeId });
     res.status(201).json(framework);
   } catch (error: unknown) {
     console.error('Error creating framework:', error);
@@ -1833,8 +4131,10 @@ app.post('/api/frameworks', async (req: Request, res: Response) => {
 
 app.get('/api/frameworks/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const framework = await db.getFrameworkById(req.params.id);
-    if (!framework) {
+    if (!framework || !access.evaluator.can('frameworks', 'read', framework.scopeCircleId ?? access.rootScopeId)) {
       return res.status(404).json({ error: 'Framework not found' });
     }
     res.json(framework);
@@ -1847,7 +4147,19 @@ app.get('/api/frameworks/:id', async (req: Request, res: Response) => {
 
 app.patch('/api/frameworks/:id', async (req: Request, res: Response) => {
   try {
-    const framework = await db.updateFramework(req.params.id, req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const existing = await db.getFrameworkById(req.params.id);
+    if (!existing || !access.evaluator.can('frameworks', 'write', existing.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(404).json({ error: 'Framework not found' });
+    }
+    const framework = await db.updateFramework(req.params.id, {
+      ...req.body,
+      // The scope is part of the authorization boundary, not a free field. Pin
+      // it to the existing scope that was just authorized so a caller cannot
+      // move the framework into a circle they do not control.
+      scopeCircleId: existing.scopeCircleId ?? access.rootScopeId,
+    });
     if (!framework) {
       return res.status(404).json({ error: 'Framework not found' });
     }
@@ -1861,6 +4173,12 @@ app.patch('/api/frameworks/:id', async (req: Request, res: Response) => {
 
 app.delete('/api/frameworks/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const existing = await db.getFrameworkById(req.params.id);
+    if (!existing || !access.evaluator.can('frameworks', 'manage', existing.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(404).json({ error: 'Framework not found' });
+    }
     await db.deleteFramework(req.params.id);
     res.status(204).send();
   } catch (error: unknown) {
@@ -1872,11 +4190,13 @@ app.delete('/api/frameworks/:id', async (req: Request, res: Response) => {
 
 app.post('/api/frameworks/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     const frameworks = req.body;
     if (!Array.isArray(frameworks)) {
       return res.status(400).json({ error: 'Expected an array of frameworks' });
     }
-    await db.importFrameworks(frameworks);
+    await db.importFrameworks(frameworks.map((framework) => ({ ...framework, scopeCircleId: framework.scopeCircleId ?? access.rootScopeId })));
     res.json({ ok: true });
   } catch (error: unknown) {
     console.error('Failed to import frameworks:', error);
@@ -1888,11 +4208,17 @@ app.post('/api/frameworks/import', express.json({ limit: '10mb' }), async (req: 
 // Votes routes
 app.get('/api/votes', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeIds = allowedScopeIds(access, 'votes', 'read', requestedScope(req));
+    if (!scopeIds) return res.status(403).json({ error: 'Forbidden', resource: 'votes', level: 'read' });
     const opts: { linkedTaskId?: string; ownerId?: string; kind?: VoteKind } = {};
     if (req.query.linkedTaskId) opts.linkedTaskId = req.query.linkedTaskId as string;
     if (req.query.ownerId) opts.ownerId = req.query.ownerId as string;
     if (req.query.kind) opts.kind = req.query.kind as VoteKind;
-    const votes = await db.getVotes(opts);
+    const votes = scopeIds.length === 0
+      ? []
+      : await db.getVotes({ ...opts, scopeCircleIds: scopeIds });
     res.json(votes);
   } catch (error: unknown) {
     console.error('Error fetching votes:', error);
@@ -1903,6 +4229,18 @@ app.get('/api/votes', async (req: Request, res: Response) => {
 
 app.post('/api/votes', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'votes',
+      'write',
+      req,
+      res,
+      'Invalid scope: a role node cannot own a vote',
+    );
+    if (!scopeId) return;
+    req.body.scopeCircleId = scopeId;
     const createConfig: Record<string, unknown> | null =
       req.body?.config && typeof req.body.config === 'object'
         ? (req.body.config as Record<string, unknown>)
@@ -1996,7 +4334,13 @@ app.get('/api/votes/:idOrSlug', async (req: Request, res: Response) => {
 
 app.put('/api/votes/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const existing = await db.getVoteById(req.params.id);
+    const voteScope = existing?.scopeCircleId ?? access.rootScopeId;
+    if (!existing || !access.evaluator.can('votes', 'write', voteScope)) {
+      return res.status(404).json({ error: 'Vote not found' });
+    }
     // `updateVote` shallow-merges `config`, so a partial update inherits the
     // stored scheduling block and proposal list. Resolve them once: the
     // "mode is SCHEDULING" check and the "open transition" check below must
@@ -2252,7 +4596,12 @@ app.put('/api/votes/:id', async (req: Request, res: Response) => {
         });
       }
     }
-    let vote = await db.updateVote(req.params.id, req.body);
+    let vote = await db.updateVote(req.params.id, {
+      ...req.body,
+      // Only the existing scope was authorized; never persist a caller-supplied
+      // scopeCircleId that could move the vote into another circle.
+      scopeCircleId: voteScope,
+    });
     if (!vote) {
       return res.status(404).json({ error: 'Vote not found' });
     }
@@ -2295,8 +4644,10 @@ app.put('/api/votes/:id', async (req: Request, res: Response) => {
 
 app.post('/api/votes/:id/finalize', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const vote = await db.getVoteById(req.params.id);
-    if (!vote) {
+    if (!vote || !access.evaluator.can('votes', 'manage', vote.scopeCircleId ?? access.rootScopeId)) {
       return res.status(404).json({ error: 'Vote not found' });
     }
     if (vote.config.kind !== 'decision') {
@@ -2424,8 +4775,14 @@ app.post('/api/votes/:id/finalize', async (req: Request, res: Response) => {
 
 app.delete('/api/votes/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const vote = await db.getVoteById(req.params.id);
+    if (!vote || !access.evaluator.can('votes', 'manage', vote.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(404).json({ error: 'Vote not found' });
+    }
     await db.deleteVote(req.params.id);
-    teardownVoteLiveState(req.params.id);
+    teardownVoteLiveState(vote);
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error deleting vote:', error);
@@ -2436,8 +4793,10 @@ app.delete('/api/votes/:id', async (req: Request, res: Response) => {
 
 app.post('/api/votes/:id/reset', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const existing = await db.getVoteById(req.params.id);
-    if (!existing) {
+    if (!existing || !access.evaluator.can('votes', 'manage', existing.scopeCircleId ?? access.rootScopeId)) {
       res.status(404).json({ error: 'Vote not found' });
       return;
     }
@@ -2456,7 +4815,7 @@ app.post('/api/votes/:id/reset', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Vote not found' });
       return;
     }
-    teardownVoteLiveState(reset.id);
+    teardownVoteLiveState(reset);
     if (reset.config.mode === 'POKER_PLANNING') {
       broadcastVoteToYjs(reset);
     }
@@ -2512,8 +4871,10 @@ function broadcastVoteToYjs(vote: VoteEntity): void {
   // client can react to it. The scrub uses this, not the client-visible vote.
   trackPokerValueVisibility(vote);
   try {
-    const doc = getYDoc(YJS_ROOM) as Y.Doc;
-    doc.getMap('voteProposals').set(vote.id, vote);
+    for (const room of voteRooms(vote)) {
+      const doc = getYDoc(room) as Y.Doc;
+      doc.getMap('voteProposals').set(vote.id, vote);
+    }
   } catch {
     // Yjs doc may not exist yet — safe to skip
   }
@@ -2574,9 +4935,10 @@ function clearedPokerRound(
  * and poker next-round all tear the same live state down; keeping the list in
  * one place stops a store added later from surviving one of those paths.
  */
-function teardownVoteLiveState(voteId: string): void {
+function teardownVoteLiveState(vote: VoteLiveTarget): void {
+  const voteId = vote.id;
   pokerHiddenConfigByVote.delete(voteId);
-  clearVoteFromYjs(voteId);
+  clearVoteFromYjs(vote);
   clearVoteDrafts(voteId);
   clearVotePresence(voteId);
   clearPokerReady(voteId);
@@ -3519,6 +5881,8 @@ app.get('/api/votes/:idOrSlug/ranking-results', async (req: Request, res: Respon
 
 app.post('/api/vote-ranking-submissions/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     // The restore client sends `{ items, replaceVoteIds }` so a backup replaces
     // the covered votes' ballots instead of merging; a bare array is still
     // accepted for compatibility and is treated as a plain upsert.
@@ -4011,7 +6375,7 @@ app.post('/api/votes/:idOrSlug/responses/batch', async (req: Request, res: Respo
     );
 
     if (result.removedIds.length > 0) {
-      broadcastVoteResponsesRemovedFromYjs(result.removedIds);
+      broadcastVoteResponsesRemovedFromYjs(vote, result.removedIds);
     }
     broadcastVoteResponsesToYjs(vote, result.responses);
     // The client refreshes the aggregate matrix after a successful submit and
@@ -4097,7 +6461,7 @@ app.post('/api/votes/:idOrSlug/responses/budget', async (req: Request, res: Resp
       return res.status(409).json({ error: 'This ballot is locked' });
     }
     if (result.removedIds.length > 0) {
-      broadcastVoteResponsesRemovedFromYjs(result.removedIds);
+      broadcastVoteResponsesRemovedFromYjs(vote, result.removedIds);
     }
     broadcastVoteResponsesToYjs(vote, result.responses);
     res.status(204).end();
@@ -4211,7 +6575,7 @@ app.patch('/api/votes/:idOrSlug/scheduling-cell', express.json(), async (req: Re
     if (req.body?.value === null || req.body?.value === undefined) {
       if (!existing) return res.status(204).end();
       const removedIds = await db.deleteVoteResponse(vote.id, voterToken, proposalId);
-      broadcastVoteResponsesRemovedFromYjs(removedIds);
+      broadcastVoteResponsesRemovedFromYjs(vote, removedIds);
       return res.status(204).end();
     }
 
@@ -4259,7 +6623,7 @@ app.delete('/api/votes/:idOrSlug/scheduling-participants/:participantId', async 
 
     const removedIds = await db.deleteVoteResponsesForVoter(vote.id, target.voterToken);
     if (removedIds.length > 0) {
-      broadcastVoteResponsesRemovedFromYjs(removedIds);
+      broadcastVoteResponsesRemovedFromYjs(vote, removedIds);
     }
     res.status(204).end();
   } catch (error: unknown) {
@@ -4317,7 +6681,7 @@ app.delete('/api/votes/:idOrSlug/responses', async (req: Request, res: Response)
         row.proposalId,
         row.loopId,
       );
-      broadcastVoteResponsesRemovedFromYjs(deletedResponseIds);
+      broadcastVoteResponsesRemovedFromYjs(vote, deletedResponseIds);
       return res.status(204).send();
     }
     if (typeof voterToken !== 'string') {
@@ -4355,7 +6719,7 @@ app.delete('/api/votes/:idOrSlug/responses', async (req: Request, res: Response)
       deletedProposalId,
       deletedLoopId,
     );
-    broadcastVoteResponsesRemovedFromYjs(deletedResponseIds);
+    broadcastVoteResponsesRemovedFromYjs(vote, deletedResponseIds);
     // Only a withdrawal that actually removed a row proves this caller owned a
     // response. A no-op delete with an arbitrary token must not reach the poker
     // state: `handlePokerResponseChange` would otherwise disarm a reveal for a
@@ -4445,7 +6809,7 @@ app.post('/api/votes/:idOrSlug/drafts', async (req: Request, res: Response) => {
         : undefined,
       publisherId: typeof publisherId === 'string' ? publisherId : undefined,
     });
-    broadcastVoteDraftRevision(vote.id);
+    broadcastVoteDraftRevision(vote);
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error publishing vote draft:', error);
@@ -4473,7 +6837,7 @@ app.delete('/api/votes/:idOrSlug/drafts', async (req: Request, res: Response) =>
       voteParticipantKey(vote.id, voterToken),
       typeof publisherId === 'string' ? publisherId : undefined,
     );
-    if (removed) broadcastVoteDraftRevision(vote.id);
+    if (removed) broadcastVoteDraftRevision(vote);
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error deleting vote draft:', error);
@@ -4548,7 +6912,7 @@ app.post('/api/votes/:idOrSlug/presence', async (req: Request, res: Response) =>
       participantKey: voteParticipantKey(vote.id, voterToken),
       displayName,
     });
-    broadcastVotePresenceRevision(vote.id);
+    broadcastVotePresenceRevision(vote);
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error publishing vote presence:', error);
@@ -4863,7 +7227,7 @@ app.post('/api/votes/:idOrSlug/poker/next-round', async (req: Request, res: Resp
 
     // The reset removed every response: the next round's participant set is
     // empty, not the set resolved above, so the teardown must invalidate it.
-    teardownVoteLiveState(vote.id);
+    teardownVoteLiveState(vote);
     broadcastVoteToYjs(updated);
     res.json(await computePokerState(updated, voterToken));
   } catch (error: unknown) {
@@ -5013,6 +7377,8 @@ app.put('/api/votes/loops/:loopId', async (req: Request, res: Response) => {
 
 app.post('/api/vote-loops/import', async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     const items: VoteLoop[] = req.body;
     await db.importVoteLoops(items);
     res.status(204).send();
@@ -5025,6 +7391,8 @@ app.post('/api/vote-loops/import', async (req: Request, res: Response) => {
 
 app.post('/api/vote-responses/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     const items: VoteResponseEntity[] = req.body;
     await db.importVoteResponses(items);
     res.status(204).send();
@@ -5037,6 +7405,8 @@ app.post('/api/vote-responses/import', express.json({ limit: '10mb' }), async (r
 
 app.post('/api/vote-moderators/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     const items: VoteModerator[] = req.body;
     await db.importVoteModerators(items);
     res.status(204).send();
@@ -5050,7 +7420,19 @@ app.post('/api/vote-moderators/import', express.json({ limit: '10mb' }), async (
 // Vote moderators
 app.get('/api/votes/:id/moderators', async (req: Request, res: Response) => {
   try {
-    const moderators = await db.getVoteModerators(req.params.id);
+    // Moderator rows carry the moderation capability token, and that token
+    // alone satisfies `canModerateVote` for close/reveal/draft operations.
+    // Require manage on the vote's scope (the same level the POST handler uses
+    // to mint a link); a plain `votes:read` holder must never be able to
+    // harvest a working moderation credential.
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const vote = await findVoteByIdOrSlug(req.params.id);
+    if (!vote) return res.status(404).json({ error: 'Vote not found' });
+    if (!access.evaluator.can('votes', 'manage', vote.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'votes', level: 'manage' });
+    }
+    const moderators = await db.getVoteModerators(vote.id);
     res.json(moderators);
   } catch (error: unknown) {
     console.error('Error fetching vote moderators:', error);
@@ -5061,8 +7443,15 @@ app.get('/api/votes/:id/moderators', async (req: Request, res: Response) => {
 
 app.post('/api/votes/:id/moderators', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const vote = await findVoteByIdOrSlug(req.params.id);
     if (!vote) return res.status(404).json({ error: 'Vote not found' });
+    // Minting a moderation link is privileged; require manage rights on the
+    // vote's scope so an anonymous caller cannot create a token for a vote.
+    if (!access.evaluator.can('votes', 'manage', vote.scopeCircleId ?? access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'votes', level: 'manage' });
+    }
     const body = (req.body ?? {}) as {
       displayName?: unknown;
       email?: unknown;
@@ -5137,6 +7526,8 @@ app.get('/api/votes/moderate/:token', async (req: Request, res: Response) => {
 // Vote import
 app.post('/api/votes/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireAccess(req, res, 'data.import', 'manage');
+    if (!access) return;
     const items = req.body;
     if (!Array.isArray(items)) {
       return res.status(400).json({ error: 'Expected an array of votes' });
@@ -5234,8 +7625,13 @@ app.get('/api/votes/:slug/qr.png', async (req: Request, res: Response) => {
 // Reminders routes
 app.get('/api/reminders', async (req: Request, res: Response) => {
   try {
-    const userId = req.query.user_id as string | undefined;
-    const reminders = await db.listReminders(userId);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const requested = req.query.user_id as string | undefined;
+    if (requested && requested !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'self.reminders', level: 'read' });
+    }
+    const reminders = await db.listReminders(requested ?? access.userId);
     res.json(reminders);
   } catch (error: unknown) {
     console.error('Error fetching reminders:', error);
@@ -5246,7 +7642,9 @@ app.get('/api/reminders', async (req: Request, res: Response) => {
 
 app.post('/api/reminders', async (req: Request, res: Response) => {
   try {
-    const reminder = await db.createReminder(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const reminder = await db.createReminder({ ...req.body, userId: access.userId });
     res.status(201).json(reminder);
   } catch (error: unknown) {
     console.error('Error creating reminder:', error);
@@ -5257,8 +7655,13 @@ app.post('/api/reminders', async (req: Request, res: Response) => {
 
 app.get('/api/reminders/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const reminder = await db.getReminderById(req.params.id);
     if (!reminder) {
+      return res.status(404).json({ error: 'Reminder not found' });
+    }
+    if (reminder.userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
       return res.status(404).json({ error: 'Reminder not found' });
     }
     res.json(reminder);
@@ -5271,8 +7674,17 @@ app.get('/api/reminders/:id', async (req: Request, res: Response) => {
 
 app.patch('/api/reminders/:id', async (req: Request, res: Response) => {
   try {
-    const reminder = await db.updateReminder(req.params.id, req.body);
-    res.json(reminder);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const reminder = await db.getReminderById(req.params.id);
+    if (!reminder) {
+      return res.status(404).json({ error: 'Reminder not found' });
+    }
+    if (reminder.userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.status(404).json({ error: 'Reminder not found' });
+    }
+    const updated = await db.updateReminder(req.params.id, req.body);
+    res.json(updated);
   } catch (error: unknown) {
     console.error('Error updating reminder:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -5282,6 +7694,15 @@ app.patch('/api/reminders/:id', async (req: Request, res: Response) => {
 
 app.delete('/api/reminders/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const reminder = await db.getReminderById(req.params.id);
+    if (!reminder) {
+      return res.status(404).json({ error: 'Reminder not found' });
+    }
+    if (reminder.userId !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.status(404).json({ error: 'Reminder not found' });
+    }
     await db.deleteReminder(req.params.id);
     res.status(204).send();
   } catch (error: unknown) {
@@ -5293,7 +7714,12 @@ app.delete('/api/reminders/:id', async (req: Request, res: Response) => {
 
 app.delete('/api/reminders/task/:taskId', async (req: Request, res: Response) => {
   try {
-    await db.deleteRemindersByTaskId(req.params.taskId);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    // Scope to the caller's own reminders: a task is shared across users, so an
+    // unscoped delete would let one caller wipe everyone's reminders for it.
+    const scopeToUser = access.evaluator.can('users', 'manage', access.rootScopeId) ? undefined : access.userId;
+    await db.deleteRemindersByTaskId(req.params.taskId, scopeToUser);
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error deleting reminders by task ID:', error);
@@ -5304,7 +7730,9 @@ app.delete('/api/reminders/task/:taskId', async (req: Request, res: Response) =>
 
 app.post('/api/reminders/clear', async (req: Request, res: Response) => {
   try {
-    await db.clearAllReminders();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    await db.clearAllReminders(access.userId);
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error clearing reminders:', error);
@@ -5315,11 +7743,17 @@ app.post('/api/reminders/clear', async (req: Request, res: Response) => {
 
 app.post('/api/reminders/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
     const reminders = req.body;
     if (!Array.isArray(reminders)) {
       return res.status(400).json({ error: 'Expected an array of reminders' });
     }
-    await db.importReminders(reminders);
+    // Force ownership to the caller; an import must not write another user's
+    // reminders (or reassign an existing reminder away from its owner).
+    await db.importReminders(
+      (reminders as Array<Partial<ReminderEntity>>).map((reminder) => ({ ...reminder, userId: access.userId }) as ReminderEntity),
+    );
     res.json({ ok: true });
   } catch (error: unknown) {
     console.error('Failed to import reminders:', error);
@@ -5331,9 +7765,14 @@ app.post('/api/reminders/import', express.json({ limit: '10mb' }), async (req: R
 // Pomodoro session routes
 app.get('/api/pomodoro-sessions', async (req: Request, res: Response) => {
   try {
-    const userId = req.query.userId as string | undefined;
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const requested = req.query.userId as string | undefined;
+    if (requested && requested !== access.userId && !access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'self.pomodoro', level: 'read' });
+    }
     const since = req.query.since ? Number(req.query.since) : undefined;
-    const sessions = await db.listPomodoroSessions(userId, since);
+    const sessions = await db.listPomodoroSessions(requested ?? access.userId, since);
     res.json({ data: sessions });
   } catch (error: unknown) {
     console.error('Error fetching pomodoro sessions:', error);
@@ -5344,7 +7783,12 @@ app.get('/api/pomodoro-sessions', async (req: Request, res: Response) => {
 
 app.post('/api/pomodoro-sessions', async (req: Request, res: Response) => {
   try {
-    const session = await db.createPomodoroSession(req.body);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    // Force ownership to the caller. A supplied `id` may belong to another user;
+    // the id-keyed upsert only updates rows already owned by the caller, so this
+    // cannot reassign (take over) someone else's session.
+    const session = await db.createPomodoroSession({ ...req.body, userId: access.userId });
     res.status(201).json(session);
   } catch (error: unknown) {
     console.error('Error creating pomodoro session:', error);
@@ -5355,8 +7799,20 @@ app.post('/api/pomodoro-sessions', async (req: Request, res: Response) => {
 
 app.post('/api/pomodoro-sessions/import', express.json({ limit: '10mb' }), async (req: Request, res: Response) => {
   try {
-    const sessions: PomodoroSession[] = req.body;
-    await db.importPomodoroSessions(sessions);
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const sessions = req.body;
+    if (!Array.isArray(sessions)) {
+      return res.status(400).json({ error: 'Expected an array of pomodoro sessions' });
+    }
+    // Force ownership to the caller: an import must not write (or reassign)
+    // another user's focus sessions. The export path only ever includes the
+    // caller's sessions, so a restore stays consistent.
+    await db.importPomodoroSessions(
+      (sessions as Array<Partial<PomodoroSession>>).map(
+        (session) => ({ ...session, userId: access.userId }) as PomodoroSession,
+      ),
+    );
     res.status(204).send();
   } catch (error: unknown) {
     console.error('Error importing pomodoro sessions:', error);
@@ -5367,6 +7823,20 @@ app.post('/api/pomodoro-sessions/import', express.json({ limit: '10mb' }), async
 
 app.delete('/api/pomodoro-sessions/:id', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    // A non-manager may only delete their own sessions. Delete scoped to
+    // (id, userId) in one statement instead of loading the caller's entire focus
+    // history just to find one id; the affected-row count doubles as the
+    // ownership check and avoids a full scan that grows without bound.
+    if (!access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      const deleted = await db.deletePomodoroSession(req.params.id, access.userId);
+      if (!deleted) {
+        return res.status(403).json({ error: 'Forbidden', resource: 'self.pomodoro', level: 'write' });
+      }
+      res.status(204).send();
+      return;
+    }
     await db.deletePomodoroSession(req.params.id);
     res.status(204).send();
   } catch (error: unknown) {
@@ -5378,7 +7848,15 @@ app.delete('/api/pomodoro-sessions/:id', async (req: Request, res: Response) => 
 
 app.post('/api/pomodoro-sessions/clear', async (req: Request, res: Response) => {
   try {
-    await db.clearAllPomodoroSessions();
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    // Only a user manager may wipe every user's sessions; everyone else clears
+    // just their own focus history.
+    if (access.evaluator.can('users', 'manage', access.rootScopeId)) {
+      await db.clearAllPomodoroSessions();
+    } else {
+      await db.deletePomodoroSessionsByUser(access.userId);
+    }
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('Error clearing pomodoro sessions:', error);
@@ -5389,6 +7867,14 @@ app.post('/api/pomodoro-sessions/clear', async (req: Request, res: Response) => 
 
 app.delete('/api/pomodoro-sessions/user/:userId', async (req: Request, res: Response) => {
   try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    if (
+      req.params.userId !== access.userId &&
+      !access.evaluator.can('users', 'manage', access.rootScopeId)
+    ) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'users', level: 'manage' });
+    }
     await db.deletePomodoroSessionsByUser(req.params.userId);
     res.status(204).send();
   } catch (error: unknown) {
@@ -5495,10 +7981,89 @@ async function closeWsServer(wss: WebSocketServer): Promise<void> {
   });
 }
 
+/**
+ * Reject a WebSocket upgrade whose Origin is present and is neither the public
+ * origin nor an explicitly allowed CORS origin. WebSocket upgrades authenticate
+ * from the session cookie and would otherwise be reachable from a sibling origin
+ * that still receives SameSite=Lax cookies (cross-site WebSocket hijacking).
+ * Non-browser clients send no Origin header and are allowed.
+ *
+ * The origin test itself is shared with the REST CSRF middleware via
+ * `isTrustedOrigin` so the two paths cannot accept different origins.
+ */
+function isAllowedUpgradeOrigin(request: IncomingMessage): boolean {
+  const origin = request.headers.origin;
+  if (!origin) return true;
+  return isTrustedOrigin(origin, {
+    host: request.headers.host,
+    forwardedHost: request.headers['x-forwarded-host'],
+    forwardedProto: request.headers['x-forwarded-proto'],
+    encrypted: Boolean((request.socket as { encrypted?: boolean }).encrypted),
+  });
+}
+
 // Initialize database and start server
 async function startServer() {
   try {
+    // Fail closed before touching the database: a production misconfiguration
+    // must not silently serve the unauthenticated dev identity path.
+    assertAuthConfiguration();
     await initializeDb();
+    // Serialize the root check-and-create across replicas. Without a lock every
+    // replica in a rolling deploy can see no organization root and create one;
+    // the smallest-id pick plus best-effort cleanup is not atomic, so a failed
+    // cleanup can leave a duplicate root. A DB advisory lock makes the whole
+    // bootstrap critical section single-writer across replicas.
+    const root = await db.withBootstrapLock(async (): Promise<CircleEntity> => {
+      const initialCircles = await db.getCircles();
+      // Pick the organization root deterministically (smallest id). Selecting by
+      // the smallest id makes every instance, REST and the client
+      // (`resolveRootScopeId`) converge on the same room namespace.
+      const existingRootId = pickOrganizationRootId(initialCircles);
+      const existing = existingRootId
+        ? initialCircles.find((circle) => circle.id === existingRootId)
+        : undefined;
+      if (existing) return existing;
+
+      const createdRoot = await db.createCircle({
+        name: 'Organization',
+        parentId: null,
+        nodeType: 'organization',
+        color: null,
+        size: 1,
+        purpose: null,
+        missions: null,
+        authorityScope: null,
+        order: 0,
+        assignments: [],
+      });
+      const afterCreate = await db.getCircles();
+      const createdId = pickOrganizationRootId(afterCreate);
+      const chosen =
+        (createdId ? afterCreate.find((circle) => circle.id === createdId) : undefined) ??
+        createdRoot;
+      if (chosen.id !== createdRoot.id) {
+        // A smaller organization root already existed (for example left by an
+        // earlier interrupted startup). Remove the duplicate this process just
+        // created: it has no children or grants yet. Under the bootstrap lock
+        // this is leftover cleanup, not a live race.
+        try {
+          await db.deleteCircle(createdRoot.id);
+        } catch (cleanupError) {
+          console.warn('Failed to remove duplicate organization root:', cleanupError);
+        }
+      }
+      return chosen;
+    });
+    const rootScopeId = root.id;
+    // The legacy-scope backfill is intentionally NOT run at startup: it rewrote
+    // legacy rows across ten tables in one transaction and blocked server
+    // readiness on large or locked tables. Operators can still trigger it on
+    // demand through the manager-only POST /api/migrate-legacy-scopes endpoint.
+    // We deliberately do not migrate at boot, but serving an upgraded workspace
+    // with un-migrated rows silently hides root-scoped boards/sprint state, so
+    // the pending/stranded checks run after `listen` (below) and make the
+    // migration loud without gating readiness on a full scan of large tables.
     // A poker reveal deadline persists on the vote, but its timer and readiness
     // set do not, so re-arm any armed round before serving traffic.
     await recoverPokerReveals();
@@ -5516,10 +8081,9 @@ async function startServer() {
     } catch (error: unknown) {
       console.error('Failed to load poker blind-reveal state:', error);
     }
-    purgeLegacyVoteLiveMapsFromYjs();
-    // Redact withdrawal tokens written by clients that predate this change (a
-    // stale bundle keeps publishing raw tokens into the shared room).
-    scrubLegacyVoteResponseTokensFromYjs();
+    // Vote rooms are created on demand per circle (and per public slug), so the
+    // legacy live-map purge and token scrub are attached to each room when it is
+    // first opened (see ensureVoteRoomSanitizers in the WebSocket handler).
     // Ephemeral live stores prune on write, but a vote nobody writes to or
     // moderates again would keep its expired drafts/presence for the life of the
     // process. Sweep on a timer so the TTL holds even then.
@@ -5528,6 +8092,15 @@ async function startServer() {
       sweepExpiredVotePresence();
       sweepExpiredPokerReady();
       sweepPokerParticipantCache();
+      sweepIdleCollabDocs();
+      void db
+        .deleteExpiredSessions(new Date().toISOString())
+        .catch((error: unknown) => {
+          // The timer callback runs detached from any request, and the process
+          // has no global unhandledRejection guard, so a transient DB error here
+          // would otherwise terminate the server. Log and retry next tick.
+          console.error('Failed to prune expired sessions:', error);
+        });
     }, 5 * 60 * 1000);
     startSprintScheduler(db, broadcastTaskToYjs);
 
@@ -5548,26 +8121,243 @@ async function startServer() {
     });
     httpServer = server;
 
+    // Build the large-table scope indexes after listening. A CONCURRENTLY build
+    // does not block writes, but on a large historical table it can outlast the
+    // orchestrator's startup grace; running it in the background keeps readiness
+    // independent of the index build. Unique board indexes (needed by ON CONFLICT)
+    // are already built in initialize().
+    //
+    // The legacy-scope probe is chained after the index build: on an upgraded
+    // database it scans the same large tables, and running it before `listen`
+    // (or before the indexes exist) blocked readiness on a full scan. It is
+    // diagnostic only, so it must never fail startup.
+    void (async () => {
+      try {
+        await db.ensureScopeIndexes?.();
+      } catch (error: unknown) {
+        console.error('Failed to build large-table scope indexes in background:', error);
+      }
+      try {
+        if (await db.hasPendingLegacyScopes(rootScopeId)) {
+          console.warn(
+            '[migration] Legacy "root"-scoped rows are still present. Run POST /api/migrate-legacy-scopes before using scoped boards/sprints; a write before migration can leave historical rows stranded under the legacy scope.',
+          );
+        }
+        const stranded = await db.findStrandedLegacyScopes(rootScopeId);
+        if (stranded.length > 0) {
+          console.warn(
+            `[migration] Legacy "root" rows for ${stranded.join(', ')} are shadowed by a real-root row and were preserved for rollback. Reconcile them manually; they are not served to clients.`,
+          );
+        }
+        // A pre-RBAC workspace could have several top-level circles (rendered
+        // under a virtual root). Bootstrap picks/creates one organization root
+        // and the default root grant covers only its subtree, so any other
+        // parentless circle and its data fall outside every root grant. Make
+        // that loud instead of silently hiding the data.
+        const allCircles = await db.getCircles();
+        const siblingRoots = allCircles.filter(
+          (circle) => !circle.parentId && circle.id !== rootScopeId && circle.nodeType !== 'role',
+        );
+        if (siblingRoots.length > 0) {
+          console.warn(
+            `[migration] ${siblingRoots.length} top-level circle(s) sit outside the workspace root (${siblingRoots
+              .map((circle) => circle.id)
+              .join(', ')}). Root grants do not cover them; reparent them under ${rootScopeId} or seed explicit grants before relying on scoped access.`,
+          );
+        }
+      } catch (error) {
+        console.error('Failed to check for pending legacy scopes:', error);
+      }
+    })();
+
     // Attach WebSocket server
     const wss = new WebSocketServer({ noServer: true });
     wsServer = wss;
 
-    server.on('upgrade', (request, socket, head) => {
-      // You can handle authentication here if needed
-      const handleAuth = (ws: unknown) => {
-        wss.emit('connection', ws, request);
+    server.on('upgrade', async (request, socket, head) => {
+      const rawDocName = request.url?.slice(1).split('?')[0] || 'default-doc';
+      const docName = rawDocName.startsWith('ws/') ? rawDocName.slice(3) : rawDocName;
+      const parsed = parseRoomName(docName);
+      // Mirror the REST CSRF origin guard (OIDC cookie sessions only) so a
+      // sibling origin that still receives SameSite=Lax cookies cannot open an
+      // authenticated WebSocket. Auth-disabled/dev mode has no cookie to steal.
+      if (authMode() === 'oidc' && !isAllowedUpgradeOrigin(request)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const req = request as typeof request & {
+        p3foCanWrite?: boolean;
+        p3foAllowAwareness?: boolean;
+        p3foRoomScopeId?: string;
+        p3foRootScopeId?: string;
       };
-      wss.handleUpgrade(request, socket, head, handleAuth);
+      if (!parsed) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (parsed.kind === 'public-vote') {
+        // Public vote rooms are intentionally unauthenticated and read-only.
+        req.p3foCanWrite = false;
+        wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, request));
+        return;
+      }
+      try {
+        const auth = await resolveAuthFromCookieHeader(db, request.headers.cookie);
+        if (!auth) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const state = await loadAccessStateCached(auth.userId);
+        if (parsed.kind === 'presence') {
+          // The presence room carries no resource data maps and no row content,
+          // only awareness. Circle rich-text fragments now live in the circle's
+          // own `:circles` room so they are authorized on that circle. Any member
+          // that can see the scope may join; it stays read-only unless they can
+          // write circle content. App settings and the CLEAR_ALL control channel
+          // live in their own root rooms (see below), so a circle editor can no
+          // longer inject a global command here.
+          // The legacy `p3fo-room` grace path resolves to the literal scope
+          // `root`; map it to the workspace's real root id when that differs so
+          // pre-split clients are not rejected during a rolling deploy.
+          const scopeId = normalizeScopeSentinel(parsed.scopeId, state.rootScopeId);
+          if (!state.evaluator.can('circles', 'read', scopeId)) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          // Presence is awareness-only: the room carries no resource maps, so
+          // any scope reader may publish presence even without `circles:write`.
+          // Coupling awareness to circle-content editing silently broke live
+          // cursors/tracking for Members, Managers and Viewers (who only have
+          // `circles:read`). Rich text now lives in the circle's `:circles`
+          // room, so this grants no content write.
+          req.p3foCanWrite = state.evaluator.can('circles', 'write', scopeId);
+          req.p3foAllowAwareness = true;
+          wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, request));
+          return;
+        }
+
+        // Per-resource room: authorise this connection on that resource only.
+        const meta = parsed.meta;
+        const resource = meta.resource as AccessResource;
+        // A pre-migration row still lives in the literal `p3fo-root:<resource>`
+        // room, but no grant targets the sentinel. Authorize it as the real root
+        // scope (matching the presence branch) so root viewers do not loop on a
+        // 403 reconnect while legacy data is still served.
+        const legacyRootScope = normalizeScopeSentinel(parsed.scopeId, state.rootScopeId);
+        const permissionScope = meta.scope === 'root' ? state.rootScopeId : legacyRootScope;
+        // Workspace config and the global control channel are readable by every
+        // signed-in user so all clients receive settings and CLEAR_ALL; their
+        // writes are gated separately below.
+        const readLevel = meta.readLevel ?? 'read';
+        if (!meta.readAuthenticated && !state.evaluator.can(resource, readLevel, permissionScope)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const writeGate = meta.write ?? { resource: meta.resource, level: 'write' as AccessLevel };
+        req.p3foCanWrite = state.evaluator.can(
+          writeGate.resource as AccessResource,
+          writeGate.level as AccessLevel,
+          permissionScope,
+        );
+        // Carried to the connection handler so it can attach the row-scope
+        // sanitizer: incoming Yjs updates are not per-row authorized, so a
+        // writable member could otherwise relabel a row with another scope.
+        req.p3foRoomScopeId = legacyRootScope;
+        req.p3foRootScopeId = state.rootScopeId;
+        wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, request));
+      } catch (error) {
+        console.error('WebSocket auth failed:', error);
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+      }
     });
 
     wss.on('connection', (ws, req) => {
-      // The browser connects to <origin>/ws/<room>; a dev proxy may strip the
-      // /ws prefix before forwarding. Normalize both to the bare room name so
-      // the doc that clients share is also the doc server-side broadcasts use
-      // (see YJS_ROOM). Without this, production writes landed in
-      // "ws/p3fo-room" while getYDoc(YJS_ROOM) wrote to "p3fo-room".
       const rawDocName = req.url?.slice(1).split('?')[0] || 'default-doc';
       const docName = rawDocName.startsWith('ws/') ? rawDocName.slice(3) : rawDocName;
+      const parsed = parseRoomName(docName);
+      const wsAuth = req as typeof req & {
+        p3foCanWrite?: boolean;
+        p3foAllowAwareness?: boolean;
+      };
+      const canWrite = wsAuth.p3foCanWrite !== false;
+      const allowAwareness = wsAuth.p3foAllowAwareness === true;
+      if (!canWrite) {
+        const originalEmit = ws.emit.bind(ws);
+        ws.emit = ((event: string | symbol, ...args: unknown[]) => {
+          if (event === 'message') {
+            const raw = args[0];
+            // `setupWSConnection` sets `ws.binaryType = 'arraybuffer'` after this
+            // override is installed, so binary frames arrive as an ArrayBuffer
+            // (not a Uint8Array). Normalize every binary payload before
+            // inspecting it, otherwise the `instanceof Uint8Array` check is
+            // always false and the read-only gate silently forwards updates.
+            let data: Uint8Array | null = null;
+            if (raw instanceof Uint8Array) {
+              data = raw;
+            } else if (raw instanceof ArrayBuffer) {
+              data = new Uint8Array(raw);
+            } else if (ArrayBuffer.isView(raw)) {
+              data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+            }
+            // Allow sync step 1 ([0,0], a read request that asks the server for
+            // the current document state). Block everything else that can
+            // mutate shared state: sync step 2 and sync updates ([0,1]/[0,2])
+            // carry Yjs updates, and awareness messages ([1,...]) write
+            // presence state. Presence rooms opt awareness back in
+            // (`p3foAllowAwareness`): the room carries no resource maps, so a
+            // scope reader may publish awareness without a content write.
+            if (data && data.length >= 2) {
+              if (data[0] === 0 && data[1] !== 0) return false;
+              if (data[0] === 1 && !allowAwareness) return false;
+            }
+          }
+          return originalEmit(event, ...args);
+        }) as typeof ws.emit;
+      }
+
+      // Vote rooms (circle-scoped and public) keep the blind-reveal and
+      // legacy-token scrubs. Attach them before the client's first sync so the
+      // very first update is already redacted.
+      if (parsed?.kind === 'public-vote') {
+        ensureVoteRoomSanitizers(docName);
+      } else if (parsed?.kind === 'resource' && parsed.meta.resource === 'votes') {
+        ensureVoteRoomSanitizers(docName);
+      } else if (parsed?.kind === 'resource' && parsed.resource === 'userSettings') {
+        ensureUserSettingsSanitizer(docName);
+      }
+
+      // Reject rows whose own scope does not match this room, so a writable
+      // member cannot fan another scope's data out through this room.
+      if (parsed?.kind === 'resource') {
+        const roomReq = req as typeof req & {
+          p3foRoomScopeId?: string;
+          p3foRootScopeId?: string;
+        };
+        if (roomReq.p3foRoomScopeId && roomReq.p3foRootScopeId) {
+          ensureRoomScopeSanitizer(
+            docName,
+            roomReq.p3foRoomScopeId,
+            roomReq.p3foRootScopeId,
+            parsed.resource,
+          );
+          // Vote-derived maps carry only a vote id, so their scope has to be
+          // resolved against the persisted vote rather than read off the row.
+          if (parsed.resource === 'votes') {
+            ensureVoteSubMapScopeSanitizer(
+              docName,
+              roomReq.p3foRoomScopeId,
+              roomReq.p3foRootScopeId,
+            );
+          }
+        }
+      }
+
       setupWSConnection(ws, req, { docName });
     });
 

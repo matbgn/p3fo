@@ -5,6 +5,8 @@
  * reused by the HTTP server's auto-close scheduler.
  */
 
+import { zonedTimeToUtc } from './zoned-time.js';
+
 export type SprintStatus = 'draft' | 'active' | 'closed';
 export type SprintOutcome = 'done' | 'carried' | 'backlog' | 'dropped';
 export type SprintAutoClosePolicy = 'preselected' | 'storyboard' | 'carry-all' | 'backlog-all';
@@ -203,6 +205,7 @@ export interface SprintEntity {
 }
 
 export interface SprintStateEntity {
+  scopeCircleId?: string | null;
   activeSprintId: string | null;
   draftSprintId: string | null;
   sprints: SprintEntity[];
@@ -292,8 +295,8 @@ export function sprintNameFor(startDate: string, endDate: string): string {
   return `Sprint ${startDate} → ${endDate}`;
 }
 
-export function createEmptySprintState(): SprintStateEntity {
-  return { activeSprintId: null, draftSprintId: null, sprints: [] };
+export function createEmptySprintState(scopeCircleId?: string | null): SprintStateEntity {
+  return { scopeCircleId: scopeCircleId ?? null, activeSprintId: null, draftSprintId: null, sprints: [] };
 }
 
 export function createEmptyMetrics(): SprintMetrics {
@@ -694,45 +697,7 @@ export function resolveAutoCloseDueAt(
 }
 
 /** Resolve a wall-clock time in an IANA zone to an epoch. */
-export function zonedTimeToUtc(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-  timeZone: string,
-): number {
-  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
-  try {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      hour12: false,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    const parts = formatter.formatToParts(new Date(utcGuess));
-    const values: Record<string, number> = {};
-    parts.forEach((part) => {
-      if (part.type !== 'literal') values[part.type] = Number(part.value);
-    });
-    const asUtc = Date.UTC(
-      values.year,
-      values.month - 1,
-      values.day,
-      values.hour === 24 ? 0 : values.hour,
-      values.minute,
-      values.second,
-    );
-    return utcGuess - (asUtc - utcGuess);
-  } catch {
-    return utcGuess;
-  }
-}
+export { zonedTimeToUtc } from './zoned-time.js';
 
 export function sortByStoryboard<T extends { taskId: string; points: number }>(
   items: T[],

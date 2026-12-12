@@ -2,7 +2,7 @@ import React from 'react';
 import { useMatch, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAllTasks } from '@/hooks/useAllTasks';
-import { useTasks } from '@/hooks/useTasks';
+import { useTasks, getAllTasksSnapshot } from '@/hooks/useTasks';
 import { Button } from '@/components/ui/button';
 import { parseOccurrenceId } from '@/lib/recurrence/engine';
 import { TASK_DEEP_LINK_PATH } from '@/lib/task-link';
@@ -44,12 +44,15 @@ export const DeepLinkTaskOpener: React.FC = () => {
 const DeepLinkTaskHandler: React.FC<{ taskId: string }> = ({ taskId }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { tasks, isFullList } = useAllTasks({ includeRecurring: true });
+  const { tasks, isFullList } = useAllTasks({ includeRecurring: true, allScopes: true });
   // `useAllTasks` can expose the full workspace, but the editor's mutations write
   // through the module store, which is a user-filtered subset when a Kanban user
   // filter is active. Resolve the writable set too so a link to a task outside
-  // that subset does not open an editor whose saves silently do nothing.
-  const { tasks: writableTasks, materializeRecurringOccurrence } = useTasks({ includeRecurring: true });
+  // that subset does not open an editor whose saves silently do nothing. The
+  // module store is the full readable set (not active-subtree filtered), so a
+  // link into another scope is still resolvable.
+  const { materializeRecurringOccurrence } = useTasks({ includeRecurring: true });
+  const writableTasks = getAllTasksSnapshot();
   const [missing, setMissing] = React.useState(false);
   const materializeAttemptedRef = React.useRef<string | null>(null);
 

@@ -1,6 +1,11 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from './persistence-types';
+import Cookies from 'js-cookie';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate } from './persistence-types';
 import type { SprintStateEntity, SprintOutcome } from './sprint-types';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import { DEFAULT_TASKS_INITIALIZED_KEY } from '@/hooks/useTasks';
+import { getActiveScopeId } from './scope-state';
+import { isPublicVoteRoute } from './public-vote-route';
+import { probeAuthSession, redirectToLoginIfOidc } from './auth/login-redirect';
 
 let authRedirectPending = false;
 function handleAuthRedirect() {
@@ -12,24 +17,65 @@ function handleAuthRedirect() {
 export class HttpApiPersistence implements PersistenceAdapter {
   readonly mode = 'http' as const;
   private baseUrl: string;
+  private authPromise: Promise<void> | null = null;
+  private csrfToken: string | null = null;
 
   constructor(apiUrl: string) {
     this.baseUrl = apiUrl;
   }
 
+  private async ensureAuth(): Promise<void> {
+    if (!this.authPromise) {
+      this.authPromise = (async () => {
+        const userId = typeof window !== 'undefined' ? Cookies.get('p3fo_user_id') : undefined;
+        // Shared bootstrap with UserContext: fetch /api/auth/me, apply the same
+        // 401 → OIDC redirect and public-route guard, and pick up the CSRF token.
+        const probe = await probeAuthSession(this.baseUrl, userId);
+        if (probe.redirectedToLogin) {
+          throw new Error('Authentication required');
+        }
+        if (probe.ok) {
+          this.csrfToken = probe.csrfToken ?? null;
+        }
+      })();
+    }
+    return this.authPromise;
+  }
+
   private async makeRequest(endpoint: string, options: RequestInit = {}) {
     const url = `${this.baseUrl}${endpoint}`;
+    const method = (options.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      await this.ensureAuth();
+    }
+    const userId = typeof window !== 'undefined' ? Cookies.get('p3fo_user_id') : undefined;
     const response = await fetch(url, {
+      credentials: 'include',
+      // Spread caller options before `headers`: otherwise a caller-supplied
+      // `headers` (e.g. X-Voter-Token) replaces this merged object wholesale via
+      // the later `...options`, dropping Content-Type, the identity header and
+      // the CSRF token and breaking mutating requests (notably OIDC CSRF).
+      ...options,
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
+        ...(userId ? { 'X-P3FO-User-Id': userId } : {}),
+        ...(this.csrfToken ? { 'X-CSRF-Token': this.csrfToken } : {}),
         ...options.headers,
       },
-      ...options,
     });
 
     if (response.status === 401) {
-      handleAuthRedirect();
+      const data = await response.clone().json().catch(() => ({})) as { authMode?: string };
+      // Public vote/moderation links are anonymous capability routes. Never
+      // redirect them to the login flow: a background provider request must not
+      // take over the page. Callers handle the thrown 401 locally.
+      if (isPublicVoteRoute()) {
+        throw new Error(`HTTP error! status: 401`);
+      }
+      if (!redirectToLoginIfOidc(data, this.baseUrl)) {
+        handleAuthRedirect();
+      }
       throw new Error(`HTTP error! status: 401`);
     }
 
@@ -190,7 +236,24 @@ export class HttpApiPersistence implements PersistenceAdapter {
     });
   }
 
-  // QoL survey
+  // Person-level metrics
+  async getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult> {
+    const query = new URLSearchParams({
+      userId: params.userId,
+      year: String(params.year),
+      month: String(params.month),
+    });
+    if (params.monthsForward !== undefined) {
+      query.set('monthsForward', String(params.monthsForward));
+    }
+    // Send the client's reference instant so the server classifies the current
+    // month and projects against the user's clock, not its own timezone.
+    if (params.now !== undefined) {
+      query.set('now', String(params.now));
+    }
+    return this.makeRequest(`/api/metrics/individual?${query.toString()}`);
+  }
+
   // QoL survey
   async getQolSurveyResponse(userId: string): Promise<QolSurveyResponseEntity | null> {
     return this.makeRequest(`/api/qol/${userId}`);
@@ -205,6 +268,10 @@ export class HttpApiPersistence implements PersistenceAdapter {
 
   async getAllQolSurveyResponses(): Promise<Record<string, QolSurveyResponseEntity>> {
     return this.makeRequest('/api/qol/all');
+  }
+
+  async getQolSurveyAggregate(): Promise<QliAggregate | null> {
+    return this.makeRequest('/api/qol/aggregate');
   }
 
   // Filters
@@ -237,33 +304,33 @@ export class HttpApiPersistence implements PersistenceAdapter {
   }
 
   // Fertilization Board
-  async getFertilizationBoardState(): Promise<FertilizationBoardEntity | null> {
-    return this.makeRequest('/api/fertilization-board');
+  async getFertilizationBoardState(scopeCircleId = 'root'): Promise<FertilizationBoardEntity | null> {
+    return this.makeRequest(`/api/fertilization-board?scope=${encodeURIComponent(scopeCircleId)}`);
   }
 
-  async updateFertilizationBoardState(state: FertilizationBoardEntity): Promise<void> {
-    await this.makeRequest('/api/fertilization-board', {
+  async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
+    await this.makeRequest(`/api/fertilization-board?scope=${encodeURIComponent(scopeCircleId)}`, {
       method: 'PUT',
-      body: JSON.stringify(state),
+      body: JSON.stringify({ ...state, scopeCircleId }),
     });
   }
 
   // Dream Board
-  async getDreamBoardState(): Promise<DreamBoardEntity | null> {
-    return this.makeRequest('/api/dream-board');
+  async getDreamBoardState(scopeCircleId = 'root'): Promise<DreamBoardEntity | null> {
+    return this.makeRequest(`/api/dream-board?scope=${encodeURIComponent(scopeCircleId)}`);
   }
 
-  async updateDreamBoardState(state: DreamBoardEntity): Promise<void> {
-    await this.makeRequest('/api/dream-board', {
+  async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
+    await this.makeRequest(`/api/dream-board?scope=${encodeURIComponent(scopeCircleId)}`, {
       method: 'PUT',
-      body: JSON.stringify(state),
+      body: JSON.stringify({ ...state, scopeCircleId }),
     });
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
     const result = await this.makeRequest(
-      `/api/board-snapshots?boardType=${encodeURIComponent(boardType)}`,
+      `/api/board-snapshots?boardType=${encodeURIComponent(boardType)}&scope=${encodeURIComponent(scopeCircleId)}`,
     );
     return result?.data ?? [];
   }
@@ -303,20 +370,20 @@ export class HttpApiPersistence implements PersistenceAdapter {
   }
 
   // Salary Board
-  async getSalaryBoardState(): Promise<SalaryBoardEntity | null> {
-    return this.makeRequest('/api/salary-board');
+  async getSalaryBoardState(scopeCircleId = 'root'): Promise<SalaryBoardEntity | null> {
+    return this.makeRequest(`/api/salary-board?scope=${encodeURIComponent(scopeCircleId)}`);
   }
 
-  async updateSalaryBoardState(state: SalaryBoardEntity): Promise<void> {
-    await this.makeRequest('/api/salary-board', {
+  async updateSalaryBoardState(state: SalaryBoardEntity, scopeCircleId = 'root'): Promise<void> {
+    await this.makeRequest(`/api/salary-board?scope=${encodeURIComponent(scopeCircleId)}`, {
       method: 'PUT',
-      body: JSON.stringify(state),
+      body: JSON.stringify({ ...state, scopeCircleId }),
     });
   }
 
   // Sprint ceremony
-  async getSprintState(): Promise<SprintStateEntity | null> {
-    return this.makeRequest('/api/sprint-state');
+  async getSprintState(scopeCircleId = 'root'): Promise<SprintStateEntity | null> {
+    return this.makeRequest(`/api/sprint-state?scope=${encodeURIComponent(scopeCircleId)}`);
   }
 
   async updateSprintState(
@@ -326,7 +393,8 @@ export class HttpApiPersistence implements PersistenceAdapter {
     const body: Record<string, unknown> = { ...state };
     if (options.baseUpdatedAt) body.baseUpdatedAt = options.baseUpdatedAt;
     if (options.force) body.force = true;
-    await this.makeRequest('/api/sprint-state', {
+    const scopeCircleId = state.scopeCircleId ?? 'root';
+    await this.makeRequest(`/api/sprint-state?scope=${encodeURIComponent(scopeCircleId)}`, {
       method: 'PUT',
       body: JSON.stringify(body),
     });
@@ -336,10 +404,11 @@ export class HttpApiPersistence implements PersistenceAdapter {
     sprintId: string,
     outcomes: Record<string, SprintOutcome>,
     _timeZone?: string,
+    scopeCircleId = 'root',
   ): Promise<SprintStateEntity> {
     return this.makeRequest('/api/sprint-state/close', {
       method: 'POST',
-      body: JSON.stringify({ sprintId, outcomes }),
+      body: JSON.stringify({ sprintId, outcomes, scopeCircleId }),
     });
   }
 
@@ -347,24 +416,30 @@ export class HttpApiPersistence implements PersistenceAdapter {
     sprintId: string,
     taskIds?: string[],
     _timeZone?: string,
+    scopeCircleId = 'root',
   ): Promise<SprintStateEntity> {
     return this.makeRequest('/api/sprint-state/start', {
       method: 'POST',
-      body: JSON.stringify({ sprintId, taskIds }),
+      body: JSON.stringify({ sprintId, taskIds, scopeCircleId }),
     });
   }
 
   async getSprintWellbeing(sprintId: string, userId: string) {
+    const scopeId = getActiveScopeId();
     return this.makeRequest(
-      `/api/sprint-wellbeing/${encodeURIComponent(sprintId)}?userId=${encodeURIComponent(userId)}`,
+      `/api/sprint-wellbeing/${encodeURIComponent(sprintId)}?userId=${encodeURIComponent(userId)}&scope=${encodeURIComponent(scopeId)}`,
     );
   }
 
   async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]) {
-    return this.makeRequest(`/api/sprint-wellbeing/${encodeURIComponent(sprintId)}`, {
-      method: 'POST',
-      body: JSON.stringify({ userId, answers }),
-    });
+    const scopeId = getActiveScopeId();
+    return this.makeRequest(
+      `/api/sprint-wellbeing/${encodeURIComponent(sprintId)}?scope=${encodeURIComponent(scopeId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ userId, answers, scopeCircleId: scopeId }),
+      },
+    );
   }
 
   // Reminders
@@ -447,33 +522,57 @@ export class HttpApiPersistence implements PersistenceAdapter {
       }
     }
 
-    // 4. Broadcast Clear Command to other Yjs clients' shared documents (boards and circles)
-    // We import these dynamically to avoid circular dependencies if any, 
-    // or just assume standard import at top if possible.
-    // For now, let's assume we can import at module level.
-    // But since this is a class method, let's use the valid imports.
+    // 4. Broadcast the global clear command and clear this client's resource
+    // documents. The command lives in its own root room so only data.clear
+    // managers can publish it, and every signed-in client can receive it.
     try {
-      const { doc, yTasks, yUserSettings, yFertilizationState, yFertilizationCards, yFertilizationColumns, yDreamState, yDreamCards, yDreamColumns, yCircles, yFrameworks, ySystemState, yVoteProposals, yVoteLoops, yVoteResponses } = await import('./collaboration');
-      doc.transact(() => {
-        yTasks.clear();
-        yUserSettings.clear();
-        yFertilizationState.clear();
-        yFertilizationCards.clear();
-        yFertilizationColumns.clear();
-        yDreamState.clear();
-        yDreamCards.clear();
-        yDreamColumns.clear();
-        yCircles.clear();
-        yFrameworks.clear();
-        yVoteProposals.clear();
-        yVoteLoops.clear();
-        yVoteResponses.clear();
+      const { ySystemState, clearCollaborationDocuments, transactResource } = await import('./collaboration');
+      clearCollaborationDocuments();
+      transactResource('system', () => {
         ySystemState.set('command', { type: 'CLEAR_ALL', timestamp: Date.now() });
       });
-      console.log('Cleared Yjs shared documents and broadcasted CLEAR_ALL command');
+      console.log('Cleared Yjs resource documents and broadcasted CLEAR_ALL command');
     } catch (e) {
       console.error('Error clearing Yjs documents:', e);
     }
+  }
+
+  // Access control
+  async listAccessRoles(): Promise<AccessRoleEntity[]> {
+    return this.makeRequest('/api/access/roles');
+  }
+
+  async upsertAccessRole(role: AccessRoleEntity): Promise<AccessRoleEntity> {
+    return this.makeRequest('/api/access/roles', {
+      method: 'POST',
+      body: JSON.stringify(role),
+    });
+  }
+
+  async deleteAccessRole(roleId: string): Promise<void> {
+    await this.makeRequest(`/api/access/roles/${encodeURIComponent(roleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listAccessGrants(userId?: string): Promise<AccessGrantEntity[]> {
+    const endpoint = userId
+      ? `/api/access/grants?userId=${encodeURIComponent(userId)}`
+      : '/api/access/grants';
+    return this.makeRequest(endpoint);
+  }
+
+  async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
+    return this.makeRequest('/api/access/grants', {
+      method: 'POST',
+      body: JSON.stringify(grant),
+    });
+  }
+
+  async deleteAccessGrant(grantId: string): Promise<void> {
+    await this.makeRequest(`/api/access/grants/${encodeURIComponent(grantId)}`, {
+      method: 'DELETE',
+    });
   }
 
   // Circles
@@ -489,9 +588,12 @@ export class HttpApiPersistence implements PersistenceAdapter {
   }
 
   // Frameworks
-  async listFrameworks(frameworkType?: FrameworkType): Promise<FrameworkEntity[]> {
-    const endpoint = frameworkType ? `/api/frameworks?frameworkType=${encodeURIComponent(frameworkType)}` : '/api/frameworks';
-    return this.makeRequest(endpoint);
+  async listFrameworks(frameworkType?: FrameworkType, scopeCircleId?: string): Promise<FrameworkEntity[]> {
+    const params = new URLSearchParams();
+    if (frameworkType) params.set('frameworkType', frameworkType);
+    if (scopeCircleId) params.set('scope', scopeCircleId);
+    const query = params.toString();
+    return this.makeRequest(`/api/frameworks${query ? `?${query}` : ''}`);
   }
 
   async getFrameworkById(id: string): Promise<FrameworkEntity | null> {

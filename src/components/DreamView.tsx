@@ -4,6 +4,7 @@ import { DreamBoardEntity, DreamColumn, TimeFrame, DreamCard, CardGroup } from '
 import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
 import { useUserSettings } from '@/hooks/useUserSettings';
+import { useScope } from '@/hooks/useScope';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -52,7 +53,7 @@ import { useTasks } from '@/hooks/useTasks';
 import { useUsersContext } from '@/context/UsersContext';
 
 // Imports for collaboration
-import { doc, isCollaborationEnabled, initializeCollaboration, yDreamState, yDreamCards, yDreamColumns } from '@/lib/collaboration';
+import { isCollaborationEnabled, initializeCollaboration, transactResource, yDreamState, yDreamCards, yDreamColumns } from '@/lib/collaboration';
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 
 // Voting Constants
@@ -205,6 +206,7 @@ interface DreamViewProps {
 export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban, focusModeHeaderContent }) => {
   const { t } = useTranslation();
   const persistence = usePersistence();
+  const { scopeId } = useScope();
   const { userId: currentUserId, userSettings } = useUserSettings();
   const { users } = useUsersContext();
   const { createTask } = useTasks();
@@ -471,7 +473,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const syncBoardToYjs = useCallback((state: DreamBoardEntity) => {
     if (!isCollaborationEnabled()) return;
 
-    doc.transact(() => {
+    transactResource('dream', () => {
       // Sync State
       yDreamState.set('moderatorId', state.moderatorId);
       yDreamState.set('isSessionActive', state.isSessionActive);
@@ -519,7 +521,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const loadBoard = async () => {
       try {
         // ALWAYS try to load from local persistence first for immediate display (Offline-First)
-        const savedState = await persistence.getDreamBoardState();
+        const savedState = await persistence.getDreamBoardState(scopeId);
         if (savedState) {
           setBoardState(savedState);
         } else {
@@ -533,7 +535,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
             const newState = reconstructStateFromYjs();
             setBoardState(newState);
             // We should also update local persistence with latest cloud state
-            persistence.updateDreamBoardState(newState);
+            persistence.updateDreamBoardState(newState, scopeId);
           } else if (savedState) {
             // If Yjs is empty but we have local state, initialize Yjs from local
             syncBoardToYjs(savedState);
@@ -547,7 +549,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       }
     };
     loadBoard();
-  }, [persistence, reconstructStateFromYjs, syncBoardToYjs, isCollabActive]);
+  }, [persistence, reconstructStateFromYjs, syncBoardToYjs, isCollabActive, scopeId]);
 
   // Observer for Yjs updates
   useEffect(() => {
@@ -591,8 +593,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const saveBoard = useCallback(async (newState: DreamBoardEntity) => {
     setBoardState(newState);
     syncBoardToYjs(newState);
-    await persistence.updateDreamBoardState(newState);
-  }, [persistence, syncBoardToYjs]);
+    await persistence.updateDreamBoardState(newState, scopeId);
+  }, [persistence, syncBoardToYjs, scopeId]);
 
   const isModerator = boardState?.moderatorId === currentUserId || boardState?.moderatorId === null;
 
@@ -1450,6 +1452,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                 onOpenChange={setRestartDialogOpen}
                 boardType="dream"
                 currentBoard={boardState}
+                scopeCircleId={scopeId}
                 currentUserId={currentUserId}
                 currentUserLabel={currentUserLabel}
                 onRestart={handleRestartSession}

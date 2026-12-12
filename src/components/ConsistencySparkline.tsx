@@ -32,10 +32,11 @@ export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ widt
   const max = Math.min(100, dataMax + padding);
   const chartLeft = 3;
   const chartRight = width - 3;
-  // Same plotting footprint as the burndown: the line uses the left ~60% and
-  // the right side is reserved for the value, so both mini charts share one
-  // x-scale instead of one being stretched across the full width.
-  const lineEndX = chartLeft + (chartRight - chartLeft) * 0.6;
+  // Reserve a fixed right gutter for the score (widest case "100%") so a real
+  // three-digit score never sits on top of the plotted line. The trend arrow
+  // lives next to the label instead of the value, which keeps the gutter
+  // narrow enough for the sparkline to stay legible at compact size.
+  const lineEndX = chartRight - 54;
   const chartTop = 6;
   const chartBottom = height - 6;
   const points = sparklineData
@@ -48,7 +49,10 @@ export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ widt
 
   return (
     <div className="flex flex-col items-start gap-0.5">
-      <span className="text-[10px] text-muted-foreground">{t('spotlight.consistency')}</span>
+      <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+        {t('spotlight.consistency')}
+        <span className={trendColor}>{trendArrow}</span>
+      </span>
       <div className="relative">
         <svg width={width} height={height} className="block shrink-0">
           <polyline
@@ -60,9 +64,8 @@ export const ConsistencySparkline: React.FC<ConsistencySparklineProps> = ({ widt
             strokeLinejoin="round"
           />
         </svg>
-        <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center gap-1">
+        <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center">
           <span className="text-base font-bold tabular-nums">{data.currentScore}%</span>
-          <span className={`text-xs ${trendColor}`}>{trendArrow}</span>
         </div>
       </div>
     </div>

@@ -13,7 +13,7 @@ import "@blocknote/mantine/style.css";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import { BlockNotePreview } from "./BlockNotePreview";
-import { doc, isCollaborationEnabled, provider, yCircles } from "@/lib/collaboration";
+import { doc, getCircleRichTextBinding, isCollaborationEnabled, provider, transactResource, yCircles } from "@/lib/collaboration";
 import { useUserSettings } from "@/hooks/useUserSettings";
 
 /* ── Serialize: BlockNote blocks → JSON string ─────────────────────── */
@@ -67,6 +67,16 @@ function getRandomColor(): string {
   return CURSOR_COLORS[Math.floor(Math.random() * CURSOR_COLORS.length)];
 }
 
+/**
+ * Parse a circle rich-text key (`circle-<circleId>-<field>`) into its parts.
+ * Circle ids are UUIDs and contain dashes, so the id is matched greedily up to
+ * the known field suffix rather than with `[^-]+`.
+ */
+function parseCircleFragmentKey(key: string): { circleId: string; field: string } | null {
+  const match = key.match(/^circle-(.+)-(purpose|missions|authorityScope)$/);
+  return match ? { circleId: match[1], field: match[2] } : null;
+}
+
 /* ── Collaborative Editor Modal ───────────────────────────────────── */
 interface EditorModalProps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -93,13 +103,29 @@ const EditorModal: React.FC<EditorModalProps> = ({
   const { userSettings } = useUserSettings();
   const [userColor] = React.useState(getRandomColor);
 
+  // Circle rich-text fragments live in that circle's own authorized room; any
+  // other collaborative key keeps using the presence document. When the circle's
+  // room is not joined the binding has no provider, so edits stay local.
+  const collabFragment = React.useMemo(() => {
+    if (!collaborativeKey || !isCollaborationEnabled()) return null;
+    const parsed = parseCircleFragmentKey(collaborativeKey);
+    const binding = parsed
+      ? getCircleRichTextBinding(parsed.circleId)
+      : { doc, provider };
+    return {
+      doc: binding.doc,
+      provider: binding.provider ?? undefined,
+      fragment: binding.doc.getXmlFragment(collaborativeKey),
+    };
+  }, [collaborativeKey]);
+
   // Create editor with or without collaboration
   const editor = useCreateBlockNote(
-    collaborativeKey && isCollaborationEnabled()
+    collabFragment
       ? {
           collaboration: {
-            fragment: doc.getXmlFragment(collaborativeKey),
-            provider: provider || undefined,
+            fragment: collabFragment.fragment,
+            provider: collabFragment.provider,
             user: {
               name: userSettings.username || "Anonymous",
               color: userColor,
@@ -116,11 +142,11 @@ const EditorModal: React.FC<EditorModalProps> = ({
 
   // For collaborative mode, sync initial content if Yjs fragment is empty
   React.useEffect(() => {
-    if (!collaborativeKey || !isCollaborationEnabled()) return;
+    if (!collabFragment) return;
     if (!editor) return;
     
     // Check if this is the first time opening this document - if the fragment is empty, seed it
-    const fragment = doc.getXmlFragment(collaborativeKey);
+    const fragment = collabFragment.fragment;
     const isEmpty = fragment.length === 0;
     
     if (isEmpty && initialBlocks.length > 0) {
@@ -135,7 +161,7 @@ const EditorModal: React.FC<EditorModalProps> = ({
       });
       return () => cancelAnimationFrame(rafId);
     }
-  }, [collaborativeKey, editor, initialBlocks]);
+  }, [collabFragment, editor, initialBlocks]);
 
   // In collaborative mode, capture the Yjs-synced content into parent state on
   // the first onChange so it is persisted when the parent dialog is saved, even
@@ -160,10 +186,10 @@ const EditorModal: React.FC<EditorModalProps> = ({
     // In collaborative mode, also push to yCircles so other clients'
     // parent modals see the update immediately.
     if (collaborativeKey && isCollaborationEnabled()) {
-      const match = collaborativeKey.match(/^circle-([^-]+)-(purpose|missions|authorityScope)$/);
-      if (match) {
-        const [, circleId, field] = match;
-        doc.transact(() => {
+      const parsed = parseCircleFragmentKey(collaborativeKey);
+      if (parsed) {
+        const { circleId, field } = parsed;
+        transactResource('circles', () => {
           const existing = yCircles.get(circleId);
           if (existing && typeof existing === "object") {
             yCircles.set(circleId, { ...existing, [field]: json });

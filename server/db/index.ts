@@ -1,5 +1,5 @@
 // Database client interface and factory
-import { TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, CircleEntity, ReminderEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from '../../src/lib/persistence-types.js';
+import { TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, CircleEntity, ReminderEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity } from '../../src/lib/persistence-types.js';
 import type { VoteRankingBallot } from '../../src/lib/persistence-types.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
@@ -18,6 +18,17 @@ export interface SprintWellbeingRecord {
   userId: string;
   answers: number[];
   submittedAt: string;
+}
+
+export interface SessionRecord {
+  idHash: string;
+  userId: string;
+  csrfSecret: string;
+  claims: Record<string, unknown>;
+  createdAt: string;
+  expiresAt: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
 }
 
 /**
@@ -151,8 +162,30 @@ export interface VoteResponseUpsert {
 // Define the database client interface
 export interface DbClient {
   initialize(): Promise<void>;
+  /**
+   * Build the large-table scope indexes without gating readiness. Postgres runs
+   * a non-blocking CONCURRENTLY build after the server is listening; SQLite has
+   * no concurrent build and omits this.
+   */
+  ensureScopeIndexes?(): Promise<void>;
   testConnection(): Promise<void>;
   close?(): Promise<void>;
+
+  /**
+   * Run `fn` while holding a database-level bootstrap lock so the workspace-root
+   * check-and-create is single-writer across replicas in a rolling deploy.
+   * SQLite runs `fn` directly: it is a single synchronous connection.
+   */
+  withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
+
+  /**
+   * Serialize access-grant mutations (`listAccessGrants` + validation +
+   * `upsert`/`delete`) so the "at least one owner grant must remain" invariant
+   * cannot be violated by two concurrent requests. Postgres holds a dedicated
+   * advisory lock across replicas; SQLite serializes on an in-process queue,
+   * which is enough because it is a single-writer deployment.
+   */
+  withAccessGrantLock<T>(fn: () => Promise<T>): Promise<T>;
 
   // Tasks
   getTasks(
@@ -161,9 +194,11 @@ export interface DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
   ): Promise<PaginatedResponse<TaskEntity>>;
   getTaskById(id: string): Promise<TaskEntity | null>;
+  /** Load several tasks in one query so bulk authorization is not N+1. */
+  getTasksByIds(ids: string[]): Promise<TaskEntity[]>;
   createTask(task: Partial<TaskEntity>): Promise<TaskEntity>;
   updateTask(id: string, data: Partial<TaskEntity>): Promise<TaskEntity | null>;
   deleteTask(id: string): Promise<void>;
@@ -195,19 +230,19 @@ export interface DbClient {
   clearFilters(): Promise<void>;
 
   // Fertilization Board
-  getFertilizationBoardState(): Promise<FertilizationBoardEntity | null>;
-  updateFertilizationBoardState(state: FertilizationBoardEntity): Promise<void>;
+  getFertilizationBoardState(scopeCircleId?: string): Promise<FertilizationBoardEntity | null>;
+  updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Dream Board
-  getDreamBoardState(): Promise<DreamBoardEntity | null>;
-  updateDreamBoardState(state: DreamBoardEntity): Promise<void>;
+  getDreamBoardState(scopeCircleId?: string): Promise<DreamBoardEntity | null>;
+  updateDreamBoardState(state: DreamBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Salary Board
-  getSalaryBoardState(): Promise<SalaryBoardEntity | null>;
-  updateSalaryBoardState(state: SalaryBoardEntity): Promise<void>;
+  getSalaryBoardState(scopeCircleId?: string): Promise<SalaryBoardEntity | null>;
+  updateSalaryBoardState(state: SalaryBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Board snapshots (content history for the Dream and Fertilization boards)
-  listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]>;
+  listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
@@ -215,8 +250,10 @@ export interface DbClient {
   importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
 
   // Sprint ceremony
-  getSprintState(): Promise<SprintStateEntity | null>;
-  updateSprintState(state: SprintStateEntity): Promise<void>;
+  getSprintState(scopeCircleId?: string): Promise<SprintStateEntity | null>;
+  /** Load every scope's sprint state in one query (auto-close sweep). */
+  getAllSprintStates(): Promise<SprintStateEntity[]>;
+  updateSprintState(state: SprintStateEntity, scopeCircleId?: string): Promise<void>;
   /**
    * Write only when the persisted `updatedAt` still matches the expected value
    * (`null` means "no stored updatedAt yet"). Returns false when another writer
@@ -225,6 +262,7 @@ export interface DbClient {
   compareAndUpdateSprintState(
     state: SprintStateEntity,
     expectedUpdatedAt: string | null,
+    scopeCircleId?: string,
   ): Promise<boolean>;
 
   // Sprint well-being (raw answers stay on the server; only aggregates leave)
@@ -237,9 +275,36 @@ export interface DbClient {
   createReminder(input: Partial<ReminderEntity>): Promise<ReminderEntity>;
   updateReminder(id: string, patch: Partial<ReminderEntity>): Promise<ReminderEntity>;
   deleteReminder(id: string): Promise<void>;
-  deleteRemindersByTaskId(taskId: string): Promise<void>;
-  clearAllReminders(): Promise<void>;
+  deleteRemindersByTaskId(taskId: string, userId?: string): Promise<void>;
+  clearAllReminders(userId?: string): Promise<void>;
   importReminders(reminders: ReminderEntity[]): Promise<void>;
+
+  // Auth sessions
+  migrateLegacyScopes(rootScopeId: string): Promise<void>;
+  /** True when pre-upgrade `'root'` rows still need POST /api/migrate-legacy-scopes. */
+  hasPendingLegacyScopes(rootScopeId: string): Promise<boolean>;
+  /**
+   * One-row-per-scope tables where a legacy `'root'` row is shadowed by a
+   * real-root row. The migration preserves the legacy row for rollback safety,
+   * so it must be reconciled manually rather than being served.
+   */
+  findStrandedLegacyScopes(rootScopeId: string): Promise<string[]>;
+
+  createSession(session: SessionRecord): Promise<void>;
+  getSession(idHash: string): Promise<SessionRecord | null>;
+  touchSession(idHash: string, lastSeenAt: string): Promise<void>;
+  revokeSession(idHash: string): Promise<void>;
+  deleteExpiredSessions(now: string): Promise<void>;
+
+  // Access control
+  listAccessRoles(): Promise<AccessRoleEntity[]>;
+  upsertAccessRole(role: AccessRoleEntity): Promise<AccessRoleEntity>;
+  deleteAccessRole(roleId: string): Promise<void>;
+  importAccessRoles(roles: AccessRoleEntity[]): Promise<void>;
+  listAccessGrants(userId?: string): Promise<AccessGrantEntity[]>;
+  upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity>;
+  deleteAccessGrant(grantId: string): Promise<void>;
+  importAccessGrants(grants: AccessGrantEntity[]): Promise<void>;
 
   // Circles (EasyCIRCLE)
   getCircles(): Promise<CircleEntity[]>;
@@ -251,7 +316,7 @@ export interface DbClient {
   importCircles(circles: CircleEntity[]): Promise<void>;
 
   // Frameworks
-  getFrameworks(frameworkType?: string): Promise<FrameworkEntity[]>;
+  getFrameworks(frameworkType?: string, scopeCircleIds?: string[]): Promise<FrameworkEntity[]>;
   getFrameworkById(id: string): Promise<FrameworkEntity | null>;
   createFramework(framework: Partial<FrameworkEntity>): Promise<FrameworkEntity>;
   updateFramework(id: string, data: Partial<FrameworkEntity>): Promise<FrameworkEntity | null>;
@@ -259,7 +324,7 @@ export interface DbClient {
   importFrameworks(frameworks: FrameworkEntity[]): Promise<void>;
 
   // Votes
-  getVotes(opts?: { linkedTaskId?: string; ownerId?: string; kind?: VoteKind }): Promise<VoteEntity[]>;
+  getVotes(opts?: { linkedTaskId?: string; ownerId?: string; kind?: VoteKind; scopeCircleIds?: string[] }): Promise<VoteEntity[]>;
   /**
    * Existing votes for the given ids, in one round-trip. A restore payload
    * lists its own ids, so callers use this instead of `getVotes()` to keep the
@@ -489,7 +554,7 @@ export interface DbClient {
   listPomodoroSessions(userId?: string, since?: number): Promise<PomodoroSession[]>;
   createPomodoroSession(session: PomodoroSession): Promise<PomodoroSession & { warnings?: string[] }>;
   importPomodoroSessions(sessions: PomodoroSession[]): Promise<void>;
-  deletePomodoroSession(id: string): Promise<void>;
+  deletePomodoroSession(id: string, userId?: string): Promise<number>;
   clearAllPomodoroSessions(): Promise<void>;
   deletePomodoroSessionsByUser(userId: string): Promise<void>;
 

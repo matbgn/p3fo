@@ -1,8 +1,15 @@
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, Check, Plus, Target, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Maximize2, Plus, Target, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -37,37 +44,84 @@ import {
 
 const STEPS = ['open', 'review', 'close', 'retro'] as const;
 
+function useElementWidth<T extends HTMLElement>() {
+  const ref = React.useRef<T | null>(null);
+  const [width, setWidth] = React.useState(0);
+
+  React.useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const update = () => setWidth(element.getBoundingClientRect().width);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  return [ref, width] as const;
+}
+
 interface SprintCeremonyOverlayProps {
   initialStep?: number;
   onClose?: () => void;
   embedded?: boolean;
 }
 
-function KpiCard({ label, value, hint }: { label: string; value: React.ReactNode; hint?: string }) {
+function KpiCard({
+  label,
+  value,
+  hint,
+  unit,
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint?: string;
+  unit?: string;
+}) {
   return (
-    <div className="rounded-lg border bg-card p-3">
+    <div className="rounded-lg bg-muted/40 p-3">
       <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
-      <div className="mt-1 text-2xl font-semibold tabular-nums">{value}</div>
+      <div className="mt-1 text-2xl font-semibold tabular-nums">
+        {value}
+        {unit && <span className="ml-1 text-sm font-medium text-muted-foreground">{unit}</span>}
+      </div>
       {hint && <div className="mt-1 text-[11px] text-muted-foreground">{hint}</div>}
     </div>
   );
 }
 
-function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<typeof toSprintTask>[] }) {
+function Burndown({
+  sprint,
+  tasks,
+  expanded = false,
+  showHeader = true,
+}: {
+  sprint: SprintEntity;
+  tasks: ReturnType<typeof toSprintTask>[];
+  expanded?: boolean;
+  showHeader?: boolean;
+}) {
   const { t } = useTranslation();
   const { settings } = useSettingsContext();
+  const [chartRef, chartWidth] = useElementWidth<HTMLDivElement>();
+  const [open, setOpen] = React.useState(false);
   const timeZone = settings.timezone ?? 'Europe/Zurich';
   const points = React.useMemo(
     () => buildBurndown(sprint, tasks, timeZone),
     [sprint, tasks, timeZone],
   );
   if (points.length === 0) return null;
-  const width = 600;
-  const height = 190;
+  const width = Math.max(chartWidth || 600, 260);
+  const height = expanded
+    ? Math.max(260, Math.min(440, Math.round(width * 0.62)))
+    : Math.max(200, Math.min(360, Math.round(width * 0.55)));
+  const labelSize = expanded ? (width > 480 ? 14 : 13) : width > 700 ? 14 : width > 480 ? 12 : 11;
   const chartRight = width - 70;
+  const chartTop = labelSize + 8;
+  const chartBottom = height - 35;
   const max = Math.max(sprint.capacity.targetPoints, 1);
   const x = (index: number) => 44 + (index / Math.max(1, points.length - 1)) * (chartRight - 44);
-  const y = (value: number) => 20 + (1 - value / max) * (height - 55);
+  const y = (value: number) => chartTop + (1 - value / max) * (chartBottom - chartTop);
   const polyline = points.map((point, index) => `${x(index)},${y(point.remaining)}`).join(' ');
   const ideal = points.map((point, index) => `${x(index)},${y(point.ideal)}`).join(' ');
 
@@ -88,20 +142,42 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
   const projectionLabelY = projection
     ? Math.min(height - 30, Math.max(18, y(projection.endValue) - 10))
     : 0;
-  const projectionLabelWidth = projectionLabel.length * 5.4 + 12;
+  const projectionLabelWidth = projectionLabel.length * labelSize * 0.54 + 12;
   const projectionLabelX = width - 12 - projectionLabelWidth;
 
-  return (
-    <div className="rounded-lg border bg-card p-3">
-      <div className="mb-2 flex items-center justify-between text-sm">
-        <span className="font-medium">{t('sprint.burndown.title', 'Impact burndown')}</span>
-        <span className="text-xs text-muted-foreground">
-          {sprint.startDate} → {sprint.endDate}
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full" role="img" aria-label="Sprint burndown">
-        <line x1="44" y1="20" x2="44" y2={height - 35} stroke="hsl(var(--border))" />
-        <line x1="44" y1={height - 35} x2={chartRight} y2={height - 35} stroke="hsl(var(--border))" />
+  const panel = (
+    <div className="min-w-0 rounded-lg bg-muted/40 p-3">
+      {showHeader && (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
+          <span className="font-medium">{t('sprint.burndown.title', 'Impact burndown')}</span>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted-foreground sm:text-xs">
+              {sprint.startDate} → {sprint.endDate}
+            </span>
+            {!expanded && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="relative h-7 w-7 after:absolute after:-inset-2 after:content-['']"
+                aria-label={t('sprint.burndown.expand', 'Expand burndown')}
+                onClick={() => setOpen(true)}
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      <div ref={chartRef} className="w-full">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full"
+          role="img"
+          aria-label={t('sprint.burndown.label', 'Sprint burndown chart')}
+        >
+        <line x1="44" y1={chartTop} x2="44" y2={chartBottom} stroke="hsl(var(--border))" />
+        <line x1="44" y1={chartBottom} x2={chartRight} y2={chartBottom} stroke="hsl(var(--border))" />
         <polyline points={ideal} fill="none" stroke="hsl(var(--border))" strokeDasharray="5 5" strokeWidth="1.5" />
         <polyline points={polyline} fill="none" stroke="hsl(var(--primary))" strokeWidth="2.5" strokeLinejoin="round" />
         {projection && (
@@ -116,9 +192,9 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
             />
             <rect
               x={projectionLabelX}
-              y={projectionLabelY - 10}
+              y={projectionLabelY - labelSize}
               width={projectionLabelWidth}
-              height={16}
+              height={labelSize + 6}
               rx={3}
               fill="hsl(var(--card))"
               stroke="#f59e0b"
@@ -127,7 +203,7 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
             <text
               x={width - 16}
               y={projectionLabelY + 1}
-              fontSize="10"
+              fontSize={labelSize}
               fontWeight={600}
               textAnchor="end"
               fill="hsl(var(--foreground))"
@@ -136,11 +212,13 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
             </text>
           </>
         )}
-        <text x="46" y="14" fontSize="10" fill="hsl(var(--muted-foreground))">{max}</text>
-        <text x={width - 10} y={height - 22} fontSize="10" textAnchor="end" fill="hsl(var(--muted-foreground))">
+        <text x="46" y={labelSize + 4} fontSize={labelSize} fill="hsl(var(--muted-foreground))">{max}</text>
+        <text x="38" y={height - 31} fontSize={labelSize} textAnchor="end" fill="hsl(var(--muted-foreground))">0</text>
+        <text x={width - 10} y={height - 22} fontSize={labelSize} textAnchor="end" fill="hsl(var(--muted-foreground))">
           {points[points.length - 1].remaining} left
         </text>
       </svg>
+      </div>
       <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-muted-foreground">
         <span className="flex items-center gap-1.5">
           <span className="h-0.5 w-4 rounded-full" style={{ background: 'hsl(var(--primary))' }} />
@@ -164,7 +242,25 @@ function Burndown({ sprint, tasks }: { sprint: SprintEntity; tasks: ReturnType<t
       </div>
     </div>
   );
+
+  if (expanded) return panel;
+
+  return (
+    <>
+      {panel}
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-none overflow-auto p-4 sm:max-w-4xl sm:p-6">
+          <DialogHeader>
+            <DialogTitle>{t('sprint.burndown.title', 'Impact burndown')}</DialogTitle>
+            <DialogDescription>{sprint.name}</DialogDescription>
+          </DialogHeader>
+          <Burndown sprint={sprint} tasks={tasks} expanded showHeader={false} />
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }
+
 
 export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = false }: SprintCeremonyOverlayProps) {
   const { t } = useTranslation();
@@ -312,6 +408,21 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     [sprint, updateSprint],
   );
 
+  const outcomeCounts = React.useMemo(() => {
+    const counts: Record<'carried' | 'backlog' | 'dropped', number> = {
+      carried: 0,
+      backlog: 0,
+      dropped: 0,
+    };
+    openItems.forEach((item) => {
+      const outcome = outcomes[item.taskId] ?? item.outcome ?? 'carried';
+      if (outcome === 'carried' || outcome === 'backlog' || outcome === 'dropped') {
+        counts[outcome] += 1;
+      }
+    });
+    return counts;
+  }, [openItems, outcomes]);
+
   const candidates = React.useMemo(() => {
     const list = allTasks.filter(
       (task) =>
@@ -342,6 +453,14 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const next = async () => {
     if (!sprint) return;
     if (step === 0) {
+      if (sprint.status === 'active') {
+        setStep(2);
+        return;
+      }
+      if (sprint.status === 'closed') {
+        setStep(3);
+        return;
+      }
       setStep(1);
       return;
     }
@@ -525,7 +644,32 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const stepLabel = (key: (typeof STEPS)[number]) =>
     t(`sprint.step.${key}`, key.charAt(0).toUpperCase() + key.slice(1));
 
+  const stepAllowed = (index: number) =>
+    index === 0 ||
+    index === 1 ||
+    (index === 2 && sprint?.status === 'active') ||
+    (index === 3 && Boolean(sprint));
+
+  const statusLabel = sprint ? t(`sprint.status.${sprint.status}`, sprint.status) : '';
+  const statusChipClass =
+    sprint?.status === 'active'
+      ? 'bg-primary/10 text-primary'
+      : 'bg-muted text-muted-foreground';
+
+  const primaryLabel =
+    step === 2
+      ? t('sprint.close.close', 'Close sprint')
+      : step === 3
+        ? t('sprint.retro.saveNext', 'Save & plan next')
+        : step === 0 && sprint?.status === 'active'
+          ? t('sprint.open.goClose', 'Go to Close')
+          : step === 0 && sprint?.status === 'closed'
+            ? t('sprint.open.goRetro', 'Go to Retro')
+            : t('sprint.next', 'Next');
+
   const canNext = Boolean(sprint) && !(step === 1 && sprint?.status === 'draft');
+
+  const checklistDone = Object.values(checklist).filter(Boolean).length;
 
   const previousStep = () => {
     if (step === 0) return 0;
@@ -541,57 +685,92 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
           : 'fixed inset-0 z-50 flex flex-col bg-background'
       }
     >
-      <div className="flex items-center justify-between border-b px-4 py-3">
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
           <h2 className="truncate text-lg font-semibold">{sprint?.name ?? t('sprint.newSprint', 'New sprint')}</h2>
+          {sprint && (
+            <span
+              className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${statusChipClass}`}
+            >
+              {statusLabel}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {sprint && (
             <span className="hidden rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary sm:inline">
-              {sprint.metrics.committedPoints} / {targetPoints} pts
+              {sprint.metrics.committedPoints} / {targetPoints} {t('task.pts', 'pts')}
             </span>
           )}
           {onClose && (
-            <Button variant="ghost" size="icon" onClick={onClose} aria-label={t('common.close', 'Close')}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={onClose}
+              aria-label={t('common.close', 'Close')}
+            >
               <X className="h-4 w-4" />
             </Button>
           )}
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-1 border-b px-4 py-2 sm:grid-cols-4">
-        {STEPS.map((key, index) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => {
-              const allowed =
-                index === 0 ||
-                index === 1 ||
-                (index === 2 && sprint?.status === 'active') ||
-                (index === 3 && Boolean(sprint));
-              if (allowed) setStep(index);
-            }}
-            className={`w-full whitespace-nowrap rounded-md px-3 py-1.5 text-center text-xs font-medium transition ${
-              step === index
-                ? 'bg-primary text-primary-foreground'
-                : 'text-muted-foreground hover:bg-muted'
-            }`}
-          >
-            {index + 1}. {stepLabel(key)}
-          </button>
-        ))}
-      </div>
+      <nav
+        className="grid grid-cols-2 gap-1 border-b px-4 py-2 sm:flex sm:flex-wrap"
+        aria-label={t('sprint.stepsLabel', 'Sprint ceremony steps')}
+      >
+        {STEPS.map((key, index) => {
+          const allowed = stepAllowed(index);
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-current={step === index ? 'step' : undefined}
+              disabled={!allowed}
+              onClick={() => {
+                if (allowed) setStep(index);
+              }}
+              className={`w-full whitespace-nowrap rounded-md px-3 py-1.5 text-center text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto sm:min-w-[7.5rem] ${
+                step === index
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:bg-muted'
+              }`}
+            >
+              {index + 1}. {stepLabel(key)}
+            </button>
+          );
+        })}
+      </nav>
 
-      <div className={embedded ? 'p-4 sm:p-6' : 'flex-1 overflow-auto p-4 sm:p-6'}>
-        <div className="mx-auto max-w-6xl space-y-4">
+      <div
+        className={embedded ? 'p-4 sm:p-6' : 'flex-1 overflow-auto p-4 sm:p-6'}
+        role="region"
+        aria-label={stepLabel(STEPS[step])}
+      >
+        <div className={`mx-auto space-y-4 ${embedded ? 'max-w-none' : 'max-w-6xl'}`}>
+          {!sprint && loading && (
+            <div
+              className="space-y-3"
+              aria-busy="true"
+              aria-label={t('sprint.loading', 'Loading sprint')}
+            >
+              <div className="h-24 animate-pulse rounded-lg bg-muted/60" />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="h-48 animate-pulse rounded-lg bg-muted/60" />
+                <div className="h-48 animate-pulse rounded-lg bg-muted/60" />
+              </div>
+            </div>
+          )}
+
           {!sprint && !loading && (
-            <div className="rounded-lg border bg-card p-6 text-center">
+            <div className="rounded-lg bg-muted/40 p-6 text-center">
               <h3 className="text-lg font-semibold">{t('sprint.noSprint', 'No sprint yet')}</h3>
               <p className="mt-1 text-sm text-muted-foreground">
                 {t('sprint.noSprintHelp', 'Create a draft, pick the scope, then start it.')}
               </p>
               <Button
+                type="button"
                 className="mt-4"
                 onClick={async () => {
                   const draft = await createDraft();
@@ -607,31 +786,41 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
 
           {sprint && step === 1 && (
             <>
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-3 lg:grid-cols-4">
                 <KpiCard
                   label={t('sprint.kpi.goal', 'Sprint goal')}
                   value={sprint.metrics.committedPoints}
+                  unit={t('task.pts', 'pts')}
                   hint={t('sprint.kpi.goalHint', '{{count}} goal items', { count: sprint.scope.length })}
                 />
                 <KpiCard
                   label={t('sprint.kpi.goalDone', 'Goal done')}
                   value={sprint.metrics.scopeDonePoints}
+                  unit={t('task.pts', 'pts')}
                   hint={`${sprint.metrics.completionPct}%`}
                 />
                 <KpiCard
                   label={t('sprint.kpi.impactDone', 'Impact done')}
                   value={sprint.metrics.achievedPoints}
+                  unit={t('task.pts', 'pts')}
                   hint={t('sprint.kpi.impactHint', 'all Impact Done, Admin excluded')}
                 />
                 <KpiCard
                   label={t('sprint.kpi.remaining', 'Remaining to target')}
                   value={sprint.metrics.remainingToTarget}
+                  unit={t('task.pts', 'pts')}
                   hint={t('sprint.kpi.remainingHint', 'target {{target}} pts', { target: targetPoints })}
                 />
               </div>
-              <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
+              <div
+                className={`grid grid-cols-1 gap-4 ${
+                  sprint.status === 'active'
+                    ? 'md:grid-cols-[1.3fr_1fr] xl:grid-cols-[1.3fr_1fr_0.9fr]'
+                    : 'md:grid-cols-[1.3fr_1fr]'
+                }`}
+              >
                 <Burndown sprint={sprint} tasks={tasks} />
-                <div className="rounded-lg border bg-card p-3">
+                <div className="min-w-0 rounded-lg bg-muted/40 p-3">
                   <div className="mb-2 flex items-center justify-between text-sm">
                     <span className="font-medium">{t('sprint.goal.title', 'Sprint goal')}</span>
                     <span className="text-xs text-muted-foreground">
@@ -645,10 +834,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                     {sprint.scope.map((item) => {
                       const task = tasksById.get(item.taskId);
                       return (
-                        <div key={item.taskId} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50">
-                          <span className="min-w-0 flex-1 truncate">{item.title}</span>
-                          <span className="text-[11px] text-muted-foreground">{task?.triageStatus ?? item.statusAtCommit}</span>
-                          <span className="w-8 text-right text-xs font-semibold tabular-nums">{item.points}</span>
+                        <div key={item.taskId} className="flex items-start gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50">
+                          <span className="min-w-0 flex-1 leading-snug">{item.title}</span>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">{task?.triageStatus ?? item.statusAtCommit}</span>
+                          <span className="w-8 shrink-0 text-right text-xs font-semibold tabular-nums">{item.points}</span>
                         </div>
                       );
                     })}
@@ -659,36 +848,44 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                     )}
                   </div>
                 </div>
+                {sprint.status === 'active' && (
+                  <div className="min-w-0 md:col-span-2 xl:col-span-1">
+                    <AutoClosePanel
+                      sprint={sprint}
+                      tasks={tasks}
+                      timezone={settings.timezone ?? 'Europe/Zurich'}
+                      onArm={(config) => armAutoClose(sprint.id, config)}
+                      onDisarm={() => disarmAutoClose(sprint.id)}
+                    />
+                  </div>
+                )}
               </div>
-              {sprint.status === 'active' && (
-                <AutoClosePanel
-                  sprint={sprint}
-                  tasks={tasks}
-                  timezone={settings.timezone ?? 'Europe/Zurich'}
-                  onArm={(config) => armAutoClose(sprint.id, config)}
-                  onDisarm={() => disarmAutoClose(sprint.id)}
-                />
-              )}
             </>
           )}
 
           {sprint && step === 2 && (
-            <div className="grid gap-4 lg:grid-cols-[1.4fr_1fr]">
-              <div className="rounded-lg border bg-card p-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-[1.4fr_1fr]">
+              <div className="min-w-0 rounded-lg bg-muted/40 p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="text-sm font-semibold">{t('sprint.close.openGoals', 'Open goals')}</h3>
-                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs">{sprint.metrics.openPoints} pts</span>
+                  <span className="rounded-full bg-background/60 px-2 py-0.5 text-xs">
+                    {sprint.metrics.openPoints} {t('task.pts', 'pts')}
+                  </span>
                 </div>
                 <div className="max-h-[50vh] space-y-2 overflow-auto pr-1">
                   {openItems.map((item) => (
-                    <div key={item.taskId} className="flex flex-wrap items-center gap-2 rounded-md border p-2">
+                    <div key={item.taskId} className="flex flex-wrap items-center gap-2 rounded-md bg-background/60 p-2">
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium">{item.title}</div>
+                        <div className="truncate text-sm font-medium" title={item.title}>{item.title}</div>
                         <div className="text-[11px] text-muted-foreground">
-                          {tasksById.get(item.taskId)?.triageStatus ?? item.statusAtCommit} · {item.points} pts
+                          {tasksById.get(item.taskId)?.triageStatus ?? item.statusAtCommit} · {item.points}{' '}
+                          {t('task.pts', 'pts')}
                         </div>
                       </div>
                       <select
+                        aria-label={t('sprint.close.outcomeFor', 'Outcome for {{title}}', {
+                          title: item.title,
+                        })}
                         value={outcomes[item.taskId] ?? 'carried'}
                         onChange={(event) => {
                           saveOutcomes({
@@ -712,8 +909,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <Button
+                    type="button"
                     variant="outline"
                     size="sm"
+                    disabled={openItems.length === 0}
                     onClick={() =>
                       saveOutcomes(
                         Object.fromEntries(
@@ -725,8 +924,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                     {t('sprint.close.allCarry', 'All → next sprint')}
                   </Button>
                   <Button
+                    type="button"
                     variant="outline"
                     size="sm"
+                    disabled={openItems.length === 0}
                     onClick={() =>
                       saveOutcomes(
                         Object.fromEntries(
@@ -739,7 +940,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                   </Button>
                 </div>
               </div>
-              <div className="rounded-lg border bg-card p-4 text-sm">
+              <div className="min-w-0 rounded-lg bg-muted/40 p-4 text-sm">
                 <h3 className="font-semibold">{t('sprint.close.whatHappens', 'What closing writes')}</h3>
                 <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
                   <li>{t('sprint.close.bullet1', 'Sprint status becomes closed.')}</li>
@@ -747,7 +948,17 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                   <li>{t('sprint.close.bullet3', 'Carried goals keep sprintTarget; the rest are cleared.')}</li>
                   <li>{t('sprint.close.bullet4', 'Velocity is computed from High Impact Done tasks, Admin excluded.')}</li>
                 </ul>
-                <Button className="mt-4 w-full" onClick={next} disabled={busy}>
+                <div className="mt-4 grid grid-cols-3 gap-2 text-center">
+                  {(['carried', 'backlog', 'dropped'] as const).map((outcome) => (
+                    <div key={outcome} className="rounded-md bg-background/60 px-2 py-2">
+                      <div className="text-lg font-semibold tabular-nums">{outcomeCounts[outcome]}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {t(`sprint.outcome.${outcome}`, outcome)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <Button type="button" className="mt-4 w-full" onClick={next} disabled={busy}>
                   <Check className="mr-2 h-4 w-4" />
                   {t('sprint.close.close', 'Close sprint')}
                 </Button>
@@ -756,9 +967,9 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
           )}
 
           {sprint && step === 3 && (
-            <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
-              <div className="space-y-3">
-                <div className="rounded-lg border bg-card p-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-[1.3fr_1fr]">
+              <div className="min-w-0 space-y-3">
+                <div className="min-w-0 rounded-lg bg-muted/40 p-4">
                   <h3 className="text-sm font-semibold">
                     {t('sprint.retro.gladSadMad', 'Glad–Sad–Mad & interactions between people')}
                   </h3>
@@ -772,7 +983,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                     className="text-sm"
                   />
 
-                  <div className="mt-4 rounded-md border bg-muted/30 p-3">
+                  <div className="mt-4 rounded-md bg-background/60 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold">
                         {t('sprint.retro.who5Title', 'WHO-5 well-being index')}
@@ -794,6 +1005,9 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                               {index + 1}. {t(`sprint.who5.q${index + 1}`, question)}
                             </span>
                             <select
+                              aria-label={t('sprint.who5.answerLabel', 'Answer for: {{question}}', {
+                                question: t(`sprint.who5.q${index + 1}`, question),
+                              })}
                               value={who5[index] ?? ''}
                               onChange={(event) => {
                                 const value = event.target.value === '' ? null : Number(event.target.value);
@@ -813,6 +1027,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                           </div>
                         ))}
                         <Button
+                          type="button"
                           size="sm"
                           className="mt-2"
                           onClick={() => void submitWho5()}
@@ -842,42 +1057,50 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                       )}
                     </p>
                   </div>
-                </div>
 
-                {(
-                  [
-                    ['deviations', 'Points that led to schedule or goal deviations, and solutions found'],
-                    ['improvements', 'Ways to improve comfort and efficiency, tools and processes'],
-                    ['appreciated', 'Particularly appreciated situations'],
-                    ['todos', 'Follow-up actions (TODOs)'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <div key={key} className="rounded-lg border bg-card p-4">
-                    <Label className="space-y-1 text-xs">
-                      <span>{t(`sprint.retro.${key}`, label)}</span>
-                      <Textarea
-                        value={retro[key]}
-                        onChange={(event) =>
-                          setRetro((previous) => ({ ...previous, [key]: event.target.value }))
-                        }
-                        rows={3}
-                        className="text-sm"
-                      />
-                    </Label>
-                  </div>
-                ))}
+                  {(
+                    [
+                      ['deviations', 'Points that led to schedule or goal deviations, and solutions found'],
+                      ['improvements', 'Ways to improve comfort and efficiency, tools and processes'],
+                      ['appreciated', 'Particularly appreciated situations'],
+                      ['todos', 'Follow-up actions (TODOs)'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <div key={key} className="mt-4 border-t pt-4">
+                      <Label className="space-y-1 text-xs">
+                        <span>{t(`sprint.retro.${key}`, label)}</span>
+                        <Textarea
+                          value={retro[key]}
+                          onChange={(event) =>
+                            setRetro((previous) => ({ ...previous, [key]: event.target.value }))
+                          }
+                          rows={3}
+                          className="text-sm"
+                        />
+                      </Label>
+                    </div>
+                  ))}
+                </div>
               </div>
 
-              <div className="rounded-lg border bg-card p-4">
+              <div className="min-w-0 self-start rounded-lg bg-muted/40 p-4">
                 <div className="mb-2 flex items-center justify-between">
                   <h3 className="text-sm font-semibold">{t('sprint.retro.checklist', 'Curation checklist')}</h3>
                   <span className="text-xs text-muted-foreground">
-                    {Object.values(checklist).filter(Boolean).length}/{SPRINT_CHECKLIST.length}
+                    {checklistDone}/{SPRINT_CHECKLIST.length}
                   </span>
+                </div>
+                <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-background/60" aria-hidden="true">
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-200"
+                    style={{
+                      width: `${SPRINT_CHECKLIST.length > 0 ? (checklistDone / SPRINT_CHECKLIST.length) * 100 : 0}%`,
+                    }}
+                  />
                 </div>
                 <div className="max-h-[52vh] space-y-1 overflow-auto pr-1">
                   {SPRINT_CHECKLIST.map((item) => (
-                    <label key={item.id} className="flex items-start gap-2 rounded-md px-1 py-1 text-xs hover:bg-muted/50">
+                    <label key={item.id} className="flex items-start gap-2 rounded-md px-1 py-1 text-xs hover:bg-background/60">
                       <Checkbox
                         checked={Boolean(checklist[item.id])}
                         onCheckedChange={(checked) =>
@@ -897,20 +1120,21 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
           {sprint && step === 0 && (
             <>
               {sprint.status !== 'draft' ? (
-                <div className="rounded-lg border bg-card p-6 text-center text-sm">
+                <div className="rounded-lg bg-muted/40 p-6 text-center text-sm">
                   <p className="font-medium">
                     {sprint.status === 'active'
                       ? t('sprint.open.closeFirst', 'Close the active sprint before opening the next one.')
                       : t('sprint.open.noDraft', 'No draft is ready.')}
                   </p>
                   <div className="mt-3 flex flex-wrap justify-center gap-2">
-                    <Button variant="outline" onClick={() => setStep(sprint.status === 'active' ? 2 : 3)}>
+                    <Button type="button" variant="outline" onClick={() => setStep(sprint.status === 'active' ? 2 : 3)}>
                       {sprint.status === 'active'
                         ? t('sprint.open.goClose', 'Go to Close')
                         : t('sprint.open.goRetro', 'Go to Retro')}
                     </Button>
                     {sprint.status === 'closed' && (
                       <Button
+                        type="button"
                         disabled={busy}
                         onClick={async () => {
                           setBusy(true);
@@ -931,19 +1155,33 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                 </div>
               ) : (
                 <>
-                  <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">
-                    <div className="space-y-3 rounded-lg border bg-card p-4">
-                      <div className="grid gap-3 sm:grid-cols-3">
-                        <KpiCard label={t('sprint.capacity.theoretical', 'Theoretical')} value={sprint.capacity.theoreticalPoints} hint={t('sprint.capacity.theoreticalHint', 'per 1.0 EFT')} />
-                        <KpiCard label={t('sprint.capacity.practice', 'Practice')} value={`${practiceDisplay}%`} hint={t('sprint.capacity.practiceHint', 'team planning input')} />
-                        <KpiCard label={t('sprint.capacity.target', 'Target')} value={targetPoints} hint={`${sprint.capacity.correctedPct.toFixed(2)}%`} />
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-[1.2fr_1fr]">
+                    <div className="min-w-0 space-y-3 rounded-lg bg-muted/40 p-4">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <KpiCard
+                          label={t('sprint.capacity.theoretical', 'Theoretical')}
+                          value={sprint.capacity.theoreticalPoints}
+                          unit={t('task.pts', 'pts')}
+                          hint={t('sprint.capacity.theoreticalHint', 'per 1.0 EFT')}
+                        />
+                        <KpiCard
+                          label={t('sprint.capacity.practice', 'Practice')}
+                          value={`${practiceDisplay}%`}
+                          hint={t('sprint.capacity.practiceHint', 'team planning input')}
+                        />
+                        <KpiCard
+                          label={t('sprint.capacity.target', 'Target')}
+                          value={targetPoints}
+                          unit={t('task.pts', 'pts')}
+                          hint={`${sprint.capacity.correctedPct.toFixed(2)}%`}
+                        />
                       </div>
 
                       <Label className="space-y-1 text-xs">
                         <span>{t('sprint.open.name', 'Name')}</span>
                         <Input value={name} onChange={(event) => setName(event.target.value)} />
                       </Label>
-                      <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         <Label className="space-y-1 text-xs">
                           <span>{t('sprint.open.startDate', 'Start')}</span>
                           <Input
@@ -973,7 +1211,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                         </Label>
                       </div>
 
-                      <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         <Label className="space-y-1 text-xs">
                           <span>{t('sprint.capacity.theoretical', 'Theoretical')}</span>
                           <Input
@@ -1005,12 +1243,12 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                           />
                         </Label>
                       </div>
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        <div className="rounded-md border bg-muted/30 p-2 text-xs">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="rounded-md bg-background/60 p-2 text-xs">
                           <div className="text-muted-foreground">{t('sprint.capacity.workingDays', 'Working days')}</div>
                           <div className="text-lg font-semibold">{sprint.capacity.workingDays}</div>
                         </div>
-                        <div className="rounded-md border bg-muted/30 p-2 text-xs">
+                        <div className="rounded-md bg-background/60 p-2 text-xs">
                           <div className="text-muted-foreground">{t('sprint.capacity.costPerDay', 'Cost per impediment day')}</div>
                           <div className="text-lg font-semibold">{sprint.capacity.costPerDayPct.toFixed(2)}%</div>
                         </div>
@@ -1031,10 +1269,19 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                         </div>
                         <div className="space-y-1">
                           {sprint.capacity.impediments.map((item) => (
-                            <div key={item.id} className="flex items-center gap-2 rounded-md border px-2 py-1 text-xs">
+                            <div key={item.id} className="flex items-center gap-2 rounded-md bg-background/60 px-2 py-1 text-xs">
                               <span className="min-w-0 flex-1 truncate">{item.label}</span>
                               <span className="tabular-nums">{item.days} d</span>
-                              <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => void removeImpediment(item.id)}>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-6 w-6"
+                                aria-label={t('sprint.capacity.removeImpediment', 'Remove {{label}}', {
+                                  label: item.label,
+                                })}
+                                onClick={() => void removeImpediment(item.id)}
+                              >
                                 <Trash2 className="h-3 w-3" />
                               </Button>
                             </div>
@@ -1045,6 +1292,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                             value={impedimentLabel}
                             onChange={(event) => setImpedimentLabel(event.target.value)}
                             placeholder={t('sprint.capacity.impedimentLabel', 'Label')}
+                            aria-label={t('sprint.capacity.impedimentLabel', 'Label')}
                             className="h-8 text-xs"
                           />
                           <Input
@@ -1053,22 +1301,33 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                             step={0.5}
                             value={impedimentDays}
                             onChange={(event) => setImpedimentDays(Number(event.target.value))}
+                            aria-label={t('sprint.capacity.impediments', 'Impediments')}
                             className="h-8 w-20 text-xs"
                           />
-                          <Button variant="outline" size="sm" onClick={() => void addImpediment()}>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            aria-label={t('sprint.capacity.addImpediment', 'Add impediment')}
+                            onClick={() => void addImpediment()}
+                          >
                             <Plus className="h-3 w-3" />
                           </Button>
                         </div>
                       </div>
 
-                      <div className="rounded-md border bg-muted/30 p-3 text-xs">
+                      <div className="rounded-md bg-background/60 p-3 text-xs">
                         <div className="flex items-center justify-between">
                           <span className="font-medium">{t('sprint.open.goalCommitment', 'Sprint goal commitment')}</span>
-                          <span className="font-semibold">{selectedPoints} pts · {selected.size} items</span>
+                          <span className="font-semibold">
+                            {selectedPoints} {t('task.pts', 'pts')} · {selected.size} items
+                          </span>
                         </div>
                         <div className="mt-1 flex items-center justify-between text-muted-foreground">
                           <span>{t('sprint.open.teamTarget', 'Team target')}</span>
-                          <span>{targetPoints} pts</span>
+                          <span>
+                            {targetPoints} {t('task.pts', 'pts')}
+                          </span>
                         </div>
                         <p className="mt-2 text-[11px] text-muted-foreground">
                           {t(
@@ -1079,7 +1338,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                       </div>
                     </div>
 
-                    <div className="rounded-lg border bg-card p-4">
+                    <div className="min-w-0 rounded-lg bg-muted/40 p-4">
                       <div className="mb-1">
                         <h3 className="text-sm font-semibold">{t('sprint.open.candidates', 'Sprint goal candidates')}</h3>
                         <p className="text-[11px] text-muted-foreground">
@@ -1091,9 +1350,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                           value={search}
                           onChange={(event) => setSearch(event.target.value)}
                           placeholder={t('sprint.open.search', 'Filter candidates')}
+                          aria-label={t('sprint.open.search', 'Filter candidates')}
                           className="h-8 text-xs"
                         />
-                        <Button variant="outline" size="sm" onClick={selectTopGoals}>
+                        <Button type="button" variant="outline" size="sm" onClick={selectTopGoals}>
                           <Target className="mr-1 h-3 w-3" />
                           {t('sprint.open.top3', 'Top 3 goals')}
                         </Button>
@@ -1102,9 +1362,9 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                         {candidates.map((task) => {
                           const checked = selected.has(task.id);
                           return (
-                            <label key={task.id} className="flex items-center gap-2 rounded-md px-1 py-1.5 text-xs hover:bg-muted/50">
+                            <label key={task.id} className="flex items-center gap-2 rounded-md px-1 py-1.5 text-xs hover:bg-background/60">
                               <Checkbox checked={checked} onCheckedChange={() => toggleSelected(task.id)} />
-                              <span className="min-w-0 flex-1 truncate">{task.title}</span>
+                              <span className="min-w-0 flex-1 truncate" title={task.title}>{task.title}</span>
                               <span className="text-muted-foreground">{task.triageStatus}</span>
                               <span className="w-8 text-right font-semibold tabular-nums">
                                 {totalPoints(task.id, tasksById)}
@@ -1114,10 +1374,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                         })}
                       </div>
                       <div className="mt-3 flex justify-end gap-2">
-                        <Button variant="outline" size="sm" onClick={() => void saveDraft()} disabled={busy}>
+                        <Button type="button" variant="outline" size="sm" onClick={() => void saveDraft()} disabled={busy}>
                           {t('sprint.open.saveDraft', 'Save draft')}
                         </Button>
-                        <Button size="sm" onClick={() => void launch()} disabled={busy || selected.size === 0}>
+                        <Button type="button" size="sm" onClick={() => void launch()} disabled={busy || selected.size === 0}>
                           {t('sprint.open.startSprint', 'Start sprint')}
                           <ArrowRight className="ml-1 h-3 w-3" />
                         </Button>
@@ -1139,18 +1399,18 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
         <span className="text-xs text-muted-foreground">
           {t('sprint.stepOf', 'Step {{current}} of {{total}}', { current: step + 1, total: STEPS.length })}
         </span>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => setStep(previousStep())} disabled={step === 0}>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setStep(previousStep())} disabled={step === 0}>
             <ArrowLeft className="mr-1 h-3 w-3" />
             {t('sprint.back', 'Back')}
           </Button>
           {sprint && (
-            <Button size="sm" onClick={() => void next()} disabled={!canNext || busy}>
-              {t('sprint.next', 'Next')}
+            <Button type="button" size="sm" onClick={() => void next()} disabled={!canNext || busy}>
+              {primaryLabel}
               <ArrowRight className="ml-1 h-3 w-3" />
             </Button>
           )}

@@ -9,7 +9,12 @@ import { TravelerConfig } from './traveler-types.js';
 import type { PokerConfig } from './poker.js';
 import type { BudgetConfig } from './budget.js';
 import type { SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
+import type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
+import type { QliAggregate } from './qol-scoring.js';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics.js';
 export type { SprintStateEntity } from './sprint-types.js';
+export type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
+export type { QliAggregate } from './qol-scoring.js';
 
 export interface SprintWellbeingStatus {
   answered: boolean;
@@ -56,6 +61,7 @@ export interface TaskEntity {
   userId: string | null;
   parentId: string | null;
   roleId?: string | null;
+  scopeCircleId?: string | null;
   children?: string[];
   updatedAt?: string | null;
   linkedVoteIds?: string[];
@@ -172,6 +178,10 @@ export interface UserSettingsEntity {
   username: string;
   logo: string;
   hasCompletedOnboarding: boolean;
+  oidcSub?: string | null;
+  oidcIssuer?: string | null;
+  email?: string | null;
+  emailVerified?: boolean;
   workload?: number;
   splitTime?: string;
   monthlyBalances?: Record<string, MonthlyBalanceData>;
@@ -249,10 +259,19 @@ export interface PersistenceAdapter {
   getAppSettings(): Promise<AppSettingsEntity>;
   updateAppSettings(patch: Partial<AppSettingsEntity>): Promise<AppSettingsEntity>;
 
+  // Person-level metrics (forecast / hourly balance across readable scopes)
+  getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult>;
+
   // QoL survey
   getQolSurveyResponse(userId: string): Promise<QolSurveyResponseEntity | null>;
   saveQolSurveyResponse(userId: string, data: QolSurveyResponseEntity): Promise<void>;
   getAllQolSurveyResponses(): Promise<Record<string, QolSurveyResponseEntity>>;
+  /**
+   * Aggregate QLI for the metrics card. Optional so existing adapters/mocks that
+   * only expose the raw responses keep compiling; callers fall back to computing
+   * the aggregate from `getAllQolSurveyResponses`.
+   */
+  getQolSurveyAggregate?(): Promise<QliAggregate | null>;
 
   // Filters
   getFilters(): Promise<FilterStateEntity | null>;
@@ -263,15 +282,15 @@ export interface PersistenceAdapter {
   getMetadata(): Promise<StorageMetadata>;
 
   // Fertilization Board
-  getFertilizationBoardState(): Promise<FertilizationBoardEntity | null>;
-  updateFertilizationBoardState(state: FertilizationBoardEntity): Promise<void>;
+  getFertilizationBoardState(scopeCircleId?: string): Promise<FertilizationBoardEntity | null>;
+  updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Dream Board
-  getDreamBoardState(): Promise<DreamBoardEntity | null>;
-  updateDreamBoardState(state: DreamBoardEntity): Promise<void>;
+  getDreamBoardState(scopeCircleId?: string): Promise<DreamBoardEntity | null>;
+  updateDreamBoardState(state: DreamBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Board snapshots (content history for the Dream and Fertilization boards)
-  listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]>;
+  listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
@@ -280,17 +299,17 @@ export interface PersistenceAdapter {
   importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
 
   // Salary Board (transparent salary system)
-  getSalaryBoardState(): Promise<SalaryBoardEntity | null>;
-  updateSalaryBoardState(state: SalaryBoardEntity): Promise<void>;
+  getSalaryBoardState(scopeCircleId?: string): Promise<SalaryBoardEntity | null>;
+  updateSalaryBoardState(state: SalaryBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Sprint ceremony
-  getSprintState(): Promise<SprintStateEntity | null>;
+  getSprintState(scopeCircleId?: string): Promise<SprintStateEntity | null>;
   updateSprintState(
     state: SprintStateEntity,
     options?: { baseUpdatedAt?: string; force?: boolean },
   ): Promise<void>;
-  closeSprint(sprintId: string, outcomes: Record<string, SprintOutcome>, timeZone?: string): Promise<SprintStateEntity>;
-  startSprint(sprintId: string, taskIds?: string[], timeZone?: string): Promise<SprintStateEntity>;
+  closeSprint(sprintId: string, outcomes: Record<string, SprintOutcome>, timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
+  startSprint(sprintId: string, taskIds?: string[], timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
 
   // Sprint well-being (anonymous, one response per user per sprint)
   getSprintWellbeing(sprintId: string, userId: string): Promise<SprintWellbeingStatus>;
@@ -309,12 +328,20 @@ export interface PersistenceAdapter {
   // System
   clearAllData(): Promise<void>;
 
+  // Access control
+  listAccessRoles(): Promise<AccessRoleEntity[]>;
+  upsertAccessRole(role: AccessRoleEntity): Promise<AccessRoleEntity>;
+  deleteAccessRole(roleId: string): Promise<void>;
+  listAccessGrants(userId?: string): Promise<AccessGrantEntity[]>;
+  upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity>;
+  deleteAccessGrant(grantId: string): Promise<void>;
+
   // Circles
   listCircles(): Promise<CircleEntity[]>;
   importCircles(circles: CircleEntity[]): Promise<void>;
 
   // Frameworks
-  listFrameworks(frameworkType?: FrameworkType): Promise<FrameworkEntity[]>;
+  listFrameworks(frameworkType?: FrameworkType, scopeCircleId?: string): Promise<FrameworkEntity[]>;
   getFrameworkById(id: string): Promise<FrameworkEntity | null>;
   createFramework(input: Partial<FrameworkEntity>): Promise<FrameworkEntity>;
   updateFramework(id: string, patch: Partial<FrameworkEntity>): Promise<FrameworkEntity | null>;
@@ -689,6 +716,7 @@ export interface VoteEntity {
   createdAt: string;
   updatedAt: string;
   linkedTaskId?: string;
+  scopeCircleId?: string | null;
 }
 
 export interface VoteResponseEntity {
@@ -787,6 +815,7 @@ export interface VoteModerator {
 }
 
 export interface FertilizationBoardEntity {
+  scopeCircleId?: string | null;
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: FertilizationColumn[];
@@ -808,6 +837,7 @@ export interface FertilizationBoardEntity {
 }
 
 export interface DreamBoardEntity {
+  scopeCircleId?: string | null;
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: DreamColumn[];
@@ -875,6 +905,7 @@ export interface BoardSnapshotSummary {
   cardCount: number;
   groupCount: number;
   sizeBytes: number;
+  scopeCircleId?: string | null;
 }
 
 export type BoardSnapshot =
@@ -889,6 +920,7 @@ export interface CreateBoardSnapshotInput {
   trigger: BoardSnapshotTrigger;
   schemaVersion: number;
   content: DreamSnapshotContent | FertilizationSnapshotContent;
+  scopeCircleId?: string | null;
 }
 
 // Salary System (transparent salary calculator)
@@ -1032,6 +1064,7 @@ export interface SalaryBudget {
 }
 
 export interface SalaryBoardEntity {
+  scopeCircleId?: string | null;
   config: SalaryConfig;
   dimensions: SalaryDimension[];
   employees: SalaryEmployee[];
@@ -1107,6 +1140,7 @@ export interface FrameworkCategory {
 export interface FrameworkEntity {
   id: string;
   name: string;
+  scopeCircleId?: string | null;
   frameworkType: FrameworkType;
   parentId: string | null;
   categories: FrameworkCategory[];

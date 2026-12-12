@@ -22,7 +22,86 @@
       "planner": "Tagesplaner"
     },
     "retry": "Erneut versuchen",
-    "reload": "Neu laden"
+    "reload": "Neu laden",
+    "no": "Nein",
+    "yes": "Ja",
+    "dismiss": "Schließen"
+  },
+  "access": {
+    "title": "Zugriffsverwaltung",
+    "activeScope": "Aktiver Kreis",
+    "circleNavigator": "Kreis-Navigator",
+    "circleMapLabel": "Kreishierarchie",
+    "help": "Rollen kombinieren Lese-, Schreib- und Verwaltungsrechte mit expliziten Verweigerungsregeln. Zuweisungen verknüpfen eine Rolle in einem Geltungsbereich mit einem Benutzer.",
+    "readOnly": "Sie können Rollen und Zuweisungen einsehen, aber nur ein Eigentümer kann sie ändern.",
+    "rolesTitle": "Rollen",
+    "newRole": "Neue Rolle",
+    "newRolePrompt": "Name der neuen Rolle",
+    "roleDraftHint": "Prüfen Sie die Berechtigungen und speichern Sie dann die neue Rolle.",
+    "roleSaved": "Rolle gespeichert.",
+    "roleDeleted": "Rolle gelöscht.",
+    "deleteRoleConfirm": "Diese Rolle und ihre Zuweisungen löschen?",
+    "roleName": "Name",
+    "roleDescription": "Beschreibung",
+    "systemRole": "System",
+    "systemRoleReadOnly": "Systemrollen sind unveränderlich. Duplizieren Sie diese Rolle, um sie anzupassen.",
+    "roleSummary": "{{read}} Lesen · {{write}} Schreiben · {{manage}} Verwalten",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lesen",
+      "write": "Schreiben",
+      "manage": "Verwalten",
+      "forbidden": "Verweigern"
+    },
+    "scopeLevel": {
+      "circle": "Kreis",
+      "root": "Arbeitsbereich",
+      "self": "Persönlich"
+    },
+    "workspaceScope": "Arbeitsbereich",
+    "grantsTitle": "Zuweisungen",
+    "user": "Benutzer",
+    "role": "Rolle",
+    "scope": "Geltungsbereich",
+    "effect": {
+      "allow": "Zulassen",
+      "deny": "Verweigern"
+    },
+    "includeDescendants": "Unterkreise",
+    "addGrant": "Hinzufügen",
+    "grantSaved": "Zuweisung gespeichert.",
+    "grantDeleted": "Zuweisung gelöscht.",
+    "deleteGrantConfirm": "Diese Zuweisung löschen?",
+    "resources": {
+      "tasks": "Aufgaben",
+      "boardsDream": "Traum-Board",
+      "boardsFertilization": "Düngungs-Board",
+      "boardsSnapshots": "Board-Snapshots",
+      "votes": "Abstimmungen",
+      "frameworks": "Frameworks",
+      "salary": "Gehalt",
+      "circles": "Kreise",
+      "roles": "Rollen",
+      "sprints": "Sprints",
+      "metrics": "Kennzahlen",
+      "timetable": "Stundenplan",
+      "resources": "Ressourcen",
+      "workspaceSettings": "Arbeitsbereich-Einstellungen",
+      "users": "Benutzer",
+      "access": "Zugriffsverwaltung",
+      "dataImport": "Datenimport",
+      "dataExport": "Datenexport",
+      "dataClear": "Alle Daten löschen",
+      "mcp": "MCP-Integration",
+      "selfSettings": "Eigene Einstellungen",
+      "selfFilters": "Eigene Filter",
+      "selfQol": "Eigene Lebensqualitätsumfrage",
+      "selfReminders": "Eigene Erinnerungen",
+      "selfTemplates": "Eigene Vorlagen",
+      "selfTimer": "Eigener Timer",
+      "selfPomodoro": "Eigenes Pomodoro",
+      "selfTraveler": "Eigener Traveler"
+    }
   },
   "errors": {
     "staleChunk": "Diese Ansicht konnte nicht geladen werden, möglicherweise weil eine neue Version bereitgestellt wurde. Laden Sie neu, um die neueste Version zu erhalten."
@@ -240,6 +319,7 @@
     "collaborativeTitle": "Kollaborative Kennzahlen",
     "individualTitle": "Individuelle Kennzahlen",
     "subview": {
+      "label": "Kennzahlenansicht",
       "collaborative": "Kollaborativ",
       "individual": "Individuell"
     },
@@ -258,6 +338,7 @@
     "resetStatsDescription": "Dadurch wird Ihr gesamter Fokus-Sitzungsverlauf dauerhaft gelöscht, einschliesslich Heatmap und Statistiken. Diese Aktion kann nicht rückgängig gemacht werden.",
     "deleteAllSessionsButton": "Alle Sitzungen löschen",
     "tab": {
+      "label": "Detailregisterkarten der Kennzahlen",
       "forecast": "Prognose",
       "hourlyBalance": "Stundensaldo",
       "vacations": "Ferien",
@@ -277,7 +358,12 @@
       "qliError": "Fehler",
       "qliNoData": "Keine Daten",
       "qliNoDataDescription": "Keine LQI-Daten verfügbar",
-      "qliDescription": "Ziel: {{goal}}%"
+      "qliDescription": "Ziel: {{goal}}%",
+      "status": {
+        "success": "Ziel erreicht",
+        "warning": "Knapp am Ziel",
+        "danger": "Ziel verfehlt"
+      }
     },
     "forecast": {
       "user": "Benutzer",
@@ -680,7 +766,8 @@
     "switch": "Wechseln",
     "removeLogo": "Logo entfernen",
     "remoteCursors": "Entfernte Cursor",
-    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt."
+    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt.",
+    "signOut": "Abmelden"
   },
   "salary": {
     "loading": "Laden…",
@@ -968,7 +1055,6 @@
     "placeholders": {
       "refineNextRound": "Vorschlagstext für die nächste Runde bearbeiten..."
     },
-    "newPrefix": "Neu",
     "finalizedPrefix": "Abgeschlossen",
     "draftResults": "Vorläufige Ergebnisse",
     "draftIncludedHint": "Enthält {{count}} laufende Auswahl(en). Beim Abschluss zählen nur abgegebene Stimmen.",
@@ -2180,6 +2266,8 @@
     "newSprint": "Neuer Sprint",
     "noSprint": "Noch kein Sprint",
     "noSprintHelp": "Erstelle einen Entwurf, wähle den Umfang und starte ihn.",
+    "stepsLabel": "Schritte der Sprint-Zeremonie",
+    "loading": "Sprint wird geladen…",
     "createDraft": "Entwurf erstellen",
     "scope": "Umfang",
     "scopeEmpty": "Noch kein Umfang gewählt.",
@@ -2191,6 +2279,11 @@
       "close": "Abschluss",
       "retro": "Retro",
       "open": "Start"
+    },
+    "status": {
+      "draft": "Entwurf",
+      "active": "Aktiv",
+      "closed": "Geschlossen"
     },
     "kpi": {
       "committed": "Zugesagt",
@@ -2218,6 +2311,8 @@
       "costPerDay": "Kosten pro Hindernistag",
       "impediments": "Hindernisse in Tagen",
       "impedimentLabel": "Bezeichnung",
+      "addImpediment": "Hindernis hinzufügen",
+      "removeImpediment": "{{label}} entfernen",
       "people": "Personen % (EFT-Vertrag)",
       "practiceHelp": "Der Praxisprozentsatz ist der real erreichbare Prozentsatz aufgrund nicht nachvollziehbarer Mikroaufgaben. Er liegt normalerweise unter der theoretischen / vertraglichen Arbeitslast."
     },
@@ -2237,7 +2332,8 @@
       "bullet3": "Übertragene Ziele behalten sprintTarget; die übrigen werden entfernt.",
       "bullet4": "Die Velocity wird aus erledigten High-Impact-Aufgaben berechnet, Admin ausgeschlossen.",
       "close": "Sprint abschließen",
-      "openGoals": "Offene Ziele"
+      "openGoals": "Offene Ziele",
+      "outcomeFor": "Ergebnis für {{title}}"
     },
     "retro": {
       "title": "Retrospektive",
@@ -2258,7 +2354,8 @@
       "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
       "who5None": "Noch keine Antworten",
       "who5Privacy": "Eine Antwort pro Person und Sprint. Nur das Team-Aggregat ist sichtbar; individuelle Antworten werden nie angezeigt.",
-      "who5Title": "WHO-5-Wohlbefindensindex"
+      "who5Title": "WHO-5-Wohlbefindensindex",
+      "saveNext": "Speichern & weiter planen"
     },
     "open": {
       "closeFirst": "Schließe den aktiven Sprint, bevor du den nächsten öffnest.",
@@ -2305,6 +2402,12 @@
         "carry-all": "Jedes offene Ziel kommt in den nächsten Entwurf.",
         "backlog-all": "Jedes offene Ziel geht zurück ins Backlog."
       },
+      "policyLabel": {
+        "preselected": "Vorbereitete Ergebnisse",
+        "storyboard": "Storyboard-Reihenfolge",
+        "carry-all": "Alles übertragen",
+        "backlog-all": "Alles ins Backlog"
+      },
       "createDraft": "Nächsten Entwurf erstellen",
       "notify": "Team benachrichtigen",
       "preview": "Vorschau",
@@ -2321,12 +2424,15 @@
     },
     "burndown": {
       "title": "Impact-Burndown",
+      "label": "Sprint-Burndown-Diagramm",
+      "expand": "Burndown vergrössern",
       "hint": "Alle erledigten Impact-Aufgaben · Ziel {{target}} Pkt.",
       "actual": "Ist",
       "ideal": "Ideal",
       "projected": "Prognose"
     },
     "who5": {
+      "answerLabel": "Antwort für: {{question}}",
       "q1": "Ich habe mich freudig und guter Dinge gefühlt",
       "q2": "Ich habe mich ruhig und entspannt gefühlt",
       "q3": "Ich habe mich aktiv und voller Energie gefühlt",
@@ -2445,5 +2551,11 @@
         "description": "Öffnen Sie die Einstellungen, um Profil, Module, Daten und Integrationen anzupassen. Dort können Sie diese Tour auch erneut starten."
       }
     }
+  },
+  "header": {
+    "options": "Kopfzeilenoptionen",
+    "language": "Sprache",
+    "cardDensity": "Kartendichte",
+    "focusMode": "Fokusmodus"
   }
 }

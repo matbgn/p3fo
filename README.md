@@ -197,8 +197,9 @@ A **Node.js / Express** server providing:
 
 ### Security & Trust Model
 
-P3Fo has **no user accounts, login, or role-based authorization**. The only access
-control is capability-based:
+P3Fo supports OIDC login and circle-scoped role-based access control. Set
+`P3FO_AUTH_MODE=oidc` plus the `P3FO_OIDC_*` variables to enforce it. Capability-based
+access remains in force for public vote links:
 
 - **Moderation link** — adding a vote moderator mints a random `token` and produces the
   link `/v/:slug/m/:token`. Anyone holding that link can moderate that vote (see
@@ -208,19 +209,74 @@ control is capability-based:
 - **`ownerId`** — returned by the public vote endpoints. It is an attribution field,
   **not** an authentication claim.
 
-Consequences of having no auth layer:
+With `P3FO_AUTH_MODE=none` (the development fallback) the API is unauthenticated. Do not
+expose that mode to an untrusted network. In production the server refuses to start when
+neither `P3FO_AUTH_MODE` nor a complete OIDC configuration is present, so a forgotten
+`P3FO_OIDC_*` variable cannot silently disable authentication; a trusted local deployment
+must opt in explicitly with `P3FO_AUTH_MODE=none`. In OIDC mode the server authenticates
+sessions and applies the circle-scoped permission matrix to tasks, boards, votes,
+frameworks, circles, users, settings and data administration.
 
-- Any client that can reach the API can read and write all workspace data.
-- `GET /api/votes/:id/moderators` returns moderator records including their tokens, so
-  moderation links are only as private as API reachability. Public vote endpoints never
-  return tokens.
+- `GET /api/votes/:id/moderators` remains capability/admin protected; public vote
+  endpoints never return tokens.
 - Live participation data (draft progress, last-seen, editing state) requires a
   moderator token; public endpoints only expose submitted ballots.
+- The optional `P3FO_API_KEY` remains for local `/mcp` use. In OIDC mode `/mcp` requires
+  an OIDC client-credentials bearer token mapped to a service user.
 
-If you deploy P3Fo beyond a single trusted machine, front `/api` with your own
-authentication (for example oauth2-proxy/OIDC, a VPN, or an SSO gateway) — the server
-assumes this in shared deployments. The optional `P3FO_API_KEY` authenticates the
-`/mcp` routes only; it does not protect `/api` or authenticate the browser SPA.
+For browser-only/static deployments, set `VITE_P3FO_AUTH_MODE=oidc-pkce` with the public
+client variables. PKCE identifies the user, but localStorage remains client-controlled:
+permissions there are advisory, not a security boundary.
+
+#### RBAC model
+
+Roles combine `read`, `write`, `manage` and `forbidden` resource lists with inheritance.
+Grants attach a role to a user at a circle scope, with allow/deny effects and descendant
+coverage. The deepest applicable scope wins; at equal depth deny wins. The owner role is
+root-only and the last owner grant cannot be removed.
+
+Per-user private data (settings, filters, QoL, personal reminders/templates/timers) stays
+self-scoped. Workspace configuration and user/access administration require root grants.
+Domain assets (tasks, boards, votes, frameworks, salary, snapshots, sprints) are circle-scoped.
+
+Live collaboration uses one Yjs room per `(scope, resource)` pair
+(`p3fo-<scopeId>:<resource>`), plus a public vote room (`p3fo:vote:<slug>`). A client only
+receives the resource maps it may read for that scope, and a parent-scope viewer
+subscribes the readable subtree's rooms and aggregates them in the browser. Workspace
+rooms require a session and that resource's read permission for the scope; public vote
+rooms are read-only. The server prunes Yjs map entries whose `scopeCircleId` does not match
+the room and drops sync updates from read-only connections. REST remains authoritative for
+persistence; Yjs is not a field-level authorization boundary for writable collaborators.
+
+#### Upgrading from the single-scope layout
+
+Older builds stored rows under the legacy `'root'` scope. The server no longer backfills
+at startup. Finish the rolling deploy first: every replica must run the new version before
+you migrate, because a pre-upgrade replica still writes `'root'` rows that the new
+per-scope board routes do not serve. Then run `POST /api/migrate-legacy-scopes` once
+(workspace `access` manage) **before** writing scoped boards or sprints: a scoped write
+first can leave a historical `'root'` row shadowed by the new real-root row. The migration
+runs in short per-phase, per-batch transactions (not one transaction) so a large table does
+not hold row locks for the whole rewrite; it is idempotent and safely resumes if interrupted.
+If the endpoint returns `409` with `conflicts`, reconcile the listed rows manually; they are
+preserved for rollback but are not served.
+
+#### Bootstrapping an owner on an upgraded OIDC workspace
+
+Upgrading to RBAC starts with an empty `accessGrants` table. A first login is **not**
+auto-promoted to Owner (that would let whoever signs in first claim the workspace), so no
+account holds `access` or `data.clear` manage and the migration endpoint cannot be invoked
+until an owner exists. To break the deadlock without exposing the workspace:
+
+1. Set `P3FO_ALLOW_FIRST_LOGIN_OWNER=true` and restart the server. This is an explicit,
+   temporary escape hatch; the first account to log in is granted Owner at the root scope.
+2. Sign in as the intended administrator so the Owner grant is written.
+3. Run `POST /api/migrate-legacy-scopes` (now reachable; it needs workspace `access` manage).
+4. Unset `P3FO_ALLOW_FIRST_LOGIN_OWNER` and restart so later accounts cannot self-promote.
+
+`POST /api/admin/clear-all-data` is refused in OIDC mode unless that escape hatch is enabled,
+because it drops access grants, sessions and OIDC identity rows; without the escape hatch no
+account could reclaim Owner afterwards.
 
 ### Event Bus & Metrics
 
@@ -322,8 +378,18 @@ assumes this in shared deployments. The optional `P3FO_API_KEY` authenticates th
 
 ## 🐳 Docker Deployment
 
+The container runs with `NODE_ENV=production`, where the server refuses to start
+until an auth configuration is supplied (see the Security & Trust Model section).
+Set `P3FO_AUTH_MODE` before bringing it up, otherwise the container exits and
+`restart: unless-stopped` turns that into a crash loop:
+
 ```bash
-# Build and run with Docker Compose
+# Trusted local deployment only (unauthenticated — do not expose publicly):
+P3FO_AUTH_MODE=none docker compose up -d --build
+
+# Or authenticated: export P3FO_AUTH_MODE=oidc together with P3FO_OIDC_ISSUER,
+# P3FO_OIDC_CLIENT_ID, P3FO_OIDC_CLIENT_SECRET, P3FO_OIDC_REDIRECT_URI,
+# P3FO_SESSION_SECRET and P3FO_PUBLIC_ORIGIN (or put them in a `.env` file), then:
 docker compose up -d --build
 
 # View logs
@@ -332,7 +398,7 @@ docker compose logs -f
 
 The Docker image uses a **multi-stage build** (Node 24-slim), runs as a non-root `appuser`, and persists SQLite data in a named volume (`p3fo_data`).
 
-Override database configuration via environment variables in `docker-compose.yml` or `.env`.
+Override database and auth configuration via environment variables in `docker-compose.yml` or `.env`.
 
 ---
 

@@ -31,9 +31,11 @@ import {
   toDateOnly,
 } from '@/lib/sprint-types';
 import { sweepSprintState } from '@/lib/sprint-autoclose';
+import { getActiveScopeId, isScopeInActiveScope, isScopeReady } from '@/lib/scope-state';
+import { useScope } from '@/hooks/useScope';
 import { getPreferredWorkingDaysInRange } from '@/utils/workingdays';
 
-let sprintState: SprintStateEntity = createEmptySprintState();
+let sprintState: SprintStateEntity = createEmptySprintState(getActiveScopeId());
 let hydrated = false;
 let persistTail: Promise<unknown> = Promise.resolve();
 let pendingPersists = 0;
@@ -65,6 +67,7 @@ const getSnapshot = () => sprintState;
  * task change the way `useSprints()` would.
  */
 async function sweepSprintStateNow(timeZone: string) {
+  if (!isScopeReady()) return null;
   const adapter = await getPersistenceAdapter();
   // Do not replace optimistic state while an edit is still being persisted.
   if (pendingPersists > 0) return null;
@@ -72,9 +75,9 @@ async function sweepSprintStateNow(timeZone: string) {
     // The server scheduler is authoritative in HTTP mode; refresh instead of
     // running a second sweep that could overwrite newer server state.
     try {
-      const stored = await adapter.getSprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
       if (!hydrated) {
-        sprintState = stored ?? createEmptySprintState();
+        sprintState = stored ?? createEmptySprintState(getActiveScopeId());
         confirmedUpdatedAt = sprintState.updatedAt;
         hydrated = true;
         emit();
@@ -97,8 +100,8 @@ async function sweepSprintStateNow(timeZone: string) {
   // the persisted document here before running the catch-up sweep.
   if (!hydrated) {
     try {
-      const stored = await adapter.getSprintState();
-      sprintState = stored ?? createEmptySprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
+      sprintState = stored ?? createEmptySprintState(getActiveScopeId());
       confirmedUpdatedAt = sprintState.updatedAt;
       hydrated = true;
       emit();
@@ -108,7 +111,7 @@ async function sweepSprintStateNow(timeZone: string) {
     }
   }
 
-  const taskList = buildSprintTasks(await adapter.listTasks());
+  const taskList = buildSprintTasks((await adapter.listTasks()).filter((task) => isScopeInActiveScope(task.scopeCircleId)));
   if (taskList.length === 0) return null;
   const result = sweepSprintState(sprintState, taskList, Date.now(), timeZone);
   if (!result.changed) return result;
@@ -122,7 +125,7 @@ async function sweepSprintStateNow(timeZone: string) {
       (update) => Boolean(taskById.get(update.id)?.sprintTarget) !== update.sprintTarget,
     );
     if (changed.length > 0) await adapter.bulkUpdateSprintTargets(changed);
-    await adapter.updateSprintState(result.state);
+    await adapter.updateSprintState({ ...result.state, scopeCircleId: getActiveScopeId() });
     sprintState = result.state;
     confirmedUpdatedAt = result.state.updatedAt;
     emit();
@@ -159,10 +162,16 @@ export function useSprints() {
   const { reloadTasks } = useTasks();
   const { tasks: allTasks, isFullList } = useAllTasks();
   const { settings } = useSettingsContext();
+  const { scopeId, ready: scopeReady } = useScope();
   const { userId } = useCurrentUser();
   const [loading, setLoading] = React.useState(!hydrated);
 
-  const tasks = React.useMemo(() => allTasks.map(toSprintTask), [allTasks]);
+  const tasks = React.useMemo(
+    () => allTasks
+      .filter((task) => isScopeInActiveScope(task.scopeCircleId))
+      .map(toSprintTask),
+    [allTasks],
+  );
   const tasksRef = React.useRef(tasks);
   tasksRef.current = tasks;
   const isFullListRef = React.useRef(isFullList);
@@ -180,7 +189,7 @@ export function useSprints() {
       const baseUpdatedAt = confirmedUpdatedAt;
       try {
         const adapter = await getPersistenceAdapter();
-        await adapter.updateSprintState(next, { baseUpdatedAt });
+        await adapter.updateSprintState({ ...next, scopeCircleId: getActiveScopeId() }, { baseUpdatedAt });
         confirmedUpdatedAt = next.updatedAt;
       } catch (error) {
         console.error('Error persisting sprint state:', error);
@@ -191,7 +200,7 @@ export function useSprints() {
           // of leaving this client stuck on a stale document.
           try {
             const adapter = await getPersistenceAdapter();
-            const stored = await adapter.getSprintState();
+            const stored = await adapter.getSprintState(getActiveScopeId());
             if (stored) {
               sprintState = stored;
               confirmedUpdatedAt = stored.updatedAt;
@@ -218,10 +227,14 @@ export function useSprints() {
   }, []);
 
   const load = React.useCallback(async () => {
+    if (!isScopeReady()) {
+      setLoading(false);
+      return;
+    }
     try {
       const adapter = await getPersistenceAdapter();
-      const stored = await adapter.getSprintState();
-      sprintState = stored ?? createEmptySprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
+      sprintState = stored ?? createEmptySprintState(getActiveScopeId());
       confirmedUpdatedAt = sprintState.updatedAt;
       hydrated = true;
       emit();
@@ -233,8 +246,9 @@ export function useSprints() {
   }, []);
 
   React.useEffect(() => {
+    if (!scopeReady || !scopeId || !isScopeReady()) return;
     if (!hydrated) void load();
-  }, [load]);
+  }, [load, scopeId, scopeReady]);
 
   const buildCapacity = React.useCallback(
     (input: {
@@ -266,7 +280,7 @@ export function useSprints() {
     // reports when it holds the complete workspace list instead.
     if (isFullListRef.current) return tasksRef.current;
     const adapter = await getPersistenceAdapter();
-    return buildSprintTasks(await adapter.listTasks());
+    return buildSprintTasks((await adapter.listTasks()).filter((task) => isScopeInActiveScope(task.scopeCircleId)));
   }, []);
 
   const computeNextDraftCapacity = React.useCallback(
@@ -457,6 +471,7 @@ export function useSprints() {
           id,
           outcomes,
           settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
         );
         sprintState = next;
         confirmedUpdatedAt = next.updatedAt;
@@ -472,7 +487,7 @@ export function useSprints() {
           // instead of leaving the client stuck on a stale sprint.
           try {
             const adapter = await getPersistenceAdapter();
-            const stored = await adapter.getSprintState();
+            const stored = await adapter.getSprintState(getActiveScopeId());
             if (stored) {
               sprintState = stored;
               emit();
@@ -497,7 +512,12 @@ export function useSprints() {
       }
       try {
         const adapter = await getPersistenceAdapter();
-        const next = await adapter.startSprint(id, undefined, settings.timezone ?? 'Europe/Zurich');
+        const next = await adapter.startSprint(
+          id,
+          undefined,
+          settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
+        );
         sprintState = next;
         confirmedUpdatedAt = next.updatedAt;
         emit();
