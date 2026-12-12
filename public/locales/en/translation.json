@@ -319,6 +319,7 @@
     "collaborativeTitle": "Collaborative Metrics",
     "individualTitle": "Individual Metrics",
     "subview": {
+      "label": "Metrics view",
       "collaborative": "Collaborative",
       "individual": "Individual"
     },
@@ -337,6 +338,7 @@
     "resetStatsDescription": "This will permanently delete all your focus session history, including the heatmap and statistics. This action cannot be undone.",
     "deleteAllSessionsButton": "Delete All Sessions",
     "tab": {
+      "label": "Metric detail tabs",
       "forecast": "Forecast",
       "hourlyBalance": "Hourly Balance",
       "vacations": "Vacations",
@@ -356,7 +358,12 @@
       "qliError": "Error",
       "qliNoData": "No data",
       "qliNoDataDescription": "No QLI data available",
-      "qliDescription": "Goal: {{goal}}%"
+      "qliDescription": "Goal: {{goal}}%",
+      "status": {
+        "success": "On target",
+        "warning": "Near target",
+        "danger": "Off target"
+      }
     },
     "forecast": {
       "user": "User",
@@ -2259,6 +2266,8 @@
     "newSprint": "New sprint",
     "noSprint": "No sprint yet",
     "noSprintHelp": "Create a draft, pick the scope, then start it.",
+    "stepsLabel": "Sprint ceremony steps",
+    "loading": "Loading sprint…",
     "createDraft": "Create draft",
     "scope": "Scope",
     "scopeEmpty": "No scope selected yet.",
@@ -2270,6 +2279,11 @@
       "close": "Close",
       "retro": "Retro",
       "open": "Open"
+    },
+    "status": {
+      "draft": "Draft",
+      "active": "Active",
+      "closed": "Closed"
     },
     "kpi": {
       "committed": "Committed",
@@ -2297,6 +2311,8 @@
       "costPerDay": "Cost per impediment day",
       "impediments": "Impediments in days",
       "impedimentLabel": "Label",
+      "addImpediment": "Add impediment",
+      "removeImpediment": "Remove {{label}}",
       "people": "People % (EFT Contract)",
       "practiceHelp": "Practice % is the pourcentage achievable in reality due to untraceable microtasks. It's usually lower than theory / contract workload."
     },
@@ -2316,7 +2332,8 @@
       "bullet3": "Carried items keep sprintTarget; the rest are cleared.",
       "bullet4": "Velocity is computed from High Impact Done tasks, Admin excluded.",
       "close": "Close sprint",
-      "openGoals": "Open goals"
+      "openGoals": "Open goals",
+      "outcomeFor": "Outcome for {{title}}"
     },
     "retro": {
       "title": "Retrospective",
@@ -2337,7 +2354,8 @@
       "who5Aggregate": "{{count}} responses · team aggregate only",
       "who5None": "No responses yet",
       "who5Privacy": "One response per person per sprint. Only the team aggregate is visible; individual answers are never shown.",
-      "who5Title": "WHO-5 well-being index"
+      "who5Title": "WHO-5 well-being index",
+      "saveNext": "Save & plan next"
     },
     "open": {
       "closeFirst": "Close the active sprint before opening the next one.",
@@ -2384,6 +2402,12 @@
         "carry-all": "Every open goal goes to the next draft.",
         "backlog-all": "Every open goal goes back to the backlog."
       },
+      "policyLabel": {
+        "preselected": "Prepared outcomes",
+        "storyboard": "Storyboard order",
+        "carry-all": "Carry everything",
+        "backlog-all": "Backlog everything"
+      },
       "createDraft": "Create the next draft",
       "notify": "Notify the team",
       "preview": "Preview",
@@ -2400,12 +2424,15 @@
     },
     "burndown": {
       "title": "Impact burndown",
+      "label": "Sprint burndown chart",
+      "expand": "Expand burndown",
       "hint": "All Impact Done tasks · target {{target}} pts",
       "actual": "Actual",
       "ideal": "Ideal",
       "projected": "Projected"
     },
     "who5": {
+      "answerLabel": "Answer for: {{question}}",
       "q1": "I have felt cheerful and in good spirits",
       "q2": "I have felt calm and relaxed",
       "q3": "I have felt active and vigorous",

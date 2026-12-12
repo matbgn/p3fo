@@ -63,7 +63,8 @@ const hiddenStyle: React.CSSProperties = {
 const activeStyle: React.CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  height: "100%",
+  flex: 1,
+  minHeight: 0,
 };
 
 const Index: React.FC = () => {
@@ -301,7 +302,7 @@ const Index: React.FC = () => {
 
   return (
       <div className={`flex flex-col h-screen bg-background ${isGlobalFocusMode ? 'focus-mode-active' : ''}`}>
-      <header className={`border-b transition-all duration-300 ${isGlobalFocusMode ? 'hidden' : 'block'}`}>
+      <header className={`shrink-0 border-b transition-all duration-300 ${isGlobalFocusMode ? 'hidden' : 'block'}`}>
         <div className="container mx-auto px-4 py-3 sm:py-4">
           <ViewSwitcher
             value={view}
@@ -354,7 +355,7 @@ const Index: React.FC = () => {
         </div>
       )}
 
-      <main className={`flex flex-col px-4 sm:px-8 md:px-12 py-4 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0 h-screen' : 'h-[calc(100vh-4rem)] min-h-0'}`}>
+      <main className={`flex flex-1 min-h-0 flex-col px-4 sm:px-8 md:px-12 py-4 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0' : ''}`}>
         {!isGlobalFocusMode && (
           <div data-tour="next-task" className="mb-3 space-y-2">
             <NextTaskSpotlight onFocusOnTask={handleFocusOnTask} onNavigateToFocusSessions={handleNavigateToFocusSessions} onNavigateToBurndown={handleNavigateToBurndown} onNavigateToForecast={handleNavigateToForecast} />
