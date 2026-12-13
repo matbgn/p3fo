@@ -138,3 +138,11 @@
 - **prioritization:** gate Bradley-Terry stop rule + improve Zermelo convergence (fa51346)
 
 ---
+
+## v0.39.0 (2026-11-07)
+
+### Features
+
+- **planner:** add weekly planner with recurrence (3ca0a65)
+
+---
