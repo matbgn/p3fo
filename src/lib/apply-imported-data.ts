@@ -23,7 +23,7 @@ import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonom
 import { migrateOfflineVotes } from '@/lib/board-migrations';
 import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
-import type { ManualDrivingMetricsReport } from '@/lib/sprint-types';
+import type { ManualDrivingMetricsReport, SprintRetroContributionExport } from '@/lib/sprint-types';
 
 export { CURRENT_SCHEMA_VERSION };
 
@@ -464,6 +464,21 @@ export async function applyImportedData(
   // ---- Sprint ceremony (restore replaces server state) ----
   if (importedData.sprintState) {
     await adapter.updateSprintState(importedData.sprintState, { force: true });
+  }
+
+  // ---- Per-user retrospective contributions (separate store) ----
+  // Replaces the scope's contributions so a restore cannot mix the backup with
+  // rows left over from the pre-restore workspace. Older backups omit the field
+  // and are left untouched, since they predate per-person contributions.
+  if (Array.isArray(importedData.sprintRetroContributions)) {
+    const scopeId =
+      (importedData.sprintState as { scopeCircleId?: string | null } | undefined)?.scopeCircleId
+      ?? importedData.boardScopeId
+      ?? getActiveScopeId();
+    await adapter.importSprintRetroContributions(
+      importedData.sprintRetroContributions as SprintRetroContributionExport[],
+      scopeId,
+    );
   }
 
   // ---- Restore active user identity ----

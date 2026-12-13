@@ -3,21 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { usePersistence } from '@/hooks/usePersistence';
+import { QOL_DIMENSION_KEYS } from '@/lib/qol-scoring';
 
-// Stable internal keys (also used as response storage keys) — keep English so existing
-// saved responses remain valid across locales.
-const surveyQuestionKeys = [
-    "documentation",
-    "deepWork",
-    "automation",
-    "changeConfidence",
-    "incidentResponses",
-    "localTools",
-    "planning",
-    "crossTeam",
-    "easeOfDelivery",
-    "maintainability",
-] as const;
+// Stable internal keys (also used as response storage keys) come from the shared
+// QLI module so the survey and the sprint retro help never drift.
+const surveyQuestionKeys = QOL_DIMENSION_KEYS;
 
 // Stable internal keys for satisfaction levels (radio values, stored in responses).
 const satisfactionLevelKeys = [

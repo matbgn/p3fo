@@ -1,4 +1,4 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate } from './persistence-types';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate, SprintRetroStatus, SprintRetroContributionExport } from './persistence-types';
 import { computeQliAggregate } from './qol-scoring';
 import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from './driving-metrics';
 import { toMetricTasks } from './metrics';
@@ -12,17 +12,20 @@ import {
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from './board-snapshots';
-import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
+import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintWellbeingAggregate, SprintRetroAuthor, SprintRetroContributionFields } from './sprint-types';
 import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from './individual-metrics';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
   applyClose,
   applyReopen,
   buildScopeSnapshot,
+  buildSprintRetroStatus,
   buildSprintTasks,
   buildWellbeingAggregate,
   createEmptySprintState,
+  isRetroRevealed,
   isTerminalTask,
+  normalizeRetroContribution,
   previousClosedTargetPoints,
   reopenBlockedReason,
   scopeSprintTargetUpdates,
@@ -31,7 +34,7 @@ import {
 import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-types';
 import { DEFAULT_TRAVELER_CONFIG } from './traveler-types';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy } from './workspace-taxonomy';
-import { getActiveRootScopeId, normalizeActiveScopeId } from './scope-state';
+import { getActiveRootScopeId, getActiveScopeId, normalizeActiveScopeId } from './scope-state';
 
 // Storage keys
 const TASKS_STORAGE_KEY = 'dyad_task_board_v1';
@@ -44,6 +47,16 @@ const DREAM_BOARD_STORAGE_KEY = 'dreamBoard';
 const SALARY_BOARD_STORAGE_KEY = 'salaryBoard';
 const SPRINT_STATE_STORAGE_KEY = 'sprintState';
 const SPRINT_WELLBEING_STORAGE_KEY = 'p3fo_sprint_wellbeing_v1';
+const SPRINT_RETRO_STORAGE_KEY = 'p3fo_sprint_retro_contributions_v1';
+
+/**
+ * Namespace the browser retro store by scope and sprint to match the server's
+ * `(scopeCircleId, sprintId, userId)` primary key. Sprint ids are only unique
+ * per scope, so a bare `sprintId` would let two circles overwrite each other.
+ */
+function retroStoreKey(scopeCircleId: string, sprintId: string): string {
+  return `${scopeCircleId}::${sprintId}`;
+}
 const CIRCLES_STORAGE_KEY = 'p3fo_circles_v1';
 const REMINDERS_STORAGE_KEY = 'p3fo_reminders_v1';
 const FRAMEWORKS_STORAGE_KEY = 'p3fo_frameworks_v1';
@@ -544,6 +557,10 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       // 2. Delete old user settings (target UUID's settings prevail)
       localStorage.removeItem(`${USER_SETTINGS_STORAGE_KEY}_${oldUserId}`);
 
+      // 3. Delete old user's attributed retro notes so they do not linger as
+      // unknown-author entries after the id migration.
+      this.removeRetroContributionsForUser(oldUserId);
+
       console.log(`Switched from ${oldUserId} to ${newUserId} (old user data discarded)`);
     } catch (error) {
       console.error('Error migrating user data:', error);
@@ -559,6 +576,9 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     try {
       localStorage.removeItem(`${USER_SETTINGS_STORAGE_KEY}_${userId}`);
       localStorage.removeItem(`${QOL_SURVEY_STORAGE_KEY}_${userId}`);
+      // Attributed retro notes are keyed by userId; drop them too so a deleted
+      // account cannot keep surfacing in closed-sprint reports.
+      this.removeRetroContributionsForUser(userId);
       console.log(`Deleted user ${userId}`);
     } catch (error) {
       console.error('Error deleting user from localStorage:', error);
@@ -581,6 +601,10 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       }
 
       keysToRemove.forEach(key => localStorage.removeItem(key));
+
+      // Clearing every user also clears their attributed retro notes, matching
+      // the server's `clearAllUsers` which deletes every contribution row.
+      localStorage.removeItem(SPRINT_RETRO_STORAGE_KEY);
     } catch (error) {
       console.error('Error clearing users from localStorage:', error);
       throw error;
@@ -1248,6 +1272,148 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     return this.getSprintWellbeing(sprintId, userId);
   }
 
+  private readRetroContributionStore(): Record<
+    string,
+    Record<string, { fields: SprintRetroContributionFields; updatedAt: string }>
+  > {
+    if (typeof window === 'undefined') return {};
+    try {
+      const raw = localStorage.getItem(SPRINT_RETRO_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Drop one user's attributed retro entries from every (scope, sprint) bucket.
+   * Mirrors the server's per-user DELETE: a removed or migrated account must not
+   * keep appearing as an unknown-author note in closed-sprint reports.
+   */
+  private removeRetroContributionsForUser(userId: string): void {
+    if (typeof window === 'undefined') return;
+    const store = this.readRetroContributionStore();
+    let changed = false;
+    for (const [storeKey, byUser] of Object.entries(store)) {
+      if (!Object.prototype.hasOwnProperty.call(byUser, userId)) continue;
+      delete byUser[userId];
+      changed = true;
+      if (Object.keys(byUser).length === 0) delete store[storeKey];
+    }
+    if (changed) {
+      localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
+    }
+  }
+
+  async getSprintRetro(
+    sprintId: string,
+    userId: string,
+    scopeCircleId?: string,
+  ): Promise<SprintRetroStatus> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    // Mirror the server's (scope, sprint, user) key: sprint ids are only unique
+    // per scope, so the store is namespaced by both to avoid colliding across
+    // circles that share an id (e.g. restored/imported state).
+    const store = this.readRetroContributionStore()[retroStoreKey(scope, sprintId)] ?? {};
+    const contributionsByUser = Object.entries(store);
+    const records = contributionsByUser.map(([recordUserId, record]) => ({
+      userId: recordUserId,
+      fields: record.fields,
+      updatedAt: record.updatedAt,
+    }));
+    // Resolve the caller directly; the full localStorage user scan is only
+    // needed to attribute *other* contributors, which stay hidden until close.
+    const authors = new Map<string, SprintRetroAuthor | null>();
+    if (userId && store[userId]) {
+      authors.set(userId, await this.getUserSettings(userId));
+    }
+    if (isRetroRevealed(sprint.status) && contributionsByUser.some(([recordUserId]) => recordUserId !== userId)) {
+      for (const user of await this.listUsers()) authors.set(user.userId, user);
+    }
+    // The reveal rule lives in the shared builder so this adapter cannot drift
+    // from the HTTP route and leak pre-close notes.
+    return buildSprintRetroStatus({
+      sprintId,
+      status: sprint.status,
+      viewerId: userId,
+      records,
+      authors,
+    });
+  }
+
+  async submitSprintRetro(
+    sprintId: string,
+    userId: string,
+    fields: SprintRetroContributionFields,
+    scopeCircleId?: string,
+  ): Promise<SprintRetroStatus> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    if (!userId) throw new Error('userId is required');
+    if (typeof window === 'undefined') return this.getSprintRetro(sprintId, userId, scope);
+    const store = this.readRetroContributionStore();
+    const storeKey = retroStoreKey(scope, sprintId);
+    const bySprint = store[storeKey] ?? {};
+    bySprint[userId] = {
+      fields: normalizeRetroContribution(fields as Record<string, unknown>),
+      updatedAt: new Date().toISOString(),
+    };
+    store[storeKey] = bySprint;
+    localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
+    return this.getSprintRetro(sprintId, userId, scope);
+  }
+
+  async getAllSprintRetroContributions(
+    scopeCircleId?: string,
+  ): Promise<SprintRetroContributionExport[]> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const store = this.readRetroContributionStore();
+    const prefix = `${scope}::`;
+    const records: SprintRetroContributionExport[] = [];
+    for (const [storeKey, byUser] of Object.entries(store)) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const sprintId = storeKey.slice(prefix.length);
+      for (const [userId, entry] of Object.entries(byUser)) {
+        records.push({
+          sprintId,
+          userId,
+          fields: normalizeRetroContribution(entry.fields),
+          updatedAt: entry.updatedAt,
+        });
+      }
+    }
+    return records;
+  }
+
+  async importSprintRetroContributions(
+    records: SprintRetroContributionExport[],
+    scopeCircleId?: string,
+  ): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const store = this.readRetroContributionStore();
+    const prefix = `${scope}::`;
+    // Restore replaces the scope's stored contributions so rows absent from the
+    // backup do not linger (e.g. a note deleted in the source workspace).
+    for (const key of Object.keys(store)) {
+      if (key.startsWith(prefix)) delete store[key];
+    }
+    for (const record of records) {
+      const storeKey = retroStoreKey(scope, record.sprintId);
+      const bySprint = store[storeKey] ?? (store[storeKey] = {});
+      bySprint[record.userId] = {
+        fields: normalizeRetroContribution(record.fields),
+        updatedAt: record.updatedAt,
+      };
+    }
+    localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
+  }
+
   // Reminders
   async listReminders(userId?: string): Promise<ReminderEntity[]> {
     if (typeof window === 'undefined') {
@@ -1402,6 +1568,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       localStorage.removeItem(SALARY_BOARD_STORAGE_KEY);
       localStorage.removeItem(SPRINT_STATE_STORAGE_KEY);
       localStorage.removeItem(SPRINT_WELLBEING_STORAGE_KEY);
+      localStorage.removeItem(SPRINT_RETRO_STORAGE_KEY);
       localStorage.removeItem(REMINDERS_STORAGE_KEY);
       localStorage.removeItem(CIRCLES_STORAGE_KEY);
       localStorage.removeItem(FRAMEWORKS_STORAGE_KEY);

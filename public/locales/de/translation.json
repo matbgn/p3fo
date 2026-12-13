@@ -2359,7 +2359,12 @@
       "save": "Retro speichern",
       "saved": "Retrospektive gespeichert",
       "saveError": "Retrospektive konnte nicht gespeichert werden",
-      "saveNext": "Speichern & weiter planen"
+      "saveNext": "Speichern & weiter planen",
+      "you": "Du",
+      "yourContribution": "Dein Beitrag",
+      "contributionReveal": "Deinem Trigramm zugeordnet. Alle Beiträge erscheinen im Abschlussbericht, sobald der Sprint geschlossen ist.",
+      "improvementsHelpTitle": "Dimensionen der Lebensqualität",
+      "improvementsHelpHint": "Überlege, wo Komfort oder Effizienz verloren gehen:"
     },
     "open": {
       "closeFirst": "Schließe den aktiven Sprint, bevor du den nächsten öffnest.",
@@ -2546,7 +2551,11 @@
       "practice": "Praxis",
       "burndown": "Burndown bei Abschluss",
       "scope": "Sprintziel und Ergebnisse",
-      "retro": "Retrospektive",
+      "contributions": "Team-Beiträge",
+      "noContributions": "Es wurden keine Team-Beiträge erfasst.",
+      "contributionsError": "Team-Beiträge konnten nicht geladen werden. Bitte später erneut versuchen.",
+      "legacyNotes": "Gemeinsame Notizen aus der Zeit vor den persönlichen Beiträgen.",
+      "unknownAuthor": "???",
       "curation": "Curation-Snapshot",
       "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
       "who5None": "Kein Team-Aggregat erfasst.",

@@ -1,6 +1,7 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
@@ -654,6 +655,40 @@ class PostgresClient implements DbClient {
         PRIMARY KEY ("sprintId", "userId")
       )
     `);
+
+    // Attributed retrospective contributions: one row per user per sprint,
+    // revealed in the closing report only once the sprint is closed. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key.
+    //
+    // An earlier build of this feature created the table without that column,
+    // keyed only by (sprintId, userId). `CREATE TABLE IF NOT EXISTS` would keep
+    // that stale shape and every scope-bound query would fail, so reset it.
+    // Only that unreleased intermediate schema matches, so no shipped data is
+    // ever dropped here.
+    const retroColumns = await this.pool.query(
+      `SELECT "column_name" FROM "information_schema"."columns"
+       WHERE "table_schema" = current_schema() AND "table_name" = 'sprintRetroContribution'`,
+    );
+    if (
+      retroColumns.rowCount > 0 &&
+      !retroColumns.rows.some((row) => row.column_name === 'scopeCircleId')
+    ) {
+      await this.pool.query('DROP TABLE "sprintRetroContribution" CASCADE');
+    }
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "sprintRetroContribution" (
+        "scopeCircleId" TEXT NOT NULL,
+        "sprintId" TEXT NOT NULL,
+        "userId" TEXT NOT NULL,
+        "fields" JSONB NOT NULL,
+        "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
+      )
+    `);
+    // `deleteUserData`/`migrateUser` delete by `userId` alone, which the
+    // composite primary key cannot serve (leftmost prefix only); index the
+    // trailing column like the other user-scoped tables.
+    await this.pool.query(`CREATE INDEX IF NOT EXISTS "idx_sprintRetroContribution_userId" ON "sprintRetroContribution"("userId")`);
 
     // Circles table (EasyCIRCLE - organizational structure visualization)
     await this.pool.query(`
@@ -1838,12 +1873,29 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     }));
   }
 
+  async getUserProfiles(userIds: string[]): Promise<UserProfileRow[]> {
+    if (userIds.length === 0) return [];
+    const result = await this.pool.query(
+      'SELECT "userId", "trigram", "username" FROM "userSettings" WHERE "userId" = ANY($1)',
+      [userIds],
+    );
+    return result.rows.map((row) => ({
+      userId: row.userId as string,
+      trigram: (row.trigram as string | null) ?? undefined,
+      username: (row.username as string | null) ?? undefined,
+    }));
+  }
+
   async migrateUser(oldUserId: string, newUserId: string): Promise<void> {
     // 1. Delete old user's tasks (target UUID's tasks are the source of truth)
     await this.pool.query('DELETE FROM "tasks" WHERE "userId" = $1', [oldUserId]);
 
     // 2. Delete old user settings (target UUID's settings prevail)
     await this.pool.query('DELETE FROM "userSettings" WHERE "userId" = $1', [oldUserId]);
+
+    // 3. Delete old user's attributed retro notes so they do not linger as
+    // unknown-author entries after the id migration.
+    await this.pool.query('DELETE FROM "sprintRetroContribution" WHERE "userId" = $1', [oldUserId]);
 
     console.log(`PostgreSQL: Switched from ${oldUserId} to ${newUserId} (old user data discarded)`);
   }
@@ -1853,6 +1905,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     try {
       await client.query('BEGIN');
       await client.query('DELETE FROM "qolSurvey" WHERE "userId" = $1', [userId]);
+      // Personal attributed retro notes are keyed by userId and would otherwise
+      // survive account deletion, still shown in closed-sprint reports under an
+      // unknown author; purge them alongside the rest of the user's data.
+      await client.query('DELETE FROM "sprintRetroContribution" WHERE "userId" = $1', [userId]);
       await client.query('DELETE FROM "userSettings" WHERE "userId" = $1', [userId]);
       // A deleted account must not keep authenticating or authorizing: remove
       // its live sessions and access grants in the same transaction, otherwise
@@ -1874,6 +1930,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     try {
       await client.query('BEGIN');
       await client.query('DELETE FROM "qolSurvey"');
+      await client.query('DELETE FROM "sprintRetroContribution"');
       await client.query('DELETE FROM "userSettings"');
       // Clearing every user also invalidates every session and revokes the
       // now-orphaned grants; the next sign-in re-provisions ownership so a
@@ -2518,6 +2575,105 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         VALUES ($1, $2, $3)
         ON CONFLICT ("sprintId", "userId") DO NOTHING
       `, [sprintId, userId, JSON.stringify(answers)]);
+  }
+
+  async getSprintRetroContributions(
+    scopeCircleId: string,
+    sprintId: string,
+    userId?: string,
+  ): Promise<SprintRetroContributionRecord[]> {
+    // Before the sprint closes only the caller's own row is exposed, so filter
+    // it out in SQL rather than transferring every contributor's text just to
+    // discard it in `buildSprintRetroStatus`.
+    const params: string[] = [scopeCircleId, sprintId];
+    let sql =
+      'SELECT "userId", "fields", "updatedAt" FROM "sprintRetroContribution" WHERE "scopeCircleId" = $1 AND "sprintId" = $2';
+    if (userId) {
+      params.push(userId);
+      sql += ' AND "userId" = $3';
+    }
+    sql += ' ORDER BY "updatedAt" ASC';
+    const result = await this.pool.query(sql, params);
+    return result.rows.map((row) => ({
+      userId: row.userId,
+      fields: (row.fields ?? {}) as Record<string, string>,
+      updatedAt: row.updatedAt?.toISOString?.() ?? String(row.updatedAt),
+    }));
+  }
+
+  async upsertSprintRetroContribution(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    fields: Record<string, string>,
+  ): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO "sprintRetroContribution" ("scopeCircleId", "sprintId", "userId", "fields")
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT ("scopeCircleId", "sprintId", "userId")
+       DO UPDATE SET "fields" = EXCLUDED."fields", "updatedAt" = NOW()`,
+      [scopeCircleId, sprintId, userId, JSON.stringify(fields)],
+    );
+  }
+
+  async getAllSprintRetroContributions(
+    scopeCircleId: string,
+  ): Promise<SprintRetroContributionExport[]> {
+    const result = await this.pool.query(
+      'SELECT "sprintId", "userId", "fields", "updatedAt" FROM "sprintRetroContribution" WHERE "scopeCircleId" = $1 ORDER BY "sprintId" ASC, "updatedAt" ASC',
+      [scopeCircleId],
+    );
+    return result.rows.map((row) => ({
+      sprintId: row.sprintId as string,
+      userId: row.userId as string,
+      fields: (row.fields ?? {}) as SprintRetroContributionExport['fields'],
+      updatedAt: row.updatedAt?.toISOString?.() ?? String(row.updatedAt),
+    }));
+  }
+
+  async importSprintRetroContributions(
+    scopeCircleId: string,
+    records: readonly SprintRetroContributionExport[],
+  ): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'DELETE FROM "sprintRetroContribution" WHERE "scopeCircleId" = $1',
+        [scopeCircleId],
+      );
+      // Insert in bounded chunks so a restore issues one round-trip per chunk
+      // instead of one per row. 500 rows × 4 params (+ shared scope) stays well
+      // under PostgreSQL's 65,535-parameter limit, and a restore of even a large
+      // backup no longer holds the destructive replace transaction open for
+      // thousands of serial round-trips.
+      const CHUNK_SIZE = 500;
+      for (let offset = 0; offset < records.length; offset += CHUNK_SIZE) {
+        const chunk = records.slice(offset, offset + CHUNK_SIZE);
+        const params: unknown[] = [scopeCircleId];
+        const tuples = chunk.map((record, index) => {
+          const base = 2 + index * 4;
+          params.push(
+            record.sprintId,
+            record.userId,
+            JSON.stringify(record.fields ?? {}),
+            record.updatedAt,
+          );
+          return `($1, $${base}, $${base + 1}, $${base + 2}, $${base + 3})`;
+        });
+        await client.query(
+          `INSERT INTO "sprintRetroContribution" ("scopeCircleId", "sprintId", "userId", "fields", "updatedAt")
+           VALUES ${tuples.join(', ')}`,
+          params,
+        );
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   // Circles (EasyCIRCLE)
@@ -4773,6 +4929,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       await client.query('DROP TABLE IF EXISTS "sprintStateScoped" CASCADE');
       await client.query('DROP TABLE IF EXISTS "legacyScopeMigrations" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintWellbeing" CASCADE');
+      await client.query('DROP TABLE IF EXISTS "sprintRetroContribution" CASCADE');
       await client.query('DROP TABLE IF EXISTS "circles" CASCADE');
       await client.query('DROP TABLE IF EXISTS "reminders" CASCADE');
       await client.query('DROP TABLE IF EXISTS "frameworks" CASCADE');

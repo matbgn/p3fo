@@ -16,6 +16,24 @@
 /** A single user's stored survey answers (question -> answer string). */
 export type QolAnswers = Record<string, unknown> | null | undefined;
 
+/**
+ * Stable internal keys for the ten quality-of-life dimensions. Keep English so
+ * saved survey responses remain valid across locales. Shared by the survey form
+ * and the sprint retro help so the two lists cannot drift apart.
+ */
+export const QOL_DIMENSION_KEYS = [
+  'documentation',
+  'deepWork',
+  'automation',
+  'changeConfidence',
+  'incidentResponses',
+  'localTools',
+  'planning',
+  'crossTeam',
+  'easeOfDelivery',
+  'maintainability',
+] as const;
+
 export interface QliAggregate {
   /** Number of users with a stored survey row. */
   totalResponses: number;

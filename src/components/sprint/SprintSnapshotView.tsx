@@ -7,15 +7,18 @@ import { DrivingMetricGrid } from './DrivingMetricGrid';
 import { SprintCurationPanel } from './SprintCurationPanel';
 import { usePersistence } from '@/hooks/usePersistence';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { useUsersContext } from '@/context/UsersContext';
 import { formatSnapshotTimestamp } from '@/lib/board-snapshots';
 import { formatWho5, resolveWho5 } from '@/lib/driving-metrics';
 import {
   SPRINT_RETRO_FIELDS,
   buildSprintSnapshot,
+  groupRetroContributions,
   reconcileChecklist,
   resolveScopeOutcome,
   type SprintEntity,
   type SprintOutcome,
+  type SprintRetroContribution,
   type SprintTaskLike,
   type SprintWellbeingAggregate,
 } from '@/lib/sprint-types';
@@ -59,6 +62,19 @@ export function SprintSnapshotView({
   const { t, i18n } = useTranslation();
   const persistence = usePersistence();
   const { userId } = useCurrentUser();
+  const { users } = useUsersContext();
+  // The server stores only an explicitly persisted trigram, but the rest of the
+  // UI falls back to a trigram derived from the username (UsersContext). Use the
+  // same resolved value here so a contributor without a stored trigram is not
+  // shown as "???" in the closing report while the ceremony attributed their
+  // note with a computed trigram.
+  const authorTrigramById = React.useMemo(() => {
+    const map = new Map<string, string>();
+    for (const user of users) {
+      if (user.trigram) map.set(user.userId, user.trigram);
+    }
+    return map;
+  }, [users]);
   const driving = sprint.drivingMetrics;
   // The close-time record is authoritative when it captured a WHO-5 value; a
   // live aggregate is only needed when the sprint captured none at all. Derive
@@ -77,6 +93,9 @@ export function SprintSnapshotView({
   );
   const reconstructed = !sprint.snapshot;
   const checklist = reconcileChecklist(sprint.retro?.checklist);
+  const [contributions, setContributions] = React.useState<SprintRetroContribution[]>([]);
+  const [contributionsLoading, setContributionsLoading] = React.useState(true);
+  const [contributionsError, setContributionsError] = React.useState(false);
 
   React.useEffect(() => {
     if (sprint.retro?.wellbeing || hasStoredWho5) {
@@ -108,6 +127,40 @@ export function SprintSnapshotView({
   // history list: prefer the recorded driving-metrics value, then the retro/live
   // team aggregate.
   const { score: who5Score, count: who5Count } = resolveWho5(driving, wellbeing);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setContributions([]);
+    setContributionsError(false);
+    setContributionsLoading(true);
+    persistence
+      .getSprintRetro(sprint.id, userId ?? '')
+      .then((status) => {
+        if (!cancelled) setContributions(status.contributions);
+      })
+      .catch((error) => {
+        console.error('Error loading sprint retro contributions:', error);
+        // A failed fetch must not fall through to the "no contributions"
+        // empty state, which would misreport an error as a genuinely empty
+        // closing report.
+        if (!cancelled) setContributionsError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setContributionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [persistence, sprint.id, userId]);
+
+  const groupedContributions = React.useMemo(
+    () => groupRetroContributions(contributions),
+    [contributions],
+  );
+  const hasContributions = groupedContributions.some((group) => group.entries.length > 0);
+  const hasLegacyRetro = SPRINT_RETRO_FIELDS.some(
+    ({ key }) => (sprint.retro?.[key] ?? '').trim().length > 0,
+  );
 
   const outcomeCounts = React.useMemo(() => {
     const counts: Record<SprintOutcome, number> = {
@@ -263,23 +316,80 @@ export function SprintSnapshotView({
       </section>
 
       <section>
-        <h4 className="mb-2 text-sm font-semibold">{t('sprint.history.retro', 'Retrospective')}</h4>
+        <h4 className="mb-2 text-sm font-semibold">
+          {t('sprint.history.contributions', 'Team contributions')}
+        </h4>
         <div className="rounded-lg bg-muted/40 p-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            {SPRINT_RETRO_FIELDS.map(({ key, label }) => {
-              const value = sprint.retro?.[key]?.trim();
-              return (
-                <div key={key}>
-                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {t(`sprint.retro.${key}`, label)}
+          {contributionsLoading ? (
+            <p className="text-xs text-muted-foreground">{t('common.loading', 'Loading...')}</p>
+          ) : hasContributions ? (
+            <div className="space-y-4">
+              {groupedContributions.map(({ key, label, entries }) =>
+                entries.length === 0 ? null : (
+                  <div key={key}>
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      {t(`sprint.retro.${key}`, label)}
+                    </div>
+                    <div className="mt-1.5 space-y-2">
+                      {entries.map((entry) => (
+                        <div
+                          key={`${key}-${entry.userId}`}
+                          className="flex items-start gap-2 rounded-md bg-background/50 p-2"
+                        >
+                          <span
+                            title={entry.username || undefined}
+                            className="shrink-0 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground"
+                          >
+                            {authorTrigramById.get(entry.userId)
+                              || entry.trigram
+                              || t('sprint.history.unknownAuthor', '???')}
+                          </span>
+                          <p className="min-w-0 whitespace-pre-wrap text-xs leading-relaxed">
+                            {entry.text}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                  <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed">
-                    {value || t('sprint.history.emptyEntry', 'No entry.')}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
+                ),
+              )}
+            </div>
+          ) : hasLegacyRetro ? (
+            <>
+              <p className="mb-2 text-[11px] text-muted-foreground">
+                {t(
+                  'sprint.history.legacyNotes',
+                  'Shared notes recorded before per-person contributions.',
+                )}
+              </p>
+              <div className="grid gap-4 md:grid-cols-2">
+                {SPRINT_RETRO_FIELDS.map(({ key, label }) => {
+                  const value = sprint.retro?.[key]?.trim();
+                  return (
+                    <div key={key}>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        {t(`sprint.retro.${key}`, label)}
+                      </div>
+                      <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed">
+                        {value || t('sprint.history.emptyEntry', 'No entry.')}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : contributionsError ? (
+            <p className="text-xs text-destructive">
+              {t(
+                'sprint.history.contributionsError',
+                'Could not load team contributions. Please try again later.',
+              )}
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t('sprint.history.noContributions', 'No team contributions were recorded.')}
+            </p>
+          )}
           <div className="mt-4 border-t pt-3">
             <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
               {t('sprint.retro.who5Title', 'WHO-5 well-being index')}

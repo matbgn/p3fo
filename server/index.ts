@@ -84,14 +84,20 @@ import {
   applyClose,
   applyReopen,
   buildScopeSnapshot,
+  buildSprintRetroStatus,
   buildWellbeingAggregate,
   createEmptySprintState,
+  isRetroRevealed,
   isTerminalTask,
+  normalizeRetroContribution,
   previousClosedTargetPoints,
   reopenBlockedReason,
   scopeSprintTargetUpdates,
   startSprint,
   type SprintEntity,
+  type SprintRetroAuthor,
+  type SprintRetroContributionExport,
+  type SprintRetroStatus,
 } from '../src/lib/sprint-types.js';
 import { captureSprintDrivingMetrics, who5CaptureFields } from '../src/lib/driving-metrics.js';
 import { toMetricTasks } from '../src/lib/metrics.js';
@@ -4048,6 +4054,201 @@ app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) 
     console.error('Error submitting sprint well-being:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to submit sprint well-being', details: message });
+  }
+});
+
+/**
+ * Resolve the names attributed to retro contributions. The caller's own name is
+ * always resolved; other contributors are only looked up once the sprint is
+ * closed, matching the reveal rule in `buildSprintRetroStatus`. One batched,
+ * narrow query resolves every author, so a closing report does not issue one
+ * `getUserSettings` (`SELECT *`, including the base64 logo blob) per contributor.
+ */
+async function resolveRetroAuthors(
+  records: ReadonlyArray<{ userId: string }>,
+  viewerId: string,
+  revealAll: boolean,
+): Promise<Map<string, SprintRetroAuthor | null>> {
+  const userIds = revealAll
+    ? [...new Set(records.map((record) => record.userId))]
+    : records.some((record) => record.userId === viewerId)
+      ? [viewerId]
+      : [];
+  const authors = new Map<string, SprintRetroAuthor | null>();
+  if (userIds.length === 0) return authors;
+  const profiles = await db.getUserProfiles(userIds);
+  for (const profile of profiles) {
+    authors.set(profile.userId, {
+      trigram: profile.trigram ?? null,
+      username: profile.username ?? null,
+    });
+  }
+  return authors;
+}
+
+/**
+ * Read a sprint's stored contributions and compose the per-viewer status. The
+ * GET and POST retro endpoints both return this shape, so the read/author/build
+ * block lives in one place and the reveal gate comes from `isRetroRevealed`
+ * rather than a per-handler `=== 'closed'` check that could drift.
+ */
+async function composeSprintRetroStatus(
+  scopeId: string,
+  sprint: SprintEntity,
+  viewerId: string,
+): Promise<SprintRetroStatus> {
+  const revealed = isRetroRevealed(sprint.status);
+  // Only the caller's own row is exposed before close, so read just that row
+  // instead of every contributor's text.
+  const records = await db.getSprintRetroContributions(
+    scopeId,
+    sprint.id,
+    revealed ? undefined : viewerId,
+  );
+  const authors = await resolveRetroAuthors(records, viewerId, revealed);
+  return buildSprintRetroStatus({
+    sprintId: sprint.id,
+    status: sprint.status,
+    viewerId,
+    records,
+    authors,
+  });
+}
+
+// Backup routes. These are declared before `/api/sprint-retro/:sprintId` so
+// `export`/`import` are not captured as sprint ids. A backup reads every
+// contributor's notes (including pre-close drafts), which is the same trust
+// level as the raw QoL/user export, so it is gated on `data.export` rather than
+// the per-sprint reveal rule that hides others' drafts from ordinary members.
+app.get('/api/sprint-retro/export', async (req: Request, res: Response) => {
+  try {
+    const access = await requireAccess(req, res, 'data.export', 'read');
+    if (!access) return;
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res);
+    if (!scopeId) return;
+    res.json(await db.getAllSprintRetroContributions(scopeId));
+  } catch (error: unknown) {
+    console.error('Error exporting sprint retro contributions:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to export sprint retro contributions', details: message });
+  }
+});
+
+app.post('/api/sprint-retro/import', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    if (!access.evaluator.can('data.import', 'manage', access.rootScopeId)) {
+      return res.status(403).json({ error: 'Forbidden', resource: 'data.import', level: 'manage' });
+    }
+    const body = (req.body ?? {}) as { scopeCircleId?: unknown; contributions?: unknown };
+    // Resolve the scope through the shared `requestedScope` helper so this route
+    // honors the same `?scope` query the paired export route uses instead of a
+    // hand-rolled, body-only copy that can drift.
+    const scopeId = normalizeScopeSentinel(
+      requestedScope(req, body as Record<string, unknown>),
+      access.rootScopeId,
+    );
+    // Fail closed: this import replaces the scope's stored contributions, so a
+    // missing or malformed `contributions` section must be rejected rather than
+    // coerced to an empty set, which would delete every stored note for the
+    // scope. An explicit empty array still clears, matching the backup contract.
+    if (!Array.isArray(body.contributions)) {
+      return res.status(400).json({ error: 'Expected an array of contributions' });
+    }
+    const raw = body.contributions;
+    // Coarse guard against a pathological payload. This must stay above what the
+    // 10 MB request-body limit can encode (the real ceiling), otherwise a backup
+    // the app itself exported from a busy scope would be rejected on restore —
+    // after the earlier restore steps were already applied. The DB import batches
+    // its inserts, so a body-sized batch does not keep the replace transaction
+    // open for thousands of round-trips.
+    if (raw.length > 100000) {
+      return res.status(413).json({ error: 'Too many sprint retro contributions in one import' });
+    }
+    const records: SprintRetroContributionExport[] = [];
+    for (const item of raw) {
+      // Reject the whole import on any malformed row. Skipping or empty-filling
+      // a row here would still commit the scope-wide replace, silently deleting
+      // the stored notes the bad row failed to round-trip.
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return res.status(400).json({ error: 'Invalid sprint retro contribution entry' });
+      }
+      const row = item as Record<string, unknown>;
+      if (typeof row.sprintId !== 'string' || !row.sprintId) {
+        return res.status(400).json({ error: 'Sprint retro contribution is missing sprintId' });
+      }
+      if (typeof row.userId !== 'string' || !row.userId) {
+        return res.status(400).json({ error: 'Sprint retro contribution is missing userId' });
+      }
+      if (!row.fields || typeof row.fields !== 'object' || Array.isArray(row.fields)) {
+        return res.status(400).json({ error: 'Sprint retro contribution is missing fields' });
+      }
+      records.push({
+        sprintId: row.sprintId,
+        userId: row.userId,
+        fields: normalizeRetroContribution(row.fields as Record<string, unknown>),
+        updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : new Date().toISOString(),
+      });
+    }
+    await db.importSprintRetroContributions(scopeId, records);
+    res.json({ ok: true });
+  } catch (error: unknown) {
+    console.error('Error importing sprint retro contributions:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to import sprint retro contributions', details: message });
+  }
+});
+
+app.get('/api/sprint-retro/:sprintId', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const { sprintId } = req.params;
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res);
+    if (!scopeId) return;
+    const state = await db.getSprintState(scopeId);
+    const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
+      res.status(404).json({ error: 'Sprint not found' });
+      return;
+    }
+    res.json(await composeSprintRetroStatus(scopeId, sprint, access.userId));
+  } catch (error: unknown) {
+    console.error('Error reading sprint retro contributions:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to read sprint retro contributions', details: message });
+  }
+});
+
+app.post('/api/sprint-retro/:sprintId', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const { sprintId } = req.params;
+    const scopeId = authorizeScopedRead(access, 'sprints', req, res, req.body as Record<string, unknown>);
+    if (!scopeId) return;
+    const state = await db.getSprintState(scopeId);
+    const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
+      res.status(404).json({ error: 'Sprint not found' });
+      return;
+    }
+    // The ceremony's retro step runs after the sprint is closed, so writing the
+    // caller's *own* attributed contribution stays allowed for a closed sprint.
+    // Only other people's notes are gated (revealed by the read endpoint once
+    // closed); this never lets a caller edit someone else's row.
+    const fields = normalizeRetroContribution(
+      (req.body as { fields?: Record<string, unknown> } | undefined)?.fields,
+    );
+    await db.upsertSprintRetroContribution(scopeId, sprintId, access.userId, fields);
+    // Return the same reveal-aware status as the read endpoint so the HTTP and
+    // browser adapters cannot return divergent shapes for the same contract.
+    res.json(await composeSprintRetroStatus(scopeId, sprint, access.userId));
+  } catch (error: unknown) {
+    console.error('Error saving sprint retro contribution:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to save sprint retro contribution', details: message });
   }
 });
 

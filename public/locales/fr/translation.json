@@ -2359,7 +2359,12 @@
       "save": "Enregistrer la rétro",
       "saved": "Rétrospective enregistrée",
       "saveError": "Impossible d'enregistrer la rétrospective",
-      "saveNext": "Enregistrer & continuer"
+      "saveNext": "Enregistrer & continuer",
+      "you": "Vous",
+      "yourContribution": "Votre contribution",
+      "contributionReveal": "Attribué à votre trigramme. Les contributions de chacun apparaissent dans le rapport de clôture une fois le sprint terminé.",
+      "improvementsHelpTitle": "Dimensions de la qualité de vie",
+      "improvementsHelpHint": "Pensez à ce qui fait perdre en confort ou en efficacité :"
     },
     "open": {
       "closeFirst": "Clôturez le sprint actif avant d'ouvrir le suivant.",
@@ -2546,7 +2551,11 @@
       "practice": "Pratique",
       "burndown": "Burndown à la clôture",
       "scope": "Objectif de sprint et résultats",
-      "retro": "Rétrospective",
+      "contributions": "Contributions de l’équipe",
+      "noContributions": "Aucune contribution de l’équipe n’a été enregistrée.",
+      "contributionsError": "Impossible de charger les contributions de l’équipe. Veuillez réessayer plus tard.",
+      "legacyNotes": "Notes partagées enregistrées avant les contributions individuelles.",
+      "unknownAuthor": "???",
       "curation": "Snapshot de curation",
       "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
       "who5None": "Aucun agrégat d'équipe enregistré.",

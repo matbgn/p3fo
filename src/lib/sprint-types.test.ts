@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  RETRO_CONTRIBUTION_MAX_LENGTH,
   SPRINT_CHECKLIST,
   aggregateWellbeing,
   applyClose,
@@ -8,10 +9,13 @@ import {
   buildNextDraft,
   buildScopeSnapshot,
   buildSprintCurationReport,
+  buildSprintRetroStatus,
   buildWellbeingAggregate,
   computeCapacity,
   computeSprintMetrics,
   createEmptyMetrics,
+  groupRetroContributions,
+  normalizeRetroContribution,
   planAutoClose,
   reconcileChecklist,
   reopenBlockedReason,
@@ -19,6 +23,7 @@ import {
   resolveScopeOutcome,
   scopeSprintTargetUpdates,
   type SprintEntity,
+  type SprintRetroContribution,
   type SprintStateEntity,
   type SprintTaskLike,
 } from './sprint-types';
@@ -691,5 +696,91 @@ describe('sprint reopen', () => {
     expect(reopenBlockedReason(state([closed], 'another'), closed)).toMatch(/active/i);
     const draft = sprint({ id: 'draft-2', status: 'draft' });
     expect(reopenBlockedReason(state([draft]), draft)).toMatch(/closed/i);
+  });
+});
+
+describe('sprint retro contributions', () => {
+  it('normalizes and bounds each field', () => {
+    const normalized = normalizeRetroContribution({
+      gladSadMad: '  glad  ',
+      deviations: 42,
+      improvements: 'x'.repeat(RETRO_CONTRIBUTION_MAX_LENGTH + 10),
+    });
+    expect(normalized.gladSadMad).toBe('glad');
+    expect(normalized.deviations).toBe('');
+    expect(normalized.improvements).toHaveLength(RETRO_CONTRIBUTION_MAX_LENGTH);
+    expect(normalized.appreciated).toBe('');
+    expect(normalized.todos).toBe('');
+  });
+
+  it('groups non-empty entries by prompt sorted by trigram', () => {
+    const contributions: SprintRetroContribution[] = [
+      {
+        sprintId: 's',
+        userId: 'u2',
+        trigram: 'ZZZ',
+        username: 'Zoe',
+        gladSadMad: 'second',
+        deviations: '',
+        improvements: '',
+        appreciated: '',
+        todos: '',
+        updatedAt: 't',
+      },
+      {
+        sprintId: 's',
+        userId: 'u1',
+        trigram: 'AAA',
+        username: 'Ann',
+        gladSadMad: 'first',
+        deviations: 'deviation',
+        improvements: '',
+        appreciated: '',
+        todos: 'todo',
+        updatedAt: 't',
+      },
+    ];
+    const grouped = groupRetroContributions(contributions);
+
+    const glad = grouped.find((group) => group.key === 'gladSadMad');
+    expect(glad?.entries.map((entry) => entry.trigram)).toEqual(['AAA', 'ZZZ']);
+    expect(glad?.entries.map((entry) => entry.text)).toEqual(['first', 'second']);
+
+    const deviations = grouped.find((group) => group.key === 'deviations');
+    expect(deviations?.entries).toHaveLength(1);
+    expect(deviations?.entries[0]).toMatchObject({ userId: 'u1', text: 'deviation' });
+
+    expect(grouped.find((group) => group.key === 'improvements')?.entries).toHaveLength(0);
+  });
+
+  it('reveals only the caller’s draft until the sprint is closed', () => {
+    const records = [
+      { userId: 'u1', fields: { gladSadMad: 'mine' }, updatedAt: 't1' },
+      { userId: 'u2', fields: { gladSadMad: 'theirs' }, updatedAt: 't2' },
+    ];
+    const authors = new Map([
+      ['u1', { trigram: 'AAA', username: 'Ann' }],
+      ['u2', { trigram: 'BBB', username: 'Bob' }],
+    ]);
+
+    const active = buildSprintRetroStatus({
+      sprintId: 's',
+      status: 'active',
+      viewerId: 'u1',
+      records,
+      authors,
+    });
+    expect(active.mine).toMatchObject({ userId: 'u1', trigram: 'AAA', gladSadMad: 'mine' });
+    expect(active.contributions).toEqual([]);
+
+    const closed = buildSprintRetroStatus({
+      sprintId: 's',
+      status: 'closed',
+      viewerId: 'u1',
+      records,
+      authors,
+    });
+    expect(closed.contributions.map((entry) => entry.userId)).toEqual(['u1', 'u2']);
+    expect(closed.contributions[1]).toMatchObject({ trigram: 'BBB', gladSadMad: 'theirs' });
   });
 });

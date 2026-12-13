@@ -1,6 +1,6 @@
 import Cookies from 'js-cookie';
 import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate } from './persistence-types';
-import type { SprintStateEntity, SprintOutcome } from './sprint-types';
+import type { SprintRetroContributionExport, SprintRetroContributionFields, SprintStateEntity, SprintOutcome } from './sprint-types';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import { DEFAULT_TASKS_INITIALIZED_KEY } from '@/hooks/useTasks';
 import { getActiveScopeId } from './scope-state';
@@ -451,6 +451,46 @@ export class HttpApiPersistence implements PersistenceAdapter {
         body: JSON.stringify({ userId, answers, scopeCircleId: scopeId }),
       },
     );
+  }
+
+  async getSprintRetro(sprintId: string, _userId: string, scopeCircleId?: string) {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
+    return this.makeRequest(
+      `/api/sprint-retro/${encodeURIComponent(sprintId)}?scope=${encodeURIComponent(scopeId)}`,
+    );
+  }
+
+  async submitSprintRetro(
+    sprintId: string,
+    _userId: string,
+    fields: SprintRetroContributionFields,
+    scopeCircleId?: string,
+  ) {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
+    return this.makeRequest(`/api/sprint-retro/${encodeURIComponent(sprintId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ fields, scopeCircleId: scopeId }),
+    });
+  }
+
+  async getAllSprintRetroContributions(
+    scopeCircleId?: string,
+  ): Promise<SprintRetroContributionExport[]> {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
+    return this.makeRequest(
+      `/api/sprint-retro/export?scope=${encodeURIComponent(scopeId)}`,
+    );
+  }
+
+  async importSprintRetroContributions(
+    records: SprintRetroContributionExport[],
+    scopeCircleId?: string,
+  ): Promise<void> {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
+    await this.makeRequest('/api/sprint-retro/import', {
+      method: 'POST',
+      body: JSON.stringify({ scopeCircleId: scopeId, contributions: records }),
+    });
   }
 
   // Reminders

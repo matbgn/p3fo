@@ -2359,7 +2359,12 @@
       "save": "Save retro",
       "saved": "Retrospective saved",
       "saveError": "Could not save the retrospective",
-      "saveNext": "Save & plan next"
+      "saveNext": "Save & plan next",
+      "you": "You",
+      "yourContribution": "Your contribution",
+      "contributionReveal": "Attributed to your trigram. Everyone’s notes appear in the closing report once the sprint is closed.",
+      "improvementsHelpTitle": "Quality-of-life dimensions",
+      "improvementsHelpHint": "Consider where comfort or efficiency is lost:"
     },
     "open": {
       "closeFirst": "Close the active sprint before opening the next one.",
@@ -2546,7 +2551,11 @@
       "practice": "Practice",
       "burndown": "Burndown at close",
       "scope": "Sprint goal and outcomes",
-      "retro": "Retrospective",
+      "contributions": "Team contributions",
+      "noContributions": "No team contributions were recorded.",
+      "contributionsError": "Could not load team contributions. Please try again later.",
+      "legacyNotes": "Shared notes recorded before per-person contributions.",
+      "unknownAuthor": "???",
       "curation": "Curation snapshot",
       "who5Aggregate": "{{count}} responses · team aggregate only",
       "who5None": "No team aggregate recorded.",

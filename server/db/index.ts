@@ -2,11 +2,18 @@
 import { TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, CircleEntity, ReminderEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity } from '../../src/lib/persistence-types.js';
 import type { VoteRankingBallot } from '../../src/lib/persistence-types.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
-import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
+import type { SprintRetroContributionExport, SprintRetroContributionRecordLike, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyTemporalMirror } from '../../mcp-server/src/task-temporal.js';
 
 /** Minimal user row needed by sprint analytics (see `listUserWorkloads`). */
 export type UserWorkloadRow = Pick<UserSettingsEntity, 'userId' | 'workload' | 'archived'>;
+
+/**
+ * Narrow author projection for attributing sprint retro contributions. Avoids
+ * `listUsers`/`getUserSettings`, whose `SELECT *` drags the base64 `logo` blob
+ * and unbounded JSON when a report only needs a trigram and username.
+ */
+export type UserProfileRow = Pick<UserSettingsEntity, 'userId' | 'trigram' | 'username'>;
 
 /**
  * How far back a restart warms the blind-poker scrub for votes that are no
@@ -22,6 +29,12 @@ export interface SprintWellbeingRecord {
   answers: number[];
   submittedAt: string;
 }
+
+/**
+ * One attributed user's retrospective contribution. Alias of the shared lib
+ * shape so the DB rows and `buildSprintRetroStatus` cannot drift apart.
+ */
+export type SprintRetroContributionRecord = SprintRetroContributionRecordLike;
 
 export interface SessionRecord {
   idHash: string;
@@ -220,6 +233,8 @@ export interface DbClient {
    * sprint close only needs `userId`/`workload`/`archived` from.
    */
   listUserWorkloads(): Promise<UserWorkloadRow[]>;
+  /** Narrow batch profile lookup for retro author attribution (no logo blob). */
+  getUserProfiles(userIds: string[]): Promise<UserProfileRow[]>;
   migrateUser(oldUserId: string, newUserId: string): Promise<void>;
   deleteUser(userId: string): Promise<void>;
   clearAllUsers?(): Promise<void>; // Optional for now to avoid breaking changes immediately, but we will implement it
@@ -289,6 +304,28 @@ export interface DbClient {
   // Sprint well-being (raw answers stay on the server; only aggregates leave)
   getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]>;
   submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void>;
+
+  // Per-user attributed retrospective contributions (revealed when the sprint closes).
+  // Scoped by `scopeCircleId`: sprint ids are only unique per scope, so the
+  // scope is part of the key that isolates two circles' contributions.
+  getSprintRetroContributions(
+    scopeCircleId: string,
+    sprintId: string,
+    userId?: string,
+  ): Promise<SprintRetroContributionRecord[]>;
+  upsertSprintRetroContribution(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    fields: Record<string, string>,
+  ): Promise<void>;
+  /** Backup: every stored contribution for one scope, across all its sprints. */
+  getAllSprintRetroContributions(scopeCircleId: string): Promise<SprintRetroContributionExport[]>;
+  /** Backup restore: replace every stored contribution for one scope. */
+  importSprintRetroContributions(
+    scopeCircleId: string,
+    records: readonly SprintRetroContributionExport[],
+  ): Promise<void>;
 
   // Reminders
   listReminders(userId?: string): Promise<ReminderEntity[]>;

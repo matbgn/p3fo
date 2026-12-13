@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
-import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
+import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
@@ -687,6 +687,36 @@ class SqliteClient implements DbClient {
           PRIMARY KEY ("sprintId", "userId")
         )
         `);
+
+    // Attributed retrospective contributions: one row per user per sprint,
+    // revealed in the closing report only once the sprint is closed. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key.
+    //
+    // An earlier build of this feature created the table without that column,
+    // keyed only by (sprintId, userId). `CREATE TABLE IF NOT EXISTS` would keep
+    // that stale shape and every scope-bound query would fail, so reset it.
+    // Only that unreleased intermediate schema matches, so no shipped data is
+    // ever dropped here.
+    const retroColumns = this.db
+      .prepare('PRAGMA table_info("sprintRetroContribution")')
+      .all() as { name: string }[];
+    if (retroColumns.length > 0 && !retroColumns.some((column) => column.name === 'scopeCircleId')) {
+      this.db.exec('DROP TABLE "sprintRetroContribution"');
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "sprintRetroContribution" (
+          "scopeCircleId" TEXT NOT NULL,
+          "sprintId" TEXT NOT NULL,
+          "userId" TEXT NOT NULL,
+          "fields" TEXT NOT NULL, -- JSON SprintRetroContributionFields
+          "updatedAt" TEXT NOT NULL,
+          PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
+        )
+        `);
+    // `deleteUserData`/`migrateUser` delete by `userId` alone, which the
+    // composite primary key cannot serve (leftmost prefix only); index the
+    // trailing column like the other user-scoped tables.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_sprintRetroContribution_userId" ON "sprintRetroContribution"("userId")`);
 
     // Circles table (EasyCIRCLE - organizational structure visualization)
     this.db.exec(`
@@ -1922,6 +1952,19 @@ class SqliteClient implements DbClient {
     }));
   }
 
+  async getUserProfiles(userIds: string[]): Promise<UserProfileRow[]> {
+    if (userIds.length === 0) return [];
+    const placeholders = userIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(
+      `SELECT "userId", "trigram", "username" FROM "userSettings" WHERE "userId" IN (${placeholders})`,
+    ).all(...userIds) as { userId: string; trigram: string | null; username: string | null }[];
+    return rows.map((row) => ({
+      userId: row.userId,
+      trigram: row.trigram ?? undefined,
+      username: row.username ?? undefined,
+    }));
+  }
+
   async migrateUser(oldUserId: string, newUserId: string): Promise<void> {
     this.db.exec('BEGIN');
     try {
@@ -1930,6 +1973,10 @@ class SqliteClient implements DbClient {
 
       // 2. Delete old user settings (target UUID's settings prevail)
       this.db.prepare('DELETE FROM "userSettings" WHERE "userId" = ?').run(oldUserId);
+
+      // 3. Delete old user's attributed retro notes so they do not linger as
+      // unknown-author entries after the id migration.
+      this.db.prepare('DELETE FROM "sprintRetroContribution" WHERE "userId" = ?').run(oldUserId);
 
       this.db.exec('COMMIT');
       console.log(`SQLite: Switched from ${oldUserId} to ${newUserId} (old user data discarded)`);
@@ -1943,6 +1990,10 @@ class SqliteClient implements DbClient {
     this.db.exec('BEGIN');
     try {
       this.db.prepare('DELETE FROM "qolSurvey" WHERE "userId" = ?').run(userId);
+      // Personal attributed retro notes are keyed by userId and would otherwise
+      // survive account deletion, still shown in closed-sprint reports under an
+      // unknown author; purge them alongside the rest of the user's data.
+      this.db.prepare('DELETE FROM "sprintRetroContribution" WHERE "userId" = ?').run(userId);
       this.db.prepare('DELETE FROM "userSettings" WHERE "userId" = ?').run(userId);
       // A deleted account must not keep authenticating or authorizing: remove
       // its live sessions and access grants in the same transaction, otherwise
@@ -1961,6 +2012,7 @@ class SqliteClient implements DbClient {
     this.db.exec('BEGIN');
     try {
       this.db.prepare('DELETE FROM "qolSurvey"').run();
+      this.db.prepare('DELETE FROM "sprintRetroContribution"').run();
       this.db.prepare('DELETE FROM "userSettings"').run();
       // Clearing every user also invalidates every session and revokes the
       // now-orphaned grants; the next sign-in re-provisions ownership so a
@@ -2524,6 +2576,83 @@ class SqliteClient implements DbClient {
       VALUES(?, ?, ?, ?)
       ON CONFLICT("sprintId", "userId") DO NOTHING
         `).run(sprintId, userId, JSON.stringify(answers), new Date().toISOString());
+  }
+
+  async getSprintRetroContributions(
+    scopeCircleId: string,
+    sprintId: string,
+    userId?: string,
+  ): Promise<SprintRetroContributionRecord[]> {
+    // Before the sprint closes only the caller's own row is exposed, so filter
+    // it out in SQL rather than transferring every contributor's text just to
+    // discard it in `buildSprintRetroStatus`.
+    let sql =
+      'SELECT "userId", "fields", "updatedAt" FROM "sprintRetroContribution" WHERE "scopeCircleId" = ? AND "sprintId" = ?';
+    if (userId) sql += ' AND "userId" = ?';
+    sql += ' ORDER BY "updatedAt" ASC';
+    const rows = this.db.prepare(sql).all(
+      ...(userId ? [scopeCircleId, sprintId, userId] : [scopeCircleId, sprintId]),
+    ) as { userId: string; fields: string; updatedAt: string }[];
+    return rows.map((row) => ({
+      userId: row.userId,
+      fields: JSON.parse(row.fields) as Record<string, string>,
+      updatedAt: row.updatedAt,
+    }));
+  }
+
+  async upsertSprintRetroContribution(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    fields: Record<string, string>,
+  ): Promise<void> {
+    this.db.prepare(`
+      INSERT INTO "sprintRetroContribution"("scopeCircleId", "sprintId", "userId", "fields", "updatedAt")
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT("scopeCircleId", "sprintId", "userId")
+      DO UPDATE SET "fields" = excluded."fields", "updatedAt" = excluded."updatedAt"
+        `).run(scopeCircleId, sprintId, userId, JSON.stringify(fields), new Date().toISOString());
+  }
+
+  async getAllSprintRetroContributions(
+    scopeCircleId: string,
+  ): Promise<SprintRetroContributionExport[]> {
+    const rows = this.db.prepare(
+      'SELECT "sprintId", "userId", "fields", "updatedAt" FROM "sprintRetroContribution" WHERE "scopeCircleId" = ? ORDER BY "sprintId" ASC, "updatedAt" ASC',
+    ).all(scopeCircleId) as { sprintId: string; userId: string; fields: string; updatedAt: string }[];
+    return rows.map((row) => ({
+      sprintId: row.sprintId,
+      userId: row.userId,
+      fields: JSON.parse(row.fields) as SprintRetroContributionExport['fields'],
+      updatedAt: row.updatedAt,
+    }));
+  }
+
+  async importSprintRetroContributions(
+    scopeCircleId: string,
+    records: readonly SprintRetroContributionExport[],
+  ): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM "sprintRetroContribution" WHERE "scopeCircleId" = ?').run(scopeCircleId);
+      const insert = this.db.prepare(`
+        INSERT INTO "sprintRetroContribution"("scopeCircleId", "sprintId", "userId", "fields", "updatedAt")
+        VALUES(?, ?, ?, ?, ?)
+      `);
+      for (const record of records) {
+        insert.run(
+          scopeCircleId,
+          record.sprintId,
+          record.userId,
+          JSON.stringify(record.fields ?? {}),
+          record.updatedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // Auth sessions
@@ -4794,6 +4923,7 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
       this.db.exec('DROP TABLE IF EXISTS "legacyScopeMigrations"');
       this.db.exec('DROP TABLE IF EXISTS "sprintWellbeing"');
+      this.db.exec('DROP TABLE IF EXISTS "sprintRetroContribution"');
       this.db.exec('DROP TABLE IF EXISTS "circles"');
       this.db.exec('DROP TABLE IF EXISTS "reminders"');
       this.db.exec('DROP TABLE IF EXISTS "frameworks"');

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, BarChart3, Check, History, Plus, Target, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, Check, History, Info, Plus, Target, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -17,6 +17,8 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { UserAvatar } from '@/components/UserAvatar';
 import { useSprints, toSprintTask } from '@/hooks/useSprints';
 import { SprintCurationPanel } from './SprintCurationPanel';
 import { BurndownChart } from './BurndownChart';
@@ -25,9 +27,10 @@ import { SprintDrivingMetricsReportDialog } from './SprintDrivingMetricsReportDi
 import { usePersistence } from '@/hooks/usePersistence';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useUsersContext } from '@/context/UsersContext';
-import { isScopeInActiveScope } from '@/lib/scope-state';
+import { useAccess } from '@/hooks/useAccess';
+import { getActiveScopeId, isScopeInActiveScope } from '@/lib/scope-state';
 import { captureSprintDrivingMetrics, who5CaptureFields } from '@/lib/driving-metrics';
-import { resolveQliAggregate } from '@/lib/qol-scoring';
+import { QOL_DIMENSION_KEYS, resolveQliAggregate } from '@/lib/qol-scoring';
 import type { SprintWellbeingStatus } from '@/lib/persistence-types';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { useSettingsContext } from '@/context/SettingsContext';
@@ -35,8 +38,11 @@ import { AutoClosePanel } from './AutoClosePanel';
 import { sortTasks } from '@/utils/taskSorting';
 import {
   SPRINT_RETRO_FIELDS,
+  RETRO_CONTRIBUTION_MAX_LENGTH,
+  normalizeRetroContribution,
   buildSprintCurationReport,
   reconcileChecklist,
+  type SprintRetroContributionFields,
   WHO5_OPTIONS,
   WHO5_QUESTIONS,
   SprintEntity,
@@ -102,18 +108,28 @@ function Burndown({
   return <BurndownChart sprint={sprint} points={points} />;
 }
 
+// Derived from the shared field list so adding a prompt to SPRINT_RETRO_FIELDS
+// cannot leave the editor's empty draft missing a key.
+const EMPTY_RETRO_CONTRIBUTION = normalizeRetroContribution(null);
+
 export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = false }: SprintCeremonyOverlayProps) {
   const { t } = useTranslation();
   const { sprints, activeSprint, draftSprint, loading, createDraft, createNextDraft, updateSprint, setImpediments, setScope, closeSprint, startSprint, reopenSprint, armAutoClose, disarmAutoClose } = useSprints();
   const { tasks: allTasks } = useAllTasks();
   const { settings } = useSettingsContext();
-  const { activeUsers } = useUsersContext();
+  const { activeUsers, users } = useUsersContext();
   const persistence = usePersistence();
+  // Sprint state (checklist, WHO-5 aggregate) is team-owned and writable only by
+  // managers; the personal retrospective contribution is not.
+  const { can: canAccess, loading: accessLoading } = useAccess();
   // The QLI aggregate is fetched lazily (see loadQliScore) so mounting the
   // ceremony overlay does not duplicate the request already made by the
   // QualityOfLifeIndexMetric card on the same Metrics page.
   const [qliScore, setQliScore] = React.useState<number | null>(null);
   const { userId } = useCurrentUser();
+  // `users` includes archived users and is a superset of `activeUsers`, so it
+  // resolves the author for historical sprints too.
+  const currentAuthor = userId ? users.find((user) => user.userId === userId) ?? null : null;
 
   const firstSprintId = activeSprint?.id ?? draftSprint?.id ?? null;
   const [step, setStep] = React.useState(() => {
@@ -163,13 +179,17 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const [search, setSearch] = React.useState('');
   const [name, setName] = React.useState('');
   const [lengthWeeks, setLengthWeeks] = React.useState(4);
-  const [retro, setRetro] = React.useState({
-    gladSadMad: '',
-    deviations: '',
-    improvements: '',
-    appreciated: '',
-    todos: '',
-  });
+  const [retro, setRetro] = React.useState<SprintRetroContributionFields>(() => ({
+    ...EMPTY_RETRO_CONTRIBUTION,
+  }));
+  const [contributionLoading, setContributionLoading] = React.useState(false);
+  // The sprint id whose contribution is currently in `retro`. Saves only submit
+  // when this matches the selected sprint, so an empty or stale draft can never
+  // overwrite a stored contribution.
+  const [loadedContributionSprintId, setLoadedContributionSprintId] = React.useState<string | null>(null);
+  // Tracks the sprint id already loaded into `retro` so navigating away from and
+  // back to the retro step keeps unsaved edits instead of refetching.
+  const loadedContributionSprintRef = React.useRef<string | null>(null);
   const [checklist, setChecklist] = React.useState<Record<string, boolean>>({});
   const [wellbeing, setWellbeing] = React.useState<SprintWellbeingStatus | null>(null);
   const [who5, setWho5] = React.useState<(number | null)[]>([null, null, null, null, null]);
@@ -195,19 +215,68 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     setSelected(new Set(sprint.scope.map((item) => item.taskId)));
     setName(sprint.name);
     setLengthWeeks(Math.max(1, Math.round(daysBetweenInclusive(sprint.startDate, sprint.endDate) / 7)));
-    setRetro({
-      gladSadMad: sprint.retro?.gladSadMad ?? '',
-      deviations: sprint.retro?.deviations ?? '',
-      improvements: sprint.retro?.improvements ?? '',
-      appreciated: sprint.retro?.appreciated ?? '',
-      todos: sprint.retro?.todos ?? '',
-    });
     setChecklist(reconcileChecklist(sprint.retro?.checklist));
     setWellbeing(null);
     setWho5([null, null, null, null, null]);
     // Form state is initialised once per sprint; user edits must not be reset.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sprint?.id]);
+
+  // Load the current user's retro contribution. The five prompts are personal
+  // (attributed by trigram); the shared `sprint.retro` text is legacy only and
+  // must not be copied into the editor. Only fetch on the retro step so an
+  // overlay embedded on the Metrics page does not issue a request on every
+  // visit for data the other steps never render.
+  const contributionSprintId = sprint?.id ?? null;
+  const retroStepActive = step === 3;
+  React.useEffect(() => {
+    if (!retroStepActive) {
+      // Cancel any in-flight load so its result cannot land after we leave.
+      setContributionLoading(false);
+      return;
+    }
+    if (!contributionSprintId || !userId) {
+      setRetro({ ...EMPTY_RETRO_CONTRIBUTION });
+      setLoadedContributionSprintId(null);
+      setContributionLoading(false);
+      loadedContributionSprintRef.current = null;
+      return;
+    }
+    // Already loaded this sprint (the user came back to the retro step): keep
+    // the in-memory edits rather than refetching and discarding them.
+    if (loadedContributionSprintRef.current === contributionSprintId) return;
+    let cancelled = false;
+    let completed = false;
+    loadedContributionSprintRef.current = contributionSprintId;
+    setContributionLoading(true);
+    setLoadedContributionSprintId(null);
+    setRetro({ ...EMPTY_RETRO_CONTRIBUTION });
+    persistence
+      .getSprintRetro(contributionSprintId, userId)
+      .then((status) => {
+        if (cancelled) return;
+        completed = true;
+        setRetro(
+          normalizeRetroContribution(status.mine as Record<string, unknown> | null),
+        );
+        setLoadedContributionSprintId(contributionSprintId);
+      })
+      .catch((error) => {
+        // Leave the sprint id unset on failure so a later save must not treat
+        // the empty in-memory draft as the stored contribution, and retry on
+        // the next visit.
+        if (!cancelled) loadedContributionSprintRef.current = null;
+        console.error('Error loading sprint retrospective contribution:', error);
+      })
+      .finally(() => {
+        if (!cancelled) setContributionLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      // A cancelled load never populated `retro`, so allow a refetch on return.
+      if (!completed) loadedContributionSprintRef.current = null;
+    };
+  }, [retroStepActive, contributionSprintId, userId, persistence]);
 
   const activeSprintId = sprint?.id;
 
@@ -291,21 +360,89 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const persistRetroWithAggregate = React.useCallback(
     async (aggregate: SprintWellbeingAggregate | null): Promise<boolean> => {
       if (!sprint) return false;
-      // The close-time driving-metrics record is immutable and server-owned: the
-      // persistence layer strips any client-supplied copy on save (and rejects a
-      // late edit to its WHO-5), so writing it here would be silently dropped in
-      // HTTP mode yet kept in browser mode. Late WHO-5 answers are instead
-      // carried by `retro.wellbeing`, which the snapshot/history views resolve as
-      // the fallback when the record captured no value.
-      return updateSprint(sprint.id, {
-        retro: {
-          ...retro,
-          checklist,
-          wellbeing: aggregate ?? sprint.retro?.wellbeing,
-        },
-      });
+      // The five prompts are the current user's attributed contribution and are
+      // saved separately from the shared checklist/WHO-5 aggregate. The retro
+      // step runs after the sprint is closed, so the caller's own contribution
+      // stays writable then; only other people's notes are gated on close. Only
+      // submit once the loaded contribution belongs to this sprint, so an empty
+      // or stale in-memory draft (e.g. closing without opening the retro step,
+      // or a failed load) cannot overwrite the stored one.
+      const contributionReady =
+        Boolean(userId) &&
+        !contributionLoading &&
+        loadedContributionSprintId === sprint.id;
+      // The editor stays enabled when the contribution load failed (or no user
+      // is available), so typed text can exist without a loaded baseline. Saving
+      // must not report success and advance while that text is unpersisted: the
+      // only safe outcome is to block and ask the user to retry the load.
+      const unpersistedRetro =
+        step === 3 &&
+        !contributionLoading &&
+        !contributionReady &&
+        SPRINT_RETRO_FIELDS.some(({ key }) => (retro[key] ?? '').trim().length > 0);
+      let contributionSaved = true;
+      if (unpersistedRetro) {
+        toast.error(
+          t(
+            'sprint.retro.loadError',
+            'Could not load your saved retrospective. Reopen the retro step and try again.',
+          ),
+        );
+        contributionSaved = false;
+      }
+      if (contributionReady && userId) {
+        try {
+          await persistence.submitSprintRetro(sprint.id, userId, retro);
+        } catch (error) {
+          console.error('Error saving sprint retrospective contribution:', error);
+          toast.error(t('sprint.retro.saveError', 'Could not save the retrospective'));
+          contributionSaved = false;
+        }
+      }
+      // Only write the team-level checklist/WHO-5 aggregate when it changed, so
+      // a personal contribution save does not require manager write access.
+      const storedChecklist = reconcileChecklist(sprint.retro?.checklist);
+      const storedWellbeing = sprint.retro?.wellbeing ?? null;
+      const checklistChanged = JSON.stringify(checklist) !== JSON.stringify(storedChecklist);
+      const wellbeingChanged =
+        Boolean(aggregate) &&
+        (aggregate?.score !== storedWellbeing?.score || aggregate?.count !== storedWellbeing?.count);
+      // The live WHO-5 aggregate drifts from the stored copy whenever anyone
+      // submits a late survey, so writing it from every save would force a
+      // manager-only `updateSprint` and fail a member's personal save with a
+      // 403. Skip the aggregate sync for callers who cannot manage sprints; a
+      // checklist edit is still attempted so an unauthorized team edit surfaces
+      // as an error instead of being silently dropped.
+      const canManageSprints =
+        accessLoading || canAccess('sprints', 'manage', getActiveScopeId());
+      let sprintSaved = true;
+      if (checklistChanged || (wellbeingChanged && canManageSprints)) {
+        sprintSaved = await updateSprint(sprint.id, {
+          retro: {
+            ...sprint.retro,
+            checklist,
+            wellbeing: aggregate ?? sprint.retro?.wellbeing,
+          },
+        });
+      }
+      // Both writes must have landed for the caller to claim success: a failed
+      // team-level edit must not be masked by a successful contribution save.
+      return contributionSaved && sprintSaved;
     },
-    [sprint, updateSprint, retro, checklist],
+    [
+      sprint,
+      updateSprint,
+      retro,
+      checklist,
+      userId,
+      persistence,
+      t,
+      contributionLoading,
+      loadedContributionSprintId,
+      step,
+      accessLoading,
+      canAccess,
+    ],
   );
 
   const submitWho5 = async () => {
@@ -664,7 +801,10 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
             ? t('sprint.open.goRetro', 'Go to Retro')
             : t('sprint.next', 'Next');
 
-  const canNext = Boolean(sprint) && !(step === 1 && sprint?.status === 'draft');
+  const canNext =
+    Boolean(sprint) &&
+    !(step === 1 && sprint?.status === 'draft') &&
+    !(step === 3 && contributionLoading);
 
   const previousStep = () => {
     if (step === 0) return 0;
@@ -991,13 +1131,34 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
             <div className="grid grid-cols-1 gap-4 md:grid-cols-[1.3fr_1fr]">
               <div className="min-w-0 space-y-3">
                 <div className="min-w-0 rounded-lg bg-muted/40 p-4">
-                  <h3 className="text-sm font-semibold">
+                  <div className="mb-3 flex items-start gap-3">
+                    <UserAvatar
+                      username={currentAuthor?.username ?? t('sprint.retro.you', 'You')}
+                      trigram={currentAuthor?.trigram}
+                      size="sm"
+                    />
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold">
+                        {t('sprint.retro.yourContribution', 'Your contribution')}
+                      </h3>
+                      <p className="text-[11px] text-muted-foreground">
+                        {t(
+                          'sprint.retro.contributionReveal',
+                          'Attributed to your trigram. Everyone’s notes appear in the closing report once the sprint is closed.',
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <h4 className="text-sm font-semibold">
                     {t('sprint.retro.gladSadMad', 'Glad–Sad–Mad & interactions between people')}
-                  </h3>
+                  </h4>
                   <p className="mb-2 text-[11px] text-muted-foreground">
                     {t('sprint.retro.gladSadMadHint', 'Support from colleagues, autonomy at work, workload.')}
                   </p>
                   <Textarea
+                    aria-label={t('sprint.retro.gladSadMad', 'Glad–Sad–Mad & interactions between people')}
+                    disabled={contributionLoading}
+                    maxLength={RETRO_CONTRIBUTION_MAX_LENGTH}
                     value={retro.gladSadMad}
                     onChange={(event) => setRetro((previous) => ({ ...previous, gladSadMad: event.target.value }))}
                     rows={4}
@@ -1082,17 +1243,61 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                   {SPRINT_RETRO_FIELDS.filter(({ key }) => key !== 'gladSadMad').map(
                     ({ key, label }) => (
                     <div key={key} className="mt-4 border-t pt-4">
-                      <Label className="space-y-1 text-xs">
-                        <span>{t(`sprint.retro.${key}`, label)}</span>
-                        <Textarea
-                          value={retro[key]}
-                          onChange={(event) =>
-                            setRetro((previous) => ({ ...previous, [key]: event.target.value }))
-                          }
-                          rows={3}
-                          className="text-sm"
-                        />
-                      </Label>
+                      <div className="mb-1 flex items-center gap-1">
+                        <Label htmlFor={`retro-${key}`} className="text-xs">
+                          {t(`sprint.retro.${key}`, label)}
+                        </Label>
+                        {key === 'improvements' && (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  aria-label={t(
+                                    'sprint.retro.improvementsHelpTitle',
+                                    'Quality-of-life dimensions',
+                                  )}
+                                  className="text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                >
+                                  <Info className="h-3.5 w-3.5" />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-xs">
+                                <p className="mb-1 font-medium">
+                                  {t(
+                                    'sprint.retro.improvementsHelpTitle',
+                                    'Quality-of-life dimensions',
+                                  )}
+                                </p>
+                                <p className="mb-1 text-[11px]">
+                                  {t(
+                                    'sprint.retro.improvementsHelpHint',
+                                    'Consider where comfort or efficiency is lost:',
+                                  )}
+                                </p>
+                                <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                                  {QOL_DIMENSION_KEYS.map((dimension) => (
+                                    <li key={dimension}>
+                                      {t(`metrics.qolSurvey.question.${dimension}`, dimension)}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        )}
+                      </div>
+                      <Textarea
+                        id={`retro-${key}`}
+                        disabled={contributionLoading}
+                        maxLength={RETRO_CONTRIBUTION_MAX_LENGTH}
+                        value={retro[key]}
+                        onChange={(event) =>
+                          setRetro((previous) => ({ ...previous, [key]: event.target.value }))
+                        }
+                        rows={3}
+                        className="text-sm"
+                      />
                     </div>
                   ))}
                 </div>
@@ -1403,7 +1608,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
             {t('sprint.back', 'Back')}
           </Button>
           {step === 3 && sprint && (
-            <Button type="button" variant="outline" size="sm" onClick={() => void saveRetro()} disabled={busy}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void saveRetro()} disabled={busy || contributionLoading}>
               {t('sprint.retro.save', 'Save retro')}
             </Button>
           )}

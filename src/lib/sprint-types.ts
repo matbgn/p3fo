@@ -107,16 +107,22 @@ export interface SprintWellbeingAggregate {
 }
 
 export interface SprintRetro {
+  /**
+   * Legacy shared retro notes, kept for sprints captured before per-person
+   * contributions. New entries are stored per user in
+   * `SprintRetroContribution`; the closing report shows those and falls back
+   * to these shared fields only when no contribution exists.
+   */
   /** Glad / Sad / Mad and interactions between people. */
-  gladSadMad: string;
+  gladSadMad?: string;
   /** Points that led to schedule or goal deviations, and solutions found. */
-  deviations: string;
+  deviations?: string;
   /** Ways to improve comfort and efficiency, tools and processes. */
-  improvements: string;
+  improvements?: string;
   /** Particularly appreciated situations. */
-  appreciated: string;
+  appreciated?: string;
   /** Follow-up actions. */
-  todos: string;
+  todos?: string;
   checklist: Record<string, boolean>;
   wellbeing?: SprintWellbeingAggregate;
 }
@@ -142,6 +148,160 @@ export const SPRINT_RETRO_FIELDS: ReadonlyArray<{
   { key: 'appreciated', label: 'Particularly appreciated situations' },
   { key: 'todos', label: 'Follow-up actions (TODOs)' },
 ];
+
+/** The five free-text fields one user contributes to a sprint retrospective. */
+export type SprintRetroContributionFields = Record<SprintRetroTextField, string>;
+
+/**
+ * One user's attributed retrospective contribution for a sprint. The author is
+ * resolved to a trigram/username at read time; the raw text is what the user
+ * wrote and is only revealed to the team once the sprint is closed.
+ */
+export type SprintRetroContribution = SprintRetroContributionFields & {
+  sprintId: string;
+  userId: string;
+  trigram?: string | null;
+  username?: string | null;
+  updatedAt: string;
+};
+
+/**
+ * One stored contribution as it appears in a workspace backup. The owning scope
+ * is carried by the export/import call (backups are scoped), so it is not
+ * repeated on every row.
+ */
+export interface SprintRetroContributionExport {
+  sprintId: string;
+  userId: string;
+  fields: SprintRetroContributionFields;
+  updatedAt: string;
+}
+
+/** Hard cap per field so a pasted document cannot bloat the sprint store. */
+export const RETRO_CONTRIBUTION_MAX_LENGTH = 4000;
+
+/** Trim and bound a contribution payload, keeping every field a string. */
+export function normalizeRetroContribution(
+  input: Record<string, unknown> | null | undefined,
+): SprintRetroContributionFields {
+  const result = {} as SprintRetroContributionFields;
+  for (const { key } of SPRINT_RETRO_FIELDS) {
+    const value = input?.[key];
+    result[key] =
+      typeof value === 'string' ? value.trim().slice(0, RETRO_CONTRIBUTION_MAX_LENGTH) : '';
+  }
+  return result;
+}
+
+export interface GroupedRetroContribution {
+  key: SprintRetroTextField;
+  label: string;
+  entries: Array<{
+    userId: string;
+    trigram: string;
+    username: string;
+    text: string;
+    updatedAt: string;
+  }>;
+}
+
+/** Group attributed contributions by prompt, dropping empty entries. */
+export function groupRetroContributions(
+  contributions: SprintRetroContribution[],
+): GroupedRetroContribution[] {
+  return SPRINT_RETRO_FIELDS.map(({ key, label }) => ({
+    key,
+    label,
+    entries: contributions
+      .map((contribution) => ({
+        userId: contribution.userId,
+        trigram: contribution.trigram?.trim() || '',
+        username: contribution.username?.trim() || '',
+        text: (contribution[key] ?? '').trim(),
+        updatedAt: contribution.updatedAt,
+      }))
+      .filter((entry) => entry.text.length > 0)
+      .sort((left, right) =>
+        (left.trigram || left.username).localeCompare(right.trigram || right.username),
+      ),
+  }));
+}
+
+/** The per-viewer retrospective state returned by `getSprintRetro`. */
+export interface SprintRetroStatus {
+  /** The caller's own draft; editable while the sprint is active. */
+  mine: SprintRetroContribution | null;
+  /** Every contributor's notes; populated only once the sprint is closed. */
+  contributions: SprintRetroContribution[];
+}
+
+/** A stored contribution row before trigram/username attribution. */
+export interface SprintRetroContributionRecordLike {
+  userId: string;
+  fields: Record<string, string>;
+  updatedAt: string;
+}
+
+/** The author attribution resolved for one contributor. */
+export interface SprintRetroAuthor {
+  trigram?: string | null;
+  username?: string | null;
+}
+
+/** Attach the sprint, author and bounded fields to a stored contribution row. */
+export function toSprintRetroContribution(
+  sprintId: string,
+  record: SprintRetroContributionRecordLike,
+  author: SprintRetroAuthor | null | undefined,
+): SprintRetroContribution {
+  return {
+    sprintId,
+    userId: record.userId,
+    trigram: author?.trigram ?? null,
+    username: author?.username ?? null,
+    ...normalizeRetroContribution(record.fields),
+    updatedAt: record.updatedAt,
+  };
+}
+
+/**
+ * Whether every contributor's attributed notes are revealed for this status.
+ * The closing report reveals everyone's notes only once the sprint is closed;
+ * before that only the caller's own draft is visible. Kept as one predicate so
+ * the status builder, the HTTP route's author resolution and the browser adapter
+ * cannot disagree about when the reveal happens.
+ */
+export function isRetroRevealed(status: SprintStatus): boolean {
+  return status === 'closed';
+}
+
+/**
+ * Compose the per-viewer retro status from stored contributions. The reveal
+ * rule — the caller's own draft at any time, everyone's attributed notes only
+ * once the sprint is closed — lives here so the HTTP route and the browser
+ * adapter cannot drift and leak pre-close notes.
+ */
+export function buildSprintRetroStatus(params: {
+  sprintId: string;
+  status: SprintStatus;
+  viewerId: string;
+  records: readonly SprintRetroContributionRecordLike[];
+  authors: ReadonlyMap<string, SprintRetroAuthor | null | undefined>;
+}): SprintRetroStatus {
+  const { sprintId, status, viewerId, records, authors } = params;
+  const mineRecord = records.find((record) => record.userId === viewerId);
+  return {
+    mine: mineRecord
+      ? toSprintRetroContribution(sprintId, mineRecord, authors.get(viewerId))
+      : null,
+    contributions:
+      isRetroRevealed(status)
+        ? records.map((record) =>
+            toSprintRetroContribution(sprintId, record, authors.get(record.userId)),
+          )
+        : [],
+  };
+}
 
 export const WHO5_QUESTIONS = [
   'I have felt cheerful and in good spirits',

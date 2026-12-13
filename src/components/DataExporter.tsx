@@ -74,6 +74,10 @@ const DataExporter: React.FC = () => {
       // Fetch sprint ceremony state
       const sprintState = await adapter.getSprintState(scopeId);
 
+      // Per-user retrospective contributions live outside `sprintState`; include
+      // them so a backup does not silently drop everyone's retro notes.
+      const sprintRetroContributions = await adapter.getAllSprintRetroContributions(scopeId);
+
       // Fetch ALL reminders
       const allReminders = await adapter.listReminders();
 
@@ -251,6 +255,7 @@ const DataExporter: React.FC = () => {
 dreamBoard: dreamBoardState,
 salaryBoard: salaryBoardState,
         sprintState,
+        sprintRetroContributions,
         // Which scope the per-scope board/sprint/snapshot fields belong to. The
         // rest of the file is workspace-wide; a restore must not mistake this
         // partial board set for every scope.
