@@ -1024,6 +1024,31 @@ class PostgresClient implements DbClient {
       }
     };
 
+    // Drop a column an earlier schema revision left behind. A populated column
+    // is kept instead of destroyed; readers ignore it.
+    const dropObsoleteColumn = async (table: string, colName: string) => {
+      try {
+        const cleanTable = table.replace(/"/g, '');
+        const cleanCol = colName.replace(/"/g, '');
+        const colCheck = await this.pool.query(
+          `SELECT 1 FROM information_schema.columns WHERE table_name=$1 AND column_name=$2`,
+          [cleanTable, cleanCol]
+        );
+        if (colCheck.rows.length === 0) return;
+        const hasData = await this.pool.query(
+          `SELECT 1 FROM "${cleanTable}" WHERE "${cleanCol}" IS NOT NULL AND "${cleanCol}"::text NOT IN ('', '[]') LIMIT 1`
+        );
+        if (hasData.rows.length > 0) {
+          console.warn(`Keeping obsolete column ${table}.${colName}: it still contains data.`);
+          return;
+        }
+        console.log(`Dropping obsolete column ${table}.${colName}...`);
+        await this.pool.query(`ALTER TABLE "${cleanTable}" DROP COLUMN "${cleanCol}"`);
+      } catch (e) {
+        console.error(`Error dropping column ${table}.${colName}:`, e);
+      }
+    };
+
     // Rename legacy tables to camelCase if needed
     const renameTable = async (oldName: string, newName: string) => {
       try {
@@ -1125,6 +1150,9 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await addColumn('appSettings', 'wipLimitPerUser', 'INTEGER DEFAULT 5');
     await addColumn('appSettings', 'categories', 'JSONB');
     await addColumn('appSettings', 'colorLabels', 'JSONB');
+    // Older builds stored driving-metrics reports on appSettings. That column
+    // is obsolete now that the value lives on userSettings.
+    await dropObsoleteColumn('appSettings', 'drivingMetricsReports');
 
     // QolSurvey columns
     await runMigration('qolSurvey', 'user_id', 'userId');
@@ -4908,6 +4936,34 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
   async deletePomodoroSessionsByUser(userId: string): Promise<void> {
     await this.pool.query('DELETE FROM "pomodoroSessions" WHERE "userId" = $1', [userId]);
+  }
+
+  async hasWorkspaceContent(): Promise<boolean> {
+    // Structural rows (circles, users, grants) are deliberately excluded: a
+    // freshly reset workspace has those but no user content.
+    const contentTables = [
+      'tasks',
+      'reminders',
+      'pomodoroSessions',
+      'qolSurvey',
+      'fertilizationBoard',
+      'dreamBoard',
+      'salaryBoard',
+      'boardSnapshots',
+      'sprintStateScoped',
+      'sprintState',
+      'votes',
+      'voteResponses',
+      'voteRankingSubmissions',
+      'voteLoops',
+      'voteModerators',
+      'frameworks',
+    ];
+    for (const table of contentTables) {
+      const result = await this.pool.query(`SELECT 1 FROM "${table}" LIMIT 1`);
+      if ((result.rowCount ?? 0) > 0) return true;
+    }
+    return false;
   }
 
   async clearAllData(): Promise<void> {

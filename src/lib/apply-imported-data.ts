@@ -161,6 +161,23 @@ export async function applyImportedData(
 ): Promise<void> {
   const adapter = await getPersistenceAdapter();
 
+  // ---- Circles ----
+  // Apply the hierarchy first so a restore can establish the workspace root
+  // before any scoped data is written. Importing it last left the reset/startup
+  // bootstrap root and the backup's root side by side, and tasks/boards/sprints
+  // were written against the wrong one.
+  if (importedData.circles && Array.isArray(importedData.circles)) {
+    await adapter.importCircles(importedData.circles);
+    if (isCollaborationEnabled()) {
+      transactResource('circles', () => {
+        yCircles.clear();
+        importedData.circles.forEach((circle: { id: string; [key: string]: unknown }) => {
+          yCircles.set(circle.id, circle);
+        });
+      });
+    }
+  }
+
   // ---- Tasks ----
   if (Array.isArray(importedData.tasks)) {
     const entities = opts.tasksAsEntities
@@ -364,19 +381,6 @@ export async function applyImportedData(
   if (qolData) {
     for (const [userId, responses] of Object.entries(qolData)) {
       await adapter.saveQolSurveyResponse(userId, responses as QolSurveyResponseEntity);
-    }
-  }
-
-  // ---- Circles ----
-  if (importedData.circles && Array.isArray(importedData.circles)) {
-    await adapter.importCircles(importedData.circles);
-    if (isCollaborationEnabled()) {
-      transactResource('circles', () => {
-        yCircles.clear();
-        importedData.circles.forEach((circle: { id: string; [key: string]: unknown }) => {
-          yCircles.set(circle.id, circle);
-        });
-      });
     }
   }
 

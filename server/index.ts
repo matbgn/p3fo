@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
+import { ensureWorkspaceRoot } from './workspace-root.js';
 import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
@@ -1404,6 +1405,37 @@ async function insertDefaultAccessGrant(
 }
 
 /**
+ * Re-establish the workspace root and Owner grant for an operator after a
+ * destructive reset.
+ *
+ * `clearAllData` drops the circles and access grants, and clearing the circle
+ * hierarchy deletes the root that every grant targets. Without this the next
+ * identity to make a request could claim Owner (for example an example-data
+ * user), or the workspace could keep running on the legacy `'root'` sentinel
+ * until the next restart moved the root and orphaned the grant. The operator
+ * who was authorized to destroy the workspace keeps ownership of the rebuilt
+ * one, deterministically.
+ */
+async function reseedWorkspaceOwnerAfterReset(userId: string): Promise<CircleEntity> {
+  const root = await ensureWorkspaceRoot(db);
+  // A destructive reset also empties the accessRoles table; seed the system
+  // roles before inserting the Owner grant so it references a real role.
+  const roles = await ensureAccessRoles();
+  await insertDefaultAccessGrant(userId, roles, root.id, false);
+  // Clearing the hierarchy leaves the operator's pre-reset grants pointing at
+  // roots that no longer exist. Drop them so access management does not show
+  // owner rows for deleted scopes; the grant just inserted is at `root` and
+  // therefore survives. (A full clearAllData already removed every grant.)
+  const survivingScopes = new Set((await db.getCircles()).map((circle) => circle.id));
+  for (const grant of await db.listAccessGrants(userId)) {
+    if (!survivingScopes.has(grant.scopeCircleId)) {
+      await db.deleteAccessGrant(grant.id);
+    }
+  }
+  return root;
+}
+
+/**
  * Provision the default grant for a user that was just created by the OIDC
  * callback. New users follow the plan's decision 15: a Member grant at the root
  * when an owner already exists. The bootstrap Owner is granted only when
@@ -1872,6 +1904,58 @@ function workspaceRootChange(
     changed: nextRootScopeId !== rootScopeId || organizationRootChanged,
     nextRootScopeId,
   };
+}
+
+/**
+ * Whether the current hierarchy is only the bootstrap root (or nothing) and can
+ * therefore be replaced by a backup's own root. An established hierarchy must
+ * keep its root: changing it would orphan every root grant, board and sprint.
+ */
+function canAdoptImportedRoot(
+  circles: readonly { id: string; parentId?: string | null; nodeType?: string }[],
+  rootScopeId: string,
+): boolean {
+  if (circles.length === 0) return true;
+  if (circles.length !== 1) return false;
+  const only = circles[0];
+  return (
+    only.id === rootScopeId &&
+    only.nodeType === 'organization' &&
+    !only.parentId
+  );
+}
+
+/**
+ * Replace a freshly bootstrapped root with the root defined by an imported
+ * backup. Only called after `canAdoptImportedRoot` and the content check pass.
+ *
+ * The circles are imported first, so the destination root already exists when
+ * the grants move. Moving the grants last keeps a failed circle import from
+ * leaving the workspace without a usable root. The bootstrap root is deleted
+ * only after its grants have moved; it has no children because adoption
+ * requires it to be the only circle.
+ */
+async function adoptImportedRoot(
+  currentRootScopeId: string,
+  currentCircles: readonly CircleEntity[],
+  nextRootScopeId: string,
+): Promise<void> {
+  await db.withAccessGrantLock(async () => {
+    for (const grant of await db.listAccessGrants()) {
+      if (normalizeScopeSentinel(grant.scopeCircleId, currentRootScopeId) !== currentRootScopeId) {
+        continue;
+      }
+      await db.upsertAccessGrant({
+        ...grant,
+        scopeCircleId: nextRootScopeId,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  });
+  if (currentRootScopeId !== DEFAULT_ROOT_SCOPE_ID) {
+    const bootstrapRoot = currentCircles.find((circle) => circle.id === currentRootScopeId);
+    if (bootstrapRoot) await db.deleteCircle(bootstrapRoot.id);
+  }
 }
 
 /**
@@ -2656,7 +2740,23 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
     if (!state.evaluator.can('data.import', 'manage', state.rootScopeId)) {
       return res.status(403).json({ error: 'Forbidden', resource: 'data.import', level: 'manage' });
     }
-    const tasks = req.body;
+    // Imports from pre-scope backups omit `scopeCircleId` (or carry the legacy
+    // 'root' sentinel). Resolve it to the workspace root here so a restore is
+    // directly usable instead of depending on the legacy-scope migration.
+    // Role-linked tasks follow the migration's rule and land in the role's
+    // enclosing circle.
+    const tasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
+      const requested = typeof task.scopeCircleId === 'string' ? task.scopeCircleId : null;
+      const legacyScope = requested == null || requested === DEFAULT_ROOT_SCOPE_ID;
+      const roleScope =
+        legacyScope && typeof task.roleId === 'string'
+          ? nearestScopeId(state.circles, task.roleId)
+          : null;
+      return {
+        ...task,
+        scopeCircleId: roleScope ?? normalizeScopeSentinel(requested, state.rootScopeId),
+      } as TaskEntity;
+    });
     await db.importTasks(tasks);
     res.json({ success: true });
   } catch (error) {
@@ -2988,6 +3088,12 @@ app.post('/api/admin/clear-all-data', async (req: Request, res: Response) => {
         });
       }
       await db.clearAllData();
+      // clearAllData drops the root circle and every grant. Rebuild the root
+      // and make the operator who authorized the wipe its Owner immediately:
+      // leaving ownership to the next request lets a different identity (for
+      // example a sample user) claim the empty workspace, and leaving the root
+      // at the legacy 'root' sentinel orphans the grant on the next restart.
+      await reseedWorkspaceOwnerAfterReset(access.userId);
       // clearAllData drops the sessions and accessGrants tables, so the
       // session lookup cache and the coalesced access state still hold rows the
       // database no longer has. Drop both and close open WebSockets, exactly as
@@ -4570,6 +4676,10 @@ app.post('/api/circles/clear', async (req: Request, res: Response) => {
     const access = await requireAccess(req, res, 'data.clear', 'manage');
     if (!access) return;
     await db.clearAllCircles();
+    // Wiping the hierarchy removes the root every grant targets, so rebuild the
+    // root and keep the operator as Owner instead of stranding ownership on a
+    // scope id that no longer exists.
+    await reseedWorkspaceOwnerAfterReset(access.userId);
     // Wiping the hierarchy removes every scope from every includeDescendants
     // grant; close live rooms so nobody keeps receiving a deleted scope's data.
     closeAccessConnections();
@@ -4605,14 +4715,33 @@ app.post('/api/circles/import', express.json({ limit: '10mb' }), async (req: Req
       [...prospective.values()],
       access.rootScopeId,
     );
+    let adoptRoot = false;
     if (changed) {
-      return res.status(409).json({
-        error: 'Import would change the workspace root and orphan access grants',
-        currentRootScopeId: access.rootScopeId,
-        nextRootScopeId,
-      });
+      // A fresh workspace is allowed to adopt the backup's own root; that is
+      // what makes a restore authoritative instead of leaving a bootstrap root
+      // and the imported root side by side. An established workspace must keep
+      // its root, because changing it would orphan grants and scoped rows.
+      const incomingOrganizationRoot = pickOrganizationRootId([...prospective.values()]);
+      const freshRoot = canAdoptImportedRoot(currentCircles, access.rootScopeId);
+      if (
+        !freshRoot ||
+        incomingOrganizationRoot !== nextRootScopeId ||
+        (await db.hasWorkspaceContent())
+      ) {
+        return res.status(409).json({
+          error: 'Import would change the workspace root and orphan access grants',
+          currentRootScopeId: access.rootScopeId,
+          nextRootScopeId,
+        });
+      }
+      adoptRoot = true;
     }
+    // Import the circles first: on a fresh workspace this creates the incoming
+    // root before grants and scoped data are written against it.
     await db.importCircles(circles);
+    if (adoptRoot) {
+      await adoptImportedRoot(access.rootScopeId, currentCircles, nextRootScopeId);
+    }
     // Import can replace the whole hierarchy, so cached access and any open
     // per-scope rooms may now cover scopes the user can no longer read.
     closeAccessConnections();
@@ -8549,47 +8678,7 @@ async function startServer() {
     // the smallest-id pick plus best-effort cleanup is not atomic, so a failed
     // cleanup can leave a duplicate root. A DB advisory lock makes the whole
     // bootstrap critical section single-writer across replicas.
-    const root = await db.withBootstrapLock(async (): Promise<CircleEntity> => {
-      const initialCircles = await db.getCircles();
-      // Pick the organization root deterministically (smallest id). Selecting by
-      // the smallest id makes every instance, REST and the client
-      // (`resolveRootScopeId`) converge on the same room namespace.
-      const existingRootId = pickOrganizationRootId(initialCircles);
-      const existing = existingRootId
-        ? initialCircles.find((circle) => circle.id === existingRootId)
-        : undefined;
-      if (existing) return existing;
-
-      const createdRoot = await db.createCircle({
-        name: 'Organization',
-        parentId: null,
-        nodeType: 'organization',
-        color: null,
-        size: 1,
-        purpose: null,
-        missions: null,
-        authorityScope: null,
-        order: 0,
-        assignments: [],
-      });
-      const afterCreate = await db.getCircles();
-      const createdId = pickOrganizationRootId(afterCreate);
-      const chosen =
-        (createdId ? afterCreate.find((circle) => circle.id === createdId) : undefined) ??
-        createdRoot;
-      if (chosen.id !== createdRoot.id) {
-        // A smaller organization root already existed (for example left by an
-        // earlier interrupted startup). Remove the duplicate this process just
-        // created: it has no children or grants yet. Under the bootstrap lock
-        // this is leftover cleanup, not a live race.
-        try {
-          await db.deleteCircle(createdRoot.id);
-        } catch (cleanupError) {
-          console.warn('Failed to remove duplicate organization root:', cleanupError);
-        }
-      }
-      return chosen;
-    });
+    const root = await ensureWorkspaceRoot(db);
     const rootScopeId = root.id;
     // The legacy-scope backfill is intentionally NOT run at startup: it rewrote
     // legacy rows across ten tables in one transaction and blocked server

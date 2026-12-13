@@ -971,6 +971,31 @@ class SqliteClient implements DbClient {
       }
     }
 
+    // Helper to drop a column an earlier schema revision left behind. Extra
+    // columns are harmless to read, but `node:sqlite` rejects any object key
+    // that the statement does not name, so a stale column can wedge unrelated
+    // writes (a row read with SELECT * is bound back as named parameters).
+    // A populated column is kept instead of destroyed; readers ignore it.
+    const dropObsoleteColumn = (table: string, colName: string) => {
+      try {
+        const tableInfo = this.db.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[];
+        if (!tableInfo.some(col => col.name === colName)) return;
+        const hasData = this.db
+          .prepare(
+            `SELECT 1 FROM "${table}" WHERE "${colName}" IS NOT NULL AND "${colName}" <> '' AND "${colName}" <> '[]' LIMIT 1`,
+          )
+          .get();
+        if (hasData) {
+          console.warn(`Keeping obsolete column ${table}.${colName}: it still contains data.`);
+          return;
+        }
+        console.log(`Dropping obsolete column ${table}.${colName}...`);
+        this.db.exec(`ALTER TABLE "${table}" DROP COLUMN "${colName}"`);
+      } catch (e) {
+        console.error(`Error dropping column ${table}.${colName}:`, e);
+      }
+    }
+
     // Rename legacy tables to camelCase if needed
     const renameTable = (oldName: string, newName: string) => {
       try {
@@ -1039,6 +1064,11 @@ class SqliteClient implements DbClient {
     addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
     addColumn('userSettings', 'drivingMetricsReports', 'TEXT');
+    // Older builds stored driving-metrics reports on appSettings. That column is
+    // no longer part of the schema; leaving it behind leaks it out of
+    // getAppSettings and makes PATCH /api/settings fail with "Unknown named
+    // parameter" when the row is bound back as named SQL parameters.
+    dropObsoleteColumn('appSettings', 'drivingMetricsReports');
     // Server-owned sprint artifacts mirrored outside the client-writable
     // document so a pre-fix replica cannot erase them during a rolling deploy.
     addColumn('sprintStateScoped', 'serverArtifacts', 'TEXT');
@@ -2033,8 +2063,17 @@ class SqliteClient implements DbClient {
       return DEFAULT_APP_SETTINGS;
     }
 
+    // Map the known columns explicitly instead of spreading the raw row: a
+    // legacy or stray column must never reach callers (and, in particular, must
+    // never be bound back into the parameterized write in updateAppSettings).
     return {
-      ...row,
+      splitTime: row.splitTime,
+      userWorkloadPercentage: row.userWorkloadPercentage,
+      weeksComputation: row.weeksComputation,
+      highImpactTaskGoal: row.highImpactTaskGoal,
+      failureRateGoal: row.failureRateGoal,
+      qliGoal: row.qliGoal,
+      newCapabilitiesGoal: row.newCapabilitiesGoal,
       hoursToBeDoneByDay: row.hoursToBeDoneByDay ?? 8,
       vacationLimitMultiplier: row.vacationLimitMultiplier ?? 1.5,
       hourlyBalanceLimitUpper: row.hourlyBalanceLimitUpper ?? 0.5,
@@ -2057,9 +2096,26 @@ class SqliteClient implements DbClient {
     const current = await this.getAppSettings();
     const updated = { ...current, ...sanitizeAppSettingsTaxonomy(patch) };
 
+    // Enumerate the bind parameters explicitly rather than spreading `updated`:
+    // `node:sqlite` rejects any key the statement does not name, so a stray key
+    // from the raw row or a stale client payload would throw before the write.
     const params = {
-      ...updated,
       id: 1,
+      splitTime: updated.splitTime,
+      userWorkloadPercentage: updated.userWorkloadPercentage,
+      weeksComputation: updated.weeksComputation,
+      highImpactTaskGoal: updated.highImpactTaskGoal,
+      failureRateGoal: updated.failureRateGoal,
+      qliGoal: updated.qliGoal,
+      newCapabilitiesGoal: updated.newCapabilitiesGoal,
+      hoursToBeDoneByDay: updated.hoursToBeDoneByDay,
+      vacationLimitMultiplier: updated.vacationLimitMultiplier,
+      hourlyBalanceLimitUpper: updated.hourlyBalanceLimitUpper,
+      hourlyBalanceLimitLower: updated.hourlyBalanceLimitLower,
+      cardAgingBaseDays: updated.cardAgingBaseDays,
+      timezone: updated.timezone,
+      country: updated.country,
+      region: updated.region,
       disabledModules: JSON.stringify(updated.disabledModules ?? []),
       pomodoroConfig: JSON.stringify(updated.pomodoroConfig ?? DEFAULT_APP_SETTINGS.pomodoroConfig),
       focusModeConfig: JSON.stringify(updated.focusModeConfig ?? DEFAULT_APP_SETTINGS.focusModeConfig),
@@ -2097,7 +2153,9 @@ class SqliteClient implements DbClient {
         "wipLimitPerUser" = excluded."wipLimitPerUser"
     `).run(params);
 
-    return updated;
+    // Re-read so callers receive exactly the persisted, whitelisted shape even
+    // when the patch carried unknown keys.
+    return this.getAppSettings();
   }
 
   // QoL survey
@@ -4904,6 +4962,33 @@ class SqliteClient implements DbClient {
 
   async deletePomodoroSessionsByUser(userId: string): Promise<void> {
     this.db.prepare('DELETE FROM "pomodoroSessions" WHERE "userId" = ?').run(userId);
+  }
+
+  async hasWorkspaceContent(): Promise<boolean> {
+    // Structural rows (circles, users, grants) are deliberately excluded: a
+    // freshly reset workspace has those but no user content.
+    const contentTables = [
+      'tasks',
+      'reminders',
+      'pomodoroSessions',
+      'qolSurvey',
+      'fertilizationBoard',
+      'dreamBoard',
+      'salaryBoard',
+      'boardSnapshots',
+      'sprintStateScoped',
+      'sprintState',
+      'votes',
+      'voteResponses',
+      'voteRankingSubmissions',
+      'voteLoops',
+      'voteModerators',
+      'frameworks',
+    ];
+    for (const table of contentTables) {
+      if (this.db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get()) return true;
+    }
+    return false;
   }
 
   async clearAllData(): Promise<void> {

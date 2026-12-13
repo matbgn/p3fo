@@ -617,6 +617,15 @@ export interface DbClient {
   deletePomodoroSessionsByUser(userId: string): Promise<void>;
 
   // System
+  /**
+   * True when the workspace holds any user content (tasks, boards, sprints,
+   * votes, frameworks, reminders, QoL, pomodoro, snapshots). Circles, users and
+   * access grants are structural and intentionally excluded. The import path
+   * uses this to distinguish a freshly reset workspace — where an imported
+   * backup may establish its own root — from an established one, where changing
+   * the root would orphan data.
+   */
+  hasWorkspaceContent(): Promise<boolean>;
   clearAllData(): Promise<void>;
 }
 
