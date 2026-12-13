@@ -4,6 +4,7 @@ import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContribution
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
+import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
 import type {
@@ -3218,15 +3219,15 @@ class SqliteClient implements DbClient {
       createdAt: input.createdAt || now,
       updatedAt: input.updatedAt || now,
     };
-
-    this.db.prepare(`
+    const insertStmt = this.db.prepare(`
       INSERT INTO "reminders"("id", "userId", "taskId", "title", "description", "titleKey", "titleParams",
         "descriptionKey", "descriptionParams", "read", "persistent",
         "triggerDate", "offsetMinutes", "snoozeDurationMinutes", "originalTriggerDate", "state", "createdAt", "updatedAt")
       VALUES(@id, @userId, @taskId, @title, @description, @titleKey, @titleParams,
         @descriptionKey, @descriptionParams, @read, @persistent,
         @triggerDate, @offsetMinutes, @snoozeDurationMinutes, @originalTriggerDate, @state, @createdAt, @updatedAt)
-    `).run({
+    `);
+    const insert = () => insertStmt.run({
       id: reminder.id,
       userId: reminder.userId,
       taskId: reminder.taskId ?? null,
@@ -3246,6 +3247,10 @@ class SqliteClient implements DbClient {
       createdAt: reminder.createdAt,
       updatedAt: reminder.updatedAt,
     });
+
+    // A reminder may reference a task that no longer exists (deleted on another
+    // client or a stale import). Keep the reminder and drop the dangling link.
+    await withReminderTaskLinkFallback(reminder, insert, isSqliteForeignKeyViolation, 'SQLite');
 
     return reminder;
   }
@@ -3316,7 +3321,7 @@ class SqliteClient implements DbClient {
     this.db.prepare('DELETE FROM "reminders"').run();
   }
 
-  async importReminders(reminders: ReminderEntity[]): Promise<void> {
+  async importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }> {
     const insertStmt = this.db.prepare(`
       INSERT INTO "reminders"("id", "userId", "taskId", "title", "description", "titleKey", "titleParams",
         "descriptionKey", "descriptionParams", "read", "persistent",
@@ -3346,11 +3351,25 @@ class SqliteClient implements DbClient {
 
     this.db.exec('BEGIN');
     try {
-      for (const reminder of reminders) {
+      // One existence query for every distinct task id beats a per-reminder
+      // query (a restore can carry thousands of reminders).
+      const { effectiveTaskIds, droppedReminderTaskLinkCount } = await resolveReminderTaskLinks(
+        reminders,
+        (candidateTaskIds) => {
+          const rows = this.db
+            .prepare('SELECT "id" FROM "tasks" WHERE "id" IN (SELECT value FROM json_each(?))')
+            .all(JSON.stringify(candidateTaskIds)) as Array<{ id: string }>;
+          return new Set(rows.map((row) => row.id));
+        },
+        'SQLite',
+      );
+
+      for (let index = 0; index < reminders.length; index++) {
+        const reminder = reminders[index];
         insertStmt.run({
           id: reminder.id,
           userId: reminder.userId,
-          taskId: reminder.taskId ?? null,
+          taskId: effectiveTaskIds[index],
           title: reminder.title,
           description: reminder.description ?? null,
           titleKey: reminder.titleKey ?? null,
@@ -3369,6 +3388,7 @@ class SqliteClient implements DbClient {
         });
       }
       this.db.exec('COMMIT');
+      return { droppedReminderTaskLinks: droppedReminderTaskLinkCount };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
