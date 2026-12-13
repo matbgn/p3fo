@@ -31,6 +31,8 @@ services:
       - P3FO_OIDC_REDIRECT_URI=${P3FO_OIDC_REDIRECT_URI}
       - P3FO_OIDC_SCOPES=${P3FO_OIDC_SCOPES}
       - P3FO_ALLOW_FIRST_LOGIN_OWNER=${P3FO_ALLOW_FIRST_LOGIN_OWNER}
+      # Demo/kiosk only: in P3FO_AUTH_MODE=none, grant every identity Owner.
+      - P3FO_DEMO_OPEN_OWNER=${P3FO_DEMO_OPEN_OWNER}
     volumes:
       - p3fo_data:/home/nonroot/data
     healthcheck:
