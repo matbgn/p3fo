@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.0 (2026-12-14)
+
+### Features
+
+- **auth:** add demo open-owner mode (4778320)
+
+### Bug Fixes
+
+- **common:** keep reminders with missing task links (4bf889d)
+- **common:** keep operator profile on reset (370271f)
+
+---
+
 ## v1.0.0 (2026-12-13)
 
 ### Features
@@ -128,21 +141,5 @@
 ---
 
 ## v0.39.2 (2026-11-08)
-
----
-
-## v0.39.1 (2026-11-07)
-
-### Bug Fixes
-
-- **prioritization:** gate Bradley-Terry stop rule + improve Zermelo convergence (fa51346)
-
----
-
-## v0.39.0 (2026-11-07)
-
-### Features
-
-- **planner:** add weekly planner with recurrence (3ca0a65)
 
 ---
