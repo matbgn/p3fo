@@ -11,7 +11,7 @@ import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
-import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity } from '../src/lib/persistence-types.js';
+import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity, UserSettingsEntity } from '../src/lib/persistence-types.js';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
 import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
 import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
@@ -1416,12 +1416,22 @@ async function insertDefaultAccessGrant(
  * who was authorized to destroy the workspace keeps ownership of the rebuilt
  * one, deterministically.
  */
-async function reseedWorkspaceOwnerAfterReset(userId: string): Promise<CircleEntity> {
+async function reseedWorkspaceOwnerAfterReset(
+  userId: string,
+  preservedSettings?: UserSettingsEntity | null,
+): Promise<CircleEntity> {
   const root = await ensureWorkspaceRoot(db);
   // A destructive reset also empties the accessRoles table; seed the system
   // roles before inserting the Owner grant so it references a real role.
   const roles = await ensureAccessRoles();
   await insertDefaultAccessGrant(userId, roles, root.id, false);
+  // clearAllData drops every user row. Restore the operator's own profile so a
+  // workspace wipe does not rename them, reset their workload/balances or drop
+  // their OIDC linkage. The userId and Owner grant already survive above; this
+  // keeps the identity attached to them.
+  if (preservedSettings) {
+    await db.updateUserSettings(userId, { ...preservedSettings, userId });
+  }
   // Clearing the hierarchy leaves the operator's pre-reset grants pointing at
   // roots that no longer exist. Drop them so access management does not show
   // owner rows for deleted scopes; the grant just inserted is at `root` and
@@ -3087,13 +3097,17 @@ app.post('/api/admin/clear-all-data', async (req: Request, res: Response) => {
             'Set P3FO_ALLOW_FIRST_LOGIN_OWNER=true (and restart) to allow the first login to reclaim Owner, or reset the database directly.',
         });
       }
+      // Snapshot the operator's profile before the wipe: clearAllData drops
+      // every userSettings row, and the client would otherwise recreate a
+      // random default profile under the same userId.
+      const callerSettings = await db.getUserSettings(access.userId);
       await db.clearAllData();
       // clearAllData drops the root circle and every grant. Rebuild the root
       // and make the operator who authorized the wipe its Owner immediately:
       // leaving ownership to the next request lets a different identity (for
       // example a sample user) claim the empty workspace, and leaving the root
       // at the legacy 'root' sentinel orphans the grant on the next restart.
-      await reseedWorkspaceOwnerAfterReset(access.userId);
+      await reseedWorkspaceOwnerAfterReset(access.userId, callerSettings);
       // clearAllData drops the sessions and accessGrants tables, so the
       // session lookup cache and the coalesced access state still hold rows the
       // database no longer has. Drop both and close open WebSockets, exactly as

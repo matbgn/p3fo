@@ -199,7 +199,7 @@
       "title": "Datenverwaltung",
       "help": "Exportieren, importieren oder löschen Sie alle Aufgaben- und Timerdaten der Anwendung.",
       "clearAllButton": "Alle Daten löschen",
-      "clearAllConfirm": "Sind Sie sicher, dass Sie ALLE Anwendungsdaten löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden und entfernt alle Aufgaben, Einstellungen, Benutzer und Boards."
+      "clearAllConfirm": "Sind Sie sicher, dass Sie ALLE Anwendungsdaten löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden und entfernt alle Aufgaben, Boards, Arbeitsbereichseinstellungen und andere Benutzer. Ihr Konto und Profil bleiben erhalten."
     },
     "module": {
       "celebration": {

@@ -199,7 +199,7 @@
       "title": "Data Management",
       "help": "Export, import, or clear all tasks and timer data from the application.",
       "clearAllButton": "Clear All Data",
-      "clearAllConfirm": "Are you sure you want to delete ALL application data? This action cannot be undone and will remove all tasks, settings, users, and boards."
+      "clearAllConfirm": "Are you sure you want to delete ALL application data? This action cannot be undone and will remove all tasks, boards, workspace settings and other users. Your account and profile are kept."
     },
     "module": {
       "celebration": {

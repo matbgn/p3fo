@@ -199,7 +199,7 @@
       "title": "Gestion des données",
       "help": "Exportez, importez ou effacez toutes les tâches et données de minuterie de l'application.",
       "clearAllButton": "Effacer toutes les données",
-      "clearAllConfirm": "Êtes-vous sûr de vouloir supprimer TOUTES les données de l'application ? Cette action est irréversible et supprimera toutes les tâches, paramètres, utilisateur·rices et tableaux."
+      "clearAllConfirm": "Êtes-vous sûr de vouloir supprimer TOUTES les données de l'application ? Cette action est irréversible et supprimera toutes les tâches, tableaux, paramètres de l'espace de travail et les autres utilisateur·rices. Votre compte et votre profil sont conservés."
     },
     "module": {
       "celebration": {
