@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, History } from 'lucide-react';
+import { ChevronRight, History, RotateCcw } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 import { formatSnapshotTimestamp } from '@/lib/board-snapshots';
 import { formatWho5, resolveWho5 } from '@/lib/driving-metrics';
 import type { SprintEntity, SprintTaskLike } from '@/lib/sprint-types';
@@ -21,6 +22,8 @@ interface SprintHistoryDialogProps {
   sprints: SprintEntity[];
   tasks: SprintTaskLike[];
   timeZone: string;
+  /** Optional reopen action for a closed sprint (guarded by the caller). */
+  onReopen?: (sprintId: string) => void;
 }
 
 export function SprintHistoryDialog({
@@ -29,6 +32,7 @@ export function SprintHistoryDialog({
   sprints,
   tasks,
   timeZone,
+  onReopen,
 }: SprintHistoryDialogProps) {
   const { t, i18n } = useTranslation();
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
@@ -44,6 +48,10 @@ export function SprintHistoryDialog({
     [sprints],
   );
   const selected = closed.find((sprint) => sprint.id === selectedId) ?? null;
+  // Only the most recent closed sprint can be reopened, and only while no
+  // sprint is currently active. A newer draft is allowed (it does not own task
+  // flags yet), matching `reopenBlockedReason` on the server.
+  const hasActiveSprint = sprints.some((sprint) => sprint.status === 'active');
 
   React.useEffect(() => {
     if (!open) setSelectedId(null);
@@ -85,19 +93,23 @@ export function SprintHistoryDialog({
             </div>
           ) : (
             <div className="space-y-2">
-              {closed.map((sprint) => {
+              {closed.map((sprint, index) => {
                 const wellbeing = sprint.retro?.wellbeing ?? null;
                 const driving = sprint.drivingMetrics;
                 const { score: who5 } = resolveWho5(driving, wellbeing);
                 const snapshot = Boolean(sprint.snapshot);
+                const canReopen = index === 0 && !hasActiveSprint && Boolean(onReopen);
                 return (
-                  <button
+                  <div
                     key={sprint.id}
-                    type="button"
-                    onClick={() => setSelectedId(sprint.id)}
-                    className="flex w-full items-start gap-3 rounded-lg bg-muted/40 p-3 text-left transition hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex items-center rounded-lg bg-muted/40 transition-colors hover:bg-muted/60 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring"
                   >
-                    <div className="min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(sprint.id)}
+                      className="flex min-w-0 flex-1 items-start gap-3 p-3 text-left focus-visible:outline-none"
+                    >
+                      <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-medium">{sprint.name}</span>
                         <span
@@ -156,9 +168,27 @@ export function SprintHistoryDialog({
                           </span>
                         )}
                       </div>
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1 pr-2">
+                      {canReopen && onReopen && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          aria-label={t('sprint.reopen.button', 'Reopen sprint')}
+                          className="h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-medium text-muted-foreground hover:bg-background/70 hover:text-foreground"
+                          onClick={() => onReopen(sprint.id)}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span className="hidden sm:inline">
+                            {t('sprint.reopen.button', 'Reopen sprint')}
+                          </span>
+                        </Button>
+                      )}
+                      <ChevronRight className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                     </div>
-                    <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-muted-foreground" />
-                  </button>
+                  </div>
                 );
               })}
             </div>

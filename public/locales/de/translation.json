@@ -2519,6 +2519,13 @@
         }
       }
     },
+    "reopen": {
+      "button": "Sprint wieder öffnen",
+      "title": "Diesen Sprint wieder öffnen?",
+      "description": "Dies löscht die erfassten Steuerungsmetriken und den Abschluss-Snapshot und setzt den Sprint wieder auf aktiv, sodass du ihn erneut abschließen kannst. Nutze dies, wenn ein Abschluss falsche Werte erfasst hat (z. B. WHO-5).",
+      "confirm": "Sprint wieder öffnen",
+      "success": "Sprint wieder geöffnet. Schließe ihn erneut ab, um die Metriken neu zu erfassen."
+    },
     "history": {
       "title": "Sprint-Verlauf",
       "description": "Schreibgeschützte Snapshots abgeschlossener Sprints: Burndown, Kennzahlen, Ergebnisse, Retro und Team-Wohlbefinden.",

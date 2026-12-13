@@ -1176,6 +1176,78 @@ export function startSprint(
   };
 }
 
+/** Why a sprint cannot be reopened, or `null` when it can. */
+export function reopenBlockedReason(
+  state: SprintStateEntity,
+  sprint: SprintEntity,
+): string | null {
+  if (sprint.status !== 'closed') return 'Only a closed sprint can be reopened';
+  // Reopening an earlier sprint would rewrite targeting that a later sprint
+  // already owns. Drafts do not own task flags yet, so a newer draft is fine.
+  const laterStarted = state.sprints.some(
+    (candidate) =>
+      candidate.id !== sprint.id &&
+      candidate.startDate > sprint.startDate &&
+      candidate.status !== 'draft',
+  );
+  if (laterStarted) {
+    return 'A later sprint has already started; cannot reopen an earlier sprint';
+  }
+  if (state.activeSprintId && state.activeSprintId !== sprint.id) {
+    return 'Another sprint is already active; close it before reopening this sprint';
+  }
+  return null;
+}
+
+/**
+ * Reverse a close so the sprint can be closed again — for example to recapture
+ * a WHO-5 aggregate that changed after the close. Clears the immutable close
+ * artifacts (`drivingMetrics`, `snapshot`) and the derived scope outcomes so the
+ * next close recomputes them, and leaves auto-close disarmed (`skipped`) so a
+ * reopened sprint cannot be auto-closed again immediately.
+ *
+ * Callers must validate {@link reopenBlockedReason} and restore the task
+ * `sprintTarget` flags for the reopened sprint's scope.
+ */
+export function applyReopen(
+  sprint: SprintEntity,
+  tasks: SprintTaskLike[] = [],
+  previousTargetPoints = 0,
+  now = new Date().toISOString(),
+  timeZone = 'Europe/Zurich',
+): SprintEntity {
+  const {
+    closedAt: _closedAt,
+    closedBy: _closedBy,
+    drivingMetrics: _drivingMetrics,
+    snapshot: _snapshot,
+    ...rest
+  } = sprint;
+  const scope = sprint.scope.map(
+    ({ outcome: _outcome, pointsAtClose: _pointsAtClose, ...item }) => item,
+  );
+  const reopened: SprintEntity = {
+    ...rest,
+    scope,
+    status: 'active',
+    updatedAt: now,
+    ...(sprint.autoClose
+      ? {
+          autoClose: {
+            ...sprint.autoClose,
+            status: 'skipped' as const,
+            lastRunAt: undefined,
+            lastRunBy: undefined,
+          },
+        }
+      : {}),
+  };
+  return {
+    ...reopened,
+    metrics: computeSprintMetrics(reopened, tasks, previousTargetPoints, timeZone),
+  };
+}
+
 /**
  * Build the next sprint draft from a closed sprint. The capacity policy is
  * supplied by the caller so auto-close and the manual ceremony share one

@@ -2519,6 +2519,13 @@
         }
       }
     },
+    "reopen": {
+      "button": "Rouvrir le sprint",
+      "title": "Rouvrir ce sprint ?",
+      "description": "Cela efface les métriques de pilotage et le snapshot de clôture enregistrés, et remet le sprint en actif pour que vous puissiez le clôturer à nouveau. À utiliser lorsqu'une clôture a capturé de mauvaises valeurs (par exemple le WHO-5).",
+      "confirm": "Rouvrir le sprint",
+      "success": "Sprint rouvert. Clôturez-le à nouveau pour recapturer les métriques."
+    },
     "history": {
       "title": "Historique des sprints",
       "description": "Snapshots en lecture seule des sprints clôturés : burndown, chiffres clés, résultats, rétro et bien-être d'équipe.",

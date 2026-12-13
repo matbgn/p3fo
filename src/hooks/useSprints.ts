@@ -572,6 +572,46 @@ export function useSprints() {
     [reloadTasks, settings.timezone],
   );
 
+  const reopenSprint = React.useCallback(
+    async (id: string): Promise<boolean> => {
+      const sprint = sprintState.sprints.find((candidate) => candidate.id === id);
+      if (!sprint || sprint.status !== 'closed') return false;
+      try {
+        const adapter = await getPersistenceAdapter();
+        const next = await adapter.reopenSprint(
+          id,
+          settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
+        );
+        sprintState = next;
+        confirmedUpdatedAt = next.updatedAt;
+        emit();
+        await reloadTasks();
+        return true;
+      } catch (error) {
+        console.error('Error reopening sprint:', error);
+        toast.error(error instanceof Error ? error.message : 'Could not reopen the sprint');
+        const message = error instanceof Error ? error.message : '';
+        if (message.includes('409')) {
+          // A concurrent writer changed the state; converge on the persisted
+          // version instead of leaving the client on a stale sprint.
+          try {
+            const adapter = await getPersistenceAdapter();
+            const stored = await adapter.getSprintState(getActiveScopeId());
+            if (stored) {
+              sprintState = stored;
+              emit();
+            }
+          } catch (refreshError) {
+            console.error('Error refreshing sprint state after reopen conflict:', refreshError);
+          }
+        }
+        return false;
+      }
+    },
+    [reloadTasks, settings.timezone],
+  );
+
   const armAutoClose = React.useCallback(
     async (
       id: string,
@@ -660,6 +700,7 @@ export function useSprints() {
     setScope,
     closeSprint,
     startSprint,
+    reopenSprint,
     armAutoClose,
     disarmAutoClose,
     sweepNow,

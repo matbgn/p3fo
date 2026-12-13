@@ -2519,6 +2519,13 @@
         }
       }
     },
+    "reopen": {
+      "button": "Reopen sprint",
+      "title": "Reopen this sprint?",
+      "description": "This clears the recorded driving metrics and close snapshot, and restores the sprint as active so you can close it again. Use it when a close captured the wrong values (for example WHO-5).",
+      "confirm": "Reopen sprint",
+      "success": "Sprint reopened. Close it again to recapture metrics."
+    },
     "history": {
       "title": "Sprint history",
       "description": "Read-only snapshots of closed sprints: burndown, key numbers, outcomes, retro and team well-being.",

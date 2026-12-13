@@ -311,6 +311,8 @@ export interface PersistenceAdapter {
   ): Promise<void>;
   closeSprint(sprintId: string, outcomes: Record<string, SprintOutcome>, timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
   startSprint(sprintId: string, taskIds?: string[], timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
+  /** Reverse a close so the sprint can be closed again (e.g. to recapture WHO-5). */
+  reopenSprint(sprintId: string, timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
 
   // Sprint well-being (anonymous, one response per user per sprint)
   getSprintWellbeing(sprintId: string, userId: string): Promise<SprintWellbeingStatus>;

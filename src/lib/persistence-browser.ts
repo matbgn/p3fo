@@ -17,12 +17,14 @@ import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from '.
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
   applyClose,
+  applyReopen,
   buildScopeSnapshot,
   buildSprintTasks,
   buildWellbeingAggregate,
   createEmptySprintState,
   isTerminalTask,
   previousClosedTargetPoints,
+  reopenBlockedReason,
   scopeSprintTargetUpdates,
   startSprint as startSprintEntity,
 } from './sprint-types';
@@ -1173,6 +1175,46 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       .filter((entity) => Boolean(entity.sprintTarget) !== scopeIds.has(entity.id))
       .map((entity) => ({ id: entity.id, sprintTarget: scopeIds.has(entity.id) }));
     await this.bulkUpdateSprintTargets(updates);
+    await this.updateSprintState(next);
+    return next;
+  }
+
+  async reopenSprint(
+    sprintId: string,
+    timeZone = 'Europe/Zurich',
+    scopeCircleId = 'root',
+  ): Promise<SprintStateEntity> {
+    const state = (await this.getSprintState(scopeCircleId)) ?? createEmptySprintState(scopeCircleId);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    // Idempotent: an already-active sprint is already reopened.
+    if (sprint.status === 'active') return state;
+    const blocked = reopenBlockedReason(state, sprint);
+    if (blocked) throw new Error(blocked);
+
+    const entities = (await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId));
+    const tasks = buildSprintTasks(entities);
+    const reopened = applyReopen(
+      sprint,
+      tasks,
+      previousClosedTargetPoints(state, sprint),
+      new Date().toISOString(),
+      timeZone,
+    );
+    const next: SprintStateEntity = {
+      ...state,
+      sprints: state.sprints.map((candidate) =>
+        candidate.id === sprint.id ? reopened : candidate,
+      ),
+      activeSprintId: reopened.id,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const scopeTaskIds = new Set(reopened.scope.map((item) => item.taskId));
+    const updates = entities
+      .filter((entity) => scopeTaskIds.has(entity.id) && !entity.sprintTarget)
+      .map((entity) => ({ id: entity.id, sprintTarget: true }));
+    if (updates.length > 0) await this.bulkUpdateSprintTargets(updates);
     await this.updateSprintState(next);
     return next;
   }

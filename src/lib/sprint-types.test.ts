@@ -3,6 +3,7 @@ import {
   SPRINT_CHECKLIST,
   aggregateWellbeing,
   applyClose,
+  applyReopen,
   buildBurndown,
   buildNextDraft,
   buildScopeSnapshot,
@@ -13,10 +14,12 @@ import {
   createEmptyMetrics,
   planAutoClose,
   reconcileChecklist,
+  reopenBlockedReason,
   resolveAutoCloseDueAt,
   resolveScopeOutcome,
   scopeSprintTargetUpdates,
   type SprintEntity,
+  type SprintStateEntity,
   type SprintTaskLike,
 } from './sprint-types';
 import { sweepSprintState } from './sprint-autoclose';
@@ -597,5 +600,96 @@ describe('sprint checklist migration', () => {
     const migrated = reconcileChecklist(checklist);
 
     expect(migrated['curation.externalIssues']).toBeUndefined();
+  });
+});
+
+describe('sprint reopen', () => {
+  const tasks = [
+    task({ id: 'a', triageStatus: 'Done', difficulty: 5, terminationDate: inRange }),
+    task({ id: 'b', triageStatus: 'Ready', difficulty: 3 }),
+  ];
+
+  function closedSprint(overrides: Partial<SprintEntity> = {}): SprintEntity {
+    const scope = buildScopeSnapshot(['a', 'b'], tasks);
+    return applyClose(
+      sprint({ scope, ...overrides }),
+      tasks,
+      { b: 'carried' },
+      0,
+      'manual',
+      '2026-11-01T00:00:00Z',
+    );
+  }
+
+  function state(sprints: SprintEntity[], activeSprintId: string | null = null): SprintStateEntity {
+    return {
+      scopeCircleId: 'root',
+      sprints,
+      activeSprintId,
+      draftSprintId: null,
+      updatedAt: '2026-11-01T00:00:00Z',
+    };
+  }
+
+  it('clears close artifacts and derived outcomes so the next close recaptures', () => {
+    const closed = closedSprint({
+      drivingMetrics: {
+        capturedAt: '2026-11-01T00:00:00Z',
+        speed: 1,
+        speedGoal: 3,
+        quality: 0,
+        qualityGoal: 5,
+        effectiveness: 70,
+        effectivenessGoal: 60,
+        impact: 10,
+        impactGoal: 20,
+        who5: null,
+        who5Count: 0,
+        source: 'close',
+      },
+      autoClose: {
+        enabled: true,
+        graceHours: 24,
+        dueAt: 0,
+        policy: 'preselected',
+        createNextDraft: true,
+        notify: true,
+        armedBy: 'user-1',
+        armedAt: '2026-10-03T00:00:00Z',
+        status: 'skipped',
+      },
+    });
+
+    const reopened = applyReopen(closed, tasks, 0, '2026-11-02T00:00:00Z');
+
+    expect(reopened.status).toBe('active');
+    expect(reopened.closedAt).toBeUndefined();
+    expect(reopened.closedBy).toBeUndefined();
+    expect(reopened.drivingMetrics).toBeUndefined();
+    expect(reopened.snapshot).toBeUndefined();
+    expect(
+      reopened.scope.every((item) => item.outcome === undefined && item.pointsAtClose === undefined),
+    ).toBe(true);
+    expect(reopened.autoClose?.status).toBe('skipped');
+    expect(reopened.metrics).toBeDefined();
+  });
+
+  it('allows reopening the latest closed sprint, including past a newer draft', () => {
+    const closed = closedSprint();
+    const draft = sprint({ id: 'draft-1', status: 'draft', startDate: '2026-11-01', endDate: '2026-11-28' });
+    expect(reopenBlockedReason(state([closed, draft]), closed)).toBeNull();
+  });
+
+  it('refuses to reopen a sprint a later sprint has replaced', () => {
+    const closed = closedSprint();
+    const later = sprint({ id: 'later-1', status: 'closed', startDate: '2026-12-01', endDate: '2026-12-28' });
+    expect(reopenBlockedReason(state([closed, later]), closed)).toMatch(/later sprint/i);
+  });
+
+  it('refuses non-closed sprints and reopening while another sprint is active', () => {
+    const closed = closedSprint();
+    expect(reopenBlockedReason(state([closed], 'another'), closed)).toMatch(/active/i);
+    const draft = sprint({ id: 'draft-2', status: 'draft' });
+    expect(reopenBlockedReason(state([draft]), draft)).toMatch(/closed/i);
   });
 });

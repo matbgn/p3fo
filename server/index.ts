@@ -82,11 +82,13 @@ import {
 import {
   WHO5_QUESTIONS,
   applyClose,
+  applyReopen,
   buildScopeSnapshot,
   buildWellbeingAggregate,
   createEmptySprintState,
   isTerminalTask,
   previousClosedTargetPoints,
+  reopenBlockedReason,
   scopeSprintTargetUpdates,
   startSprint,
   type SprintEntity,
@@ -3873,6 +3875,111 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
     console.error('Error closing sprint:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to close sprint', details: message });
+  }
+});
+
+app.post('/api/sprint-state/reopen', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const scopeId = authorizeScopedWrite(
+      access,
+      'sprints',
+      'manage',
+      req,
+      res,
+      'Invalid scope for sprint reopen',
+    );
+    if (!scopeId) return;
+    const { sprintId } = req.body as { sprintId?: string };
+    if (!sprintId) {
+      res.status(400).json({ error: 'sprintId is required' });
+      return;
+    }
+    const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
+      res.status(404).json({ error: 'Sprint not found' });
+      return;
+    }
+    // Idempotent: reopening an already-active sprint is a no-op, so a retry
+    // after a partial write converges instead of failing.
+    if (sprint.status === 'active') {
+      res.json(
+        redactDrivingEffectiveness(
+          state,
+          access.evaluator.can('metrics', 'read', access.rootScopeId),
+        ),
+      );
+      return;
+    }
+    const blocked = reopenBlockedReason(state, sprint);
+    if (blocked) {
+      res.status(409).json({ error: blocked });
+      return;
+    }
+    const entities = (
+      await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })
+    ).data;
+    const tasks = toSprintTasks(entities);
+    const appSettings = await db.getAppSettings();
+    const now = new Date().toISOString();
+    const reopened = applyReopen(
+      sprint,
+      tasks,
+      previousClosedTargetPoints(state, sprint),
+      now,
+      appSettings?.timezone ?? 'Europe/Zurich',
+    );
+    const next: SprintStateEntity = {
+      ...state,
+      sprints: state.sprints.map((candidate) =>
+        candidate.id === sprint.id ? reopened : candidate,
+      ),
+      activeSprintId: reopened.id,
+      updatedAt: now,
+    };
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    const scopeTaskIds = new Set(reopened.scope.map((item) => item.taskId));
+    // Restore the active-sprint targeting the close cleared on done/backlog/
+    // dropped items. Scope tasks absent from the authorized task list (e.g. a
+    // foreign id a client injected) are left untouched.
+    const updates = entities
+      .filter((entity) => scopeTaskIds.has(entity.id) && !entity.sprintTarget)
+      .map((entity) => ({ id: entity.id, sprintTarget: true }));
+    // `compareAndUpdateSprintState` writes the artifact mirror verbatim (unlike
+    // the merged `updateSprintState`), so clearing drivingMetrics/snapshot in
+    // the reopened sprint also clears its `serverArtifacts` mirror.
+    const applied = await withSprintStateLock(async () => {
+      const written = await db.compareAndUpdateSprintState(
+        { ...next, scopeCircleId: scopeId },
+        state.updatedAt ?? null,
+        scopeId,
+      );
+      if (!written) return false;
+      if (updates.length > 0) {
+        await db.bulkUpdateSprintTargets(updates);
+        for (const update of updates) {
+          const entity = byId.get(update.id);
+          if (entity) broadcastTaskToYjs({ ...entity, sprintTarget: update.sprintTarget });
+        }
+      }
+      return true;
+    });
+    if (!applied) {
+      res.status(409).json({ error: 'Sprint state changed by another writer; retry the reopen' });
+      return;
+    }
+    res.json(
+      redactDrivingEffectiveness(
+        next,
+        access.evaluator.can('metrics', 'read', access.rootScopeId),
+      ),
+    );
+  } catch (error: unknown) {
+    console.error('Error reopening sprint:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: 'Failed to reopen sprint', details: message });
   }
 });
 

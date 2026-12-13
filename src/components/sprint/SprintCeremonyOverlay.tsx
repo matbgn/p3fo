@@ -3,6 +3,16 @@ import { useTranslation } from 'react-i18next';
 import { ArrowLeft, ArrowRight, BarChart3, Check, History, Plus, Target, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -94,7 +104,7 @@ function Burndown({
 
 export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = false }: SprintCeremonyOverlayProps) {
   const { t } = useTranslation();
-  const { sprints, activeSprint, draftSprint, loading, createDraft, createNextDraft, updateSprint, setImpediments, setScope, closeSprint, startSprint, armAutoClose, disarmAutoClose } = useSprints();
+  const { sprints, activeSprint, draftSprint, loading, createDraft, createNextDraft, updateSprint, setImpediments, setScope, closeSprint, startSprint, reopenSprint, armAutoClose, disarmAutoClose } = useSprints();
   const { tasks: allTasks } = useAllTasks();
   const { settings } = useSettingsContext();
   const { activeUsers } = useUsersContext();
@@ -169,6 +179,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const [busy, setBusy] = React.useState(false);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [reportOpen, setReportOpen] = React.useState(false);
+  const [reopenTargetId, setReopenTargetId] = React.useState<string | null>(null);
   const closedSprints = React.useMemo(
     () => sprints.filter((candidate) => candidate.status === 'closed'),
     [sprints],
@@ -338,6 +349,31 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
       toast.error(t('sprint.retro.saveError', 'Could not save the retrospective'));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const confirmReopen = async () => {
+    const target = reopenTargetId
+      ? sprints.find((candidate) => candidate.id === reopenTargetId)
+      : null;
+    if (!target || target.status !== 'closed') {
+      setReopenTargetId(null);
+      return;
+    }
+    setBusy(true);
+    try {
+      const reopened = await reopenSprint(target.id);
+      if (reopened) {
+        toast.success(
+          t('sprint.reopen.success', 'Sprint reopened. Close it again to recapture metrics.'),
+        );
+        setSprintId(target.id);
+        setStep(2);
+        setHistoryOpen(false);
+      }
+    } finally {
+      setBusy(false);
+      setReopenTargetId(null);
     }
   };
 
@@ -1380,12 +1416,37 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
         </div>
       </div>
 
+      <AlertDialog
+        open={reopenTargetId !== null}
+        onOpenChange={(open) => {
+          if (!open) setReopenTargetId(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('sprint.reopen.title', 'Reopen this sprint?')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(
+                'sprint.reopen.description',
+                'This clears the recorded driving metrics and close snapshot, and restores the sprint as active so you can close it again. Use it when a close captured the wrong values (for example WHO-5).',
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel', 'Cancel')}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void confirmReopen()}>
+              {t('sprint.reopen.confirm', 'Reopen sprint')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <SprintHistoryDialog
         open={historyOpen}
         onOpenChange={setHistoryOpen}
         sprints={sprints}
         tasks={tasks}
         timeZone={settings.timezone ?? 'Europe/Zurich'}
+        onReopen={setReopenTargetId}
       />
       <SprintDrivingMetricsReportDialog
         open={reportOpen}

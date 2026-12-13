@@ -424,6 +424,17 @@ export class HttpApiPersistence implements PersistenceAdapter {
     });
   }
 
+  async reopenSprint(
+    sprintId: string,
+    _timeZone?: string,
+    scopeCircleId = 'root',
+  ): Promise<SprintStateEntity> {
+    return this.makeRequest('/api/sprint-state/reopen', {
+      method: 'POST',
+      body: JSON.stringify({ sprintId, scopeCircleId }),
+    });
+  }
+
   async getSprintWellbeing(sprintId: string, userId: string) {
     const scopeId = getActiveScopeId();
     return this.makeRequest(
