@@ -23,8 +23,6 @@
     },
     "retry": "Retry",
     "reload": "Reload",
-    "yes": "Yes",
-    "no": "No",
     "dismiss": "Dismiss"
   },
   "access": {
@@ -32,8 +30,8 @@
     "activeScope": "Active circle",
     "circleNavigator": "Circle navigator",
     "circleMapLabel": "Circle hierarchy",
-    "help": "Roles combine read, write and manage permissions with explicit deny rules. Grants attach a role to a user at a scope.",
-    "readOnly": "You can review roles and grants, but only an owner can change them.",
+    "help": "Roles combine read, write and manage permissions with explicit deny rules. Assign roles to users, then manage those grants in User Management below.",
+    "readOnly": "You can review roles, but only an owner can change them. Access grants are managed in User Management.",
     "rolesTitle": "Roles",
     "newRole": "New role",
     "newRolePrompt": "New role name",
@@ -59,7 +57,6 @@
       "self": "Personal"
     },
     "workspaceScope": "Workspace",
-    "grantsTitle": "Grants",
     "user": "User",
     "role": "Role",
     "scope": "Scope",
@@ -69,7 +66,9 @@
     },
     "includeDescendants": "Sub-circles",
     "addGrant": "Add",
+    "editGrant": "Edit",
     "grantSaved": "Access grant saved.",
+    "grantAdded": "Access grant added.",
     "grantDeleted": "Access grant deleted.",
     "deleteGrantConfirm": "Delete this access grant?",
     "resources": {
@@ -101,7 +100,8 @@
       "selfTimer": "Own timer",
       "selfPomodoro": "Own pomodoro",
       "selfTraveler": "Own traveler"
-    }
+    },
+    "effectLabel": "Effect"
   },
   "errors": {
     "staleChunk": "This view could not be loaded, possibly because a new version was deployed. Reload to get the latest version."
@@ -642,7 +642,7 @@
     "workloadUpdateFailed": "Failed to update workload. Please try again.",
     "loading": "Loading users...",
     "title": "User Management",
-    "help": "Manage users stored in the application context. Archive users to hide them from new assignments while keeping their history, or delete users that have no assigned tasks.",
+    "help": "Manage users stored in the application context. Archive users to hide them from new assignments while keeping their history, or delete users that have no assigned tasks. Assign roles and scopes directly from this table.",
     "colUser": "User",
     "colTrigram": "Trigram",
     "colWorkload": "Workload",
@@ -660,7 +660,17 @@
     "restoreConfirm": "Restore user \"{{name}}\" to active user lists?",
     "archiveFailed": "Failed to archive user. Please try again.",
     "restoreFailed": "Failed to restore user. Please try again.",
-    "archived": "Archived"
+    "archived": "Archived",
+    "colAccess": "Access",
+    "multiGrantHelp": "A user can hold several grants; for example, allow at the root circle and deny on a single circle.",
+    "noAccess": "No access",
+    "removeAccess": "Remove access",
+    "addAccessTitle": "Add an access",
+    "editAccessTitle": "Edit access: {{role}} — {{scope}}",
+    "editAccessWarning": "You are editing this existing grant. To add another access for this user, cancel and use Add.",
+    "cancelEdit": "Cancel edit",
+    "orphanGrantsTitle": "Grants for unknown users",
+    "orphanGrantsHelp": "These grants reference users that no longer exist. Review and remove them so stale access is not left behind."
   },
   "template": {
     "defaultStep": "New step",

@@ -23,8 +23,6 @@
     },
     "retry": "Réessayer",
     "reload": "Recharger",
-    "no": "Non",
-    "yes": "Oui",
     "dismiss": "Fermer"
   },
   "access": {
@@ -32,8 +30,8 @@
     "activeScope": "Cercle actif",
     "circleNavigator": "Navigateur de cercles",
     "circleMapLabel": "Hiérarchie des cercles",
-    "help": "Les rôles combinent les droits de lecture, d'écriture et de gestion avec des règles de refus explicites. Les attributions associent un rôle à un utilisateur sur une portée.",
-    "readOnly": "Vous pouvez consulter les rôles et les attributions, mais seul un propriétaire peut les modifier.",
+    "help": "Les rôles combinent les droits de lecture, d'écriture et de gestion avec des règles de refus explicites. Attribuez les rôles aux utilisateur·rices, puis gérez ces attributions dans la Gestion des utilisateur·rices ci-dessous.",
+    "readOnly": "Vous pouvez consulter les rôles, mais seul un propriétaire peut les modifier. Les attributions se gèrent dans la Gestion des utilisateur·rices.",
     "rolesTitle": "Rôles",
     "newRole": "Nouveau rôle",
     "newRolePrompt": "Nom du nouveau rôle",
@@ -59,7 +57,6 @@
       "self": "Personnel"
     },
     "workspaceScope": "Espace de travail",
-    "grantsTitle": "Attributions",
     "user": "Utilisateur",
     "role": "Rôle",
     "scope": "Portée",
@@ -69,7 +66,9 @@
     },
     "includeDescendants": "Sous-cercles",
     "addGrant": "Ajouter",
+    "editGrant": "Éditer",
     "grantSaved": "Attribution enregistrée.",
+    "grantAdded": "Attribution ajoutée.",
     "grantDeleted": "Attribution supprimée.",
     "deleteGrantConfirm": "Supprimer cette attribution d'accès ?",
     "resources": {
@@ -101,7 +100,8 @@
       "selfTimer": "Mon minuteur",
       "selfPomodoro": "Mon pomodoro",
       "selfTraveler": "Mon minuteur Voyageur"
-    }
+    },
+    "effectLabel": "Effet"
   },
   "errors": {
     "staleChunk": "Cette vue n'a pas pu être chargée, probablement parce qu'une nouvelle version a été déployée. Rechargez pour obtenir la dernière version."
@@ -642,7 +642,7 @@
     "workloadUpdateFailed": "Échec de la mise à jour de la charge. Veuillez réessayer.",
     "loading": "Chargement des utilisateur·rices...",
     "title": "Gestion des utilisateur·rices",
-    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Archivez-les pour les retirer des nouvelles assignations tout en conservant leur historique, ou supprimez ceux·celles sans tâches assignées.",
+    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Archivez-les pour les retirer des nouvelles assignations tout en conservant leur historique, ou supprimez ceux·celles sans tâches assignées. Attribuez les rôles et portées directement depuis ce tableau.",
     "colUser": "Utilisateur·rice",
     "colTrigram": "Trigramme",
     "colWorkload": "Charge",
@@ -660,7 +660,17 @@
     "restoreConfirm": "Restaurer l'utilisateur·rice \"{{name}}\" dans les listes actives ?",
     "archiveFailed": "Échec de l'archivage de l'utilisateur·rice. Veuillez réessayer.",
     "restoreFailed": "Échec de la restauration de l'utilisateur·rice. Veuillez réessayer.",
-    "archived": "Archivé·e"
+    "archived": "Archivé·e",
+    "colAccess": "Accès",
+    "multiGrantHelp": "Un utilisateur peut cumuler plusieurs attributions ; par exemple autoriser à la racine et refuser sur un cercle précis.",
+    "noAccess": "Aucun accès",
+    "removeAccess": "Retirer l'accès",
+    "addAccessTitle": "Ajouter un accès",
+    "editAccessTitle": "Modifier l'accès : {{role}} — {{scope}}",
+    "editAccessWarning": "Vous modifiez cette attribution existante. Pour ajouter un autre accès à cet utilisateur·rice, annulez puis utilisez « Ajouter ».",
+    "cancelEdit": "Annuler la modification",
+    "orphanGrantsTitle": "Attributions pour des utilisateur·rices inconnu·es",
+    "orphanGrantsHelp": "Ces attributions font référence à des utilisateur·rices qui n'existent plus. Vérifiez-les et supprimez-les afin de ne pas laisser d'accès obsolètes."
   },
   "template": {
     "defaultStep": "Nouvelle étape",

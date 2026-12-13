@@ -25,6 +25,7 @@ import TravelerSettings from '@/components/TravelerSettings';
 import FocusModeSettings from '@/components/FocusModeSettings';
 import { TemplateManager } from '@/components/TemplateManager';
 import { WorkspaceLabelsSettings } from '@/components/settings/WorkspaceLabelsSettings';
+import { CollapsibleSection } from '@/components/settings/CollapsibleSection';
 import { AccessManagement } from '@/components/access/AccessManagement';
 import { useAccess } from '@/hooks/useAccess';
 import { useTour } from '@/context/TourContext';
@@ -348,8 +349,7 @@ const SettingsPage: React.FC = () => {
               <span className="font-mono bg-muted px-2 py-0.5 rounded">v{version}</span>
             </div>
 
-            <div>
-              <h2 className="text-xl font-semibold mb-4">{t('settings.metricsGoals.title')}</h2>
+            <CollapsibleSection title={t('settings.metricsGoals.title')}>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-2xl">
                 <div>
                   <Label className="block text-sm font-medium mb-1">
@@ -445,10 +445,9 @@ const SettingsPage: React.FC = () => {
                   </p>
                 </div>
               </div>
-            </div>
+            </CollapsibleSection>
 
-            <div className="pt-6 border-t">
-              <h2 className="text-xl font-semibold mb-4">{t('settings.timeHours.title')}</h2>
+            <CollapsibleSection title={t('settings.timeHours.title')}>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-2xl">
                 <div>
                   <Label className="block text-sm font-medium mb-1">
@@ -618,25 +617,26 @@ const SettingsPage: React.FC = () => {
                   </p>
                 </div>
               </div>
-            </div>
+            </CollapsibleSection>
 
-            <div className="pt-6 border-t">
-              <WorkspaceLabelsSettings />
-            </div>
+            <CollapsibleSection
+              title={t('settings.labels.title')}
+              description={t('settings.labels.description')}
+            >
+              <WorkspaceLabelsSettings hideHeader />
+            </CollapsibleSection>
 
-            <div className="pt-6 border-t">
-              <h2 className="text-xl font-semibold mb-2">{t('settings.workspace.taskTemplatesTitle')}</h2>
-              <p className="text-muted-foreground mb-4">
-                {t('settings.workspace.taskTemplatesHelp')}
-              </p>
+            <CollapsibleSection
+              title={t('settings.workspace.taskTemplatesTitle')}
+              description={t('settings.workspace.taskTemplatesHelp')}
+            >
               <TemplateManager scope="workspace" />
-            </div>
+            </CollapsibleSection>
 
-            <div className="pt-6 border-t">
-              <h2 className="text-xl font-semibold mb-4">{t('settings.moduleManagement.title')}</h2>
-              <p className="text-muted-foreground mb-4">
-                {t('settings.moduleManagement.help')}
-              </p>
+            <CollapsibleSection
+              title={t('settings.moduleManagement.title')}
+              description={t('settings.moduleManagement.help')}
+            >
               <div className="space-y-4 max-w-2xl">
                 {ALL_MODULES.filter(m => m.isTopLevel).map(module => {
                   // Group members (e.g. timetable/metrics/voting under "tools")
@@ -714,26 +714,31 @@ const SettingsPage: React.FC = () => {
                   );
                 })}
               </div>
-            </div>
+            </CollapsibleSection>
 
             {canAccess && (
-              <div className="pt-6 border-t">
-                <AccessManagement />
-              </div>
+              <CollapsibleSection
+                title={t('access.title', 'Access control')}
+                description={t('access.help', 'Roles combine read, write and manage permissions with explicit deny rules. Grants attach a role to a user at a scope.')}
+              >
+                <AccessManagement hideHeader />
+              </CollapsibleSection>
             )}
 
-            {canManageUsers && (
-              <div className="pt-6 border-t">
-                <UserManagement />
-              </div>
+            {(canManageUsers || canAccess) && (
+              <CollapsibleSection
+                title={t('userManagement.title')}
+                description={t('userManagement.help')}
+              >
+                <UserManagement hideHeader />
+              </CollapsibleSection>
             )}
 
             {(canImportData || canExportData || canClearData) && (
-              <div className="pt-6 border-t">
-                <h2 className="text-xl font-semibold mb-4">{t('settings.dataManagement.title')}</h2>
-                <p className="text-muted-foreground mb-4">
-                  {t('settings.dataManagement.help')}
-                </p>
+              <CollapsibleSection
+                title={t('settings.dataManagement.title')}
+                description={t('settings.dataManagement.help')}
+              >
                 <div className="flex space-x-2">
                   {canImportData && <DataImporter />}
                   {canExportData && <DataExporter />}
@@ -743,7 +748,7 @@ const SettingsPage: React.FC = () => {
                     </Button>
                   )}
                 </div>
-              </div>
+              </CollapsibleSection>
             )}
           </TabsContent>
           )}

@@ -4,14 +4,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useAccess } from '@/hooks/useAccess';
-import { useUsersContext } from '@/context/UsersContext';
 import {
   ACCESS_RESOURCE_META,
   CIRCLE_ACCESS_RESOURCES,
   ROOT_ACCESS_RESOURCES,
   SELF_ACCESS_RESOURCES,
-  type AccessEffect,
-  type AccessGrantEntity,
   type AccessLevel,
   type AccessResource,
   type AccessRoleEntity,
@@ -71,64 +68,37 @@ const setForbidden = (
   return next;
 };
 
-export const AccessManagement: React.FC = () => {
+interface AccessManagementProps {
+  /** Omit the built-in title/help block when the caller renders its own header. */
+  hideHeader?: boolean;
+}
+
+export const AccessManagement: React.FC<AccessManagementProps> = ({ hideHeader = false }) => {
   const { t } = useTranslation();
   const {
     loading,
     roles,
-    grants,
-    circles,
     rootScopeId,
     can,
     saveRole,
     deleteRole,
-    saveGrant,
-    deleteGrant,
   } = useAccess();
-  const { users } = useUsersContext();
   const canManage = can('access', 'manage', rootScopeId);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<AccessRoleEntity | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [grantUserId, setGrantUserId] = useState('');
-  const [grantRoleId, setGrantRoleId] = useState('');
-  const [grantScopeId, setGrantScopeId] = useState(rootScopeId);
-  const [grantEffect, setGrantEffect] = useState<AccessEffect>('allow');
-  const [grantIncludeDescendants, setGrantIncludeDescendants] = useState(true);
 
   const sortedRoles = useMemo(
     () => [...roles].sort((a, b) => Number(b.system) - Number(a.system) || a.name.localeCompare(b.name)),
     [roles],
   );
-  const userById = useMemo(() => new Map(users.map((user) => [user.userId, user])), [users]);
-  const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
-  const scopes = useMemo(() => {
-    const entries = circles
-      .filter((circle) => circle.nodeType !== 'role')
-      .map((circle) => ({ id: circle.id, name: circle.name }));
-    if (!entries.some((entry) => entry.id === rootScopeId)) {
-      entries.unshift({ id: rootScopeId, name: t('access.workspaceScope', 'Workspace') });
-    }
-    return entries;
-  }, [circles, rootScopeId, t]);
 
   useEffect(() => {
     if (!selectedId) return;
     const role = roles.find((entry) => entry.id === selectedId) ?? null;
     setDraft(role ? cloneRole(role) : null);
   }, [roles, selectedId]);
-
-  useEffect(() => {
-    if (!grantRoleId && sortedRoles.length > 0) setGrantRoleId(sortedRoles[0].id);
-    if (!grantUserId && users.length > 0) setGrantUserId(users[0].userId);
-  }, [grantRoleId, grantUserId, sortedRoles, users]);
-
-  useEffect(() => {
-    if (!scopes.some((scope) => scope.id === grantScopeId)) {
-      setGrantScopeId(scopes[0]?.id ?? rootScopeId);
-    }
-  }, [grantScopeId, rootScopeId, scopes]);
 
   const createRole = () => {
     if (!canManage) return;
@@ -185,47 +155,6 @@ export const AccessManagement: React.FC = () => {
     }
   };
 
-  const addGrant = async () => {
-    if (!canManage || !grantUserId || !grantRoleId || !grantScopeId) return;
-    setSaving(true);
-    setMessage(null);
-    try {
-      const now = new Date().toISOString();
-      const grant: AccessGrantEntity = {
-        id: crypto.randomUUID(),
-        userId: grantUserId,
-        roleId: grantRoleId,
-        scopeCircleId: grantScopeId,
-        effect: grantEffect,
-        includeDescendants: grantIncludeDescendants,
-        createdBy: 'admin',
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveGrant(grant);
-      setMessage(t('access.grantSaved', 'Access grant saved.'));
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const removeGrant = async (grant: AccessGrantEntity) => {
-    if (!canManage) return;
-    if (!window.confirm(t('access.deleteGrantConfirm', 'Delete this access grant?'))) return;
-    setSaving(true);
-    setMessage(null);
-    try {
-      await deleteGrant(grant.id);
-      setMessage(t('access.grantDeleted', 'Access grant deleted.'));
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   if (loading) {
     return <p className="text-sm text-muted-foreground">{t('common.loading')}</p>;
   }
@@ -233,10 +162,14 @@ export const AccessManagement: React.FC = () => {
   return (
     <div className="space-y-8">
       <div>
-        <h2 className="text-xl font-semibold mb-2">{t('access.title', 'Access control')}</h2>
-        <p className="text-sm text-muted-foreground max-w-3xl">
-          {t('access.help', 'Roles combine read, write and manage permissions with explicit deny rules. Grants attach a role to a user at a scope.')}
-        </p>
+        {!hideHeader && (
+          <>
+            <h2 className="text-xl font-semibold mb-2">{t('access.title', 'Access control')}</h2>
+            <p className="text-sm text-muted-foreground max-w-3xl">
+              {t('access.help', 'Roles combine read, write and manage permissions with explicit deny rules. Grants attach a role to a user at a scope.')}
+            </p>
+          </>
+        )}
         {!canManage && (
           <p className="text-sm text-amber-600 mt-2">
             {t('access.readOnly', 'You can review roles and grants, but only an owner can change them.')}
@@ -367,124 +300,6 @@ export const AccessManagement: React.FC = () => {
             )}
           </div>
         )}
-      </section>
-
-      <section className="space-y-3">
-        <h3 className="text-lg font-semibold">{t('access.grantsTitle', 'Grants')}</h3>
-        {canManage && (
-          <div className="grid gap-3 rounded-lg border p-4 md:grid-cols-6">
-            <div className="md:col-span-2">
-              <Label htmlFor="grant-user">{t('access.user', 'User')}</Label>
-              <select
-                id="grant-user"
-                className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
-                value={grantUserId}
-                onChange={(event) => setGrantUserId(event.target.value)}
-              >
-                {users.map((user) => (
-                  <option key={user.userId} value={user.userId}>
-                    {user.username} {user.trigram ? `(${user.trigram})` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <Label htmlFor="grant-role">{t('access.role', 'Role')}</Label>
-              <select
-                id="grant-role"
-                className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
-                value={grantRoleId}
-                onChange={(event) => setGrantRoleId(event.target.value)}
-              >
-                {sortedRoles.map((role) => (
-                  <option key={role.id} value={role.id}>{role.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <Label htmlFor="grant-scope">{t('access.scope', 'Scope')}</Label>
-              <select
-                id="grant-scope"
-                className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
-                value={grantScopeId}
-                onChange={(event) => setGrantScopeId(event.target.value)}
-              >
-                {scopes.map((scope) => (
-                  <option key={scope.id} value={scope.id}>{scope.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <Label htmlFor="grant-effect">{t('access.effect', 'Effect')}</Label>
-              <select
-                id="grant-effect"
-                className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm"
-                value={grantEffect}
-                onChange={(event) => setGrantEffect(event.target.value as AccessEffect)}
-              >
-                <option value="allow">{t('access.effect.allow', 'Allow')}</option>
-                <option value="deny">{t('access.effect.deny', 'Deny')}</option>
-              </select>
-            </div>
-            <div className="flex items-end gap-3">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={grantIncludeDescendants}
-                  onChange={(event) => setGrantIncludeDescendants(event.target.checked)}
-                />
-                {t('access.includeDescendants', 'Sub-circles')}
-              </label>
-              <Button type="button" onClick={() => void addGrant()} disabled={saving}>
-                {t('access.addGrant', 'Add')}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <div className="overflow-auto rounded-lg border">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-xs uppercase text-muted-foreground">
-                <th className="p-3">{t('access.user', 'User')}</th>
-                <th className="p-3">{t('access.role', 'Role')}</th>
-                <th className="p-3">{t('access.scope', 'Scope')}</th>
-                <th className="p-3">{t('access.effect', 'Effect')}</th>
-                <th className="p-3">{t('access.includeDescendants', 'Sub-circles')}</th>
-                <th className="p-3" />
-              </tr>
-            </thead>
-            <tbody>
-              {grants.map((grant) => {
-                const user = userById.get(grant.userId);
-                const role = roleById.get(grant.roleId);
-                const scope = scopes.find((entry) => entry.id === grant.scopeCircleId);
-                return (
-                  <tr key={grant.id} className="border-t">
-                    <td className="p-3">{user?.username ?? grant.userId}</td>
-                    <td className="p-3">{role?.name ?? grant.roleId}</td>
-                    <td className="p-3">{scope?.name ?? grant.scopeCircleId}</td>
-                    <td className="p-3">{t(`access.effect.${grant.effect}`, grant.effect)}</td>
-                    <td className="p-3">{grant.includeDescendants ? t('common.yes', 'Yes') : t('common.no', 'No')}</td>
-                    <td className="p-3 text-right">
-                      {canManage && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void removeGrant(grant)}
-                          disabled={saving}
-                        >
-                          {t('common.delete', 'Delete')}
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
       </section>
     </div>
   );

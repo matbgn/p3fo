@@ -23,8 +23,6 @@
     },
     "retry": "Erneut versuchen",
     "reload": "Neu laden",
-    "no": "Nein",
-    "yes": "Ja",
     "dismiss": "Schließen"
   },
   "access": {
@@ -32,8 +30,8 @@
     "activeScope": "Aktiver Kreis",
     "circleNavigator": "Kreis-Navigator",
     "circleMapLabel": "Kreishierarchie",
-    "help": "Rollen kombinieren Lese-, Schreib- und Verwaltungsrechte mit expliziten Verweigerungsregeln. Zuweisungen verknüpfen eine Rolle in einem Geltungsbereich mit einem Benutzer.",
-    "readOnly": "Sie können Rollen und Zuweisungen einsehen, aber nur ein Eigentümer kann sie ändern.",
+    "help": "Rollen kombinieren Lese-, Schreib- und Verwaltungsrechte mit expliziten Verweigerungsregeln. Weisen Sie Rollen Benutzern zu und verwalten Sie diese Zuweisungen in der Benutzerverwaltung unten.",
+    "readOnly": "Sie können Rollen einsehen, aber nur ein Eigentümer kann sie ändern. Zuweisungen werden in der Benutzerverwaltung verwaltet.",
     "rolesTitle": "Rollen",
     "newRole": "Neue Rolle",
     "newRolePrompt": "Name der neuen Rolle",
@@ -59,7 +57,6 @@
       "self": "Persönlich"
     },
     "workspaceScope": "Arbeitsbereich",
-    "grantsTitle": "Zuweisungen",
     "user": "Benutzer",
     "role": "Rolle",
     "scope": "Geltungsbereich",
@@ -69,7 +66,9 @@
     },
     "includeDescendants": "Unterkreise",
     "addGrant": "Hinzufügen",
+    "editGrant": "Bearbeiten",
     "grantSaved": "Zuweisung gespeichert.",
+    "grantAdded": "Zuweisung hinzugefügt.",
     "grantDeleted": "Zuweisung gelöscht.",
     "deleteGrantConfirm": "Diese Zuweisung löschen?",
     "resources": {
@@ -101,7 +100,8 @@
       "selfTimer": "Eigener Timer",
       "selfPomodoro": "Eigenes Pomodoro",
       "selfTraveler": "Eigener Traveler"
-    }
+    },
+    "effectLabel": "Auswirkung"
   },
   "errors": {
     "staleChunk": "Diese Ansicht konnte nicht geladen werden, möglicherweise weil eine neue Version bereitgestellt wurde. Laden Sie neu, um die neueste Version zu erhalten."
@@ -642,7 +642,7 @@
     "workloadUpdateFailed": "Pensum konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "loading": "Benutzer werden geladen...",
     "title": "Benutzerverwaltung",
-    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Archivieren Sie Benutzer, um sie aus neuen Zuweisungen auszublenden und ihren Verlauf zu behalten, oder löschen Sie Benutzer ohne zugewiesene Aufgaben.",
+    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Archivieren Sie Benutzer, um sie aus neuen Zuweisungen auszublenden und ihren Verlauf zu behalten, oder löschen Sie Benutzer ohne zugewiesene Aufgaben. Weisen Sie Rollen und Geltungsbereiche direkt in dieser Tabelle zu.",
     "colUser": "Benutzer",
     "colTrigram": "Trigramm",
     "colWorkload": "Pensum",
@@ -660,7 +660,17 @@
     "restoreConfirm": "Benutzer \"{{name}}\" in aktiven Listen wiederherstellen?",
     "archiveFailed": "Benutzer konnte nicht archiviert werden. Bitte versuchen Sie es erneut.",
     "restoreFailed": "Benutzer konnte nicht wiederhergestellt werden. Bitte versuchen Sie es erneut.",
-    "archived": "Archiviert"
+    "archived": "Archiviert",
+    "colAccess": "Zugriff",
+    "multiGrantHelp": "Ein Benutzer kann mehrere Zuweisungen haben; z. B. im Wurzelkreis zulassen und in einem bestimmten Kreis verweigern.",
+    "noAccess": "Kein Zugriff",
+    "removeAccess": "Zugriff entfernen",
+    "addAccessTitle": "Zugriff hinzufügen",
+    "editAccessTitle": "Zugriff bearbeiten: {{role}} — {{scope}}",
+    "editAccessWarning": "Sie bearbeiten diese bestehende Zuweisung. Um einen weiteren Zugriff hinzuzufügen, brechen Sie ab und verwenden Sie „Hinzufügen“.",
+    "cancelEdit": "Bearbeitung abbrechen",
+    "orphanGrantsTitle": "Zuweisungen für unbekannte Benutzer",
+    "orphanGrantsHelp": "Diese Zuweisungen verweisen auf Benutzer, die nicht mehr existieren. Prüfen und entfernen Sie sie, damit keine veralteten Zugriffe zurückbleiben."
   },
   "template": {
     "defaultStep": "Neuer Schritt",
