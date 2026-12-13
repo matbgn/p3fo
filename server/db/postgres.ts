@@ -5,6 +5,7 @@ import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.j
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
+import { isPostgresForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
 import type {
@@ -3174,8 +3175,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       createdAt: input.createdAt || now,
       updatedAt: input.updatedAt || now,
     };
-
-    await this.pool.query(`
+    const insert = () => this.pool.query(`
       INSERT INTO "reminders"("id", "userId", "taskId", "title", "description", "titleKey", "titleParams",
         "descriptionKey", "descriptionParams", "read", "persistent",
         "triggerDate", "offsetMinutes", "snoozeDurationMinutes", "originalTriggerDate", "state", "createdAt", "updatedAt")
@@ -3200,6 +3200,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       reminder.createdAt,
       reminder.updatedAt,
     ]);
+
+    // A reminder may reference a task that no longer exists (deleted on another
+    // client or a stale import). Keep the reminder and drop the dangling link.
+    await withReminderTaskLinkFallback(reminder, insert, isPostgresForeignKeyViolation, 'Postgres');
 
     return reminder;
   }
@@ -3270,12 +3274,28 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.pool.query('DELETE FROM "reminders"');
   }
 
-  async importReminders(reminders: ReminderEntity[]): Promise<void> {
+  async importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      for (const reminder of reminders) {
+      // One existence query for every distinct task id beats a per-reminder
+      // round-trip (a restore can carry thousands of reminders and each insert
+      // already costs one query).
+      const { effectiveTaskIds, droppedReminderTaskLinkCount } = await resolveReminderTaskLinks(
+        reminders,
+        async (candidateTaskIds) => {
+          const found = await client.query(
+            'SELECT "id" FROM "tasks" WHERE "id" = ANY($1::text[])',
+            [candidateTaskIds],
+          );
+          return new Set((found.rows as Array<{ id: string }>).map((row) => row.id));
+        },
+        'Postgres',
+      );
+
+      for (let index = 0; index < reminders.length; index++) {
+        const reminder = reminders[index];
         await client.query(`
           INSERT INTO "reminders"("id", "userId", "taskId", "title", "description", "titleKey", "titleParams",
             "descriptionKey", "descriptionParams", "read", "persistent",
@@ -3302,7 +3322,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         `, [
           reminder.id,
           reminder.userId,
-          reminder.taskId ?? null,
+          effectiveTaskIds[index],
           reminder.title,
           reminder.description ?? null,
           reminder.titleKey ?? null,
@@ -3322,6 +3342,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       }
 
       await client.query('COMMIT');
+      return { droppedReminderTaskLinks: droppedReminderTaskLinkCount };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;

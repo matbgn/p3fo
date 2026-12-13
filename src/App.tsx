@@ -37,6 +37,9 @@ import { DEFAULT_TASKS_INITIALIZED_KEY } from "./hooks/useTasks";
 import { destroyTravelerIdleState } from "@/lib/traveler-idle-state";
 import { useSettingsContext } from "@/context/SettingsContext";
 import { DEFAULT_FOCUS_MODE_CONFIG } from "@/lib/pomodoro-types";
+import { useToast } from "@/hooks/use-toast";
+import { useTranslation } from "react-i18next";
+import { takeImportWarning } from "@/lib/import-notice";
 import "@/i18n";
 
 declare global {
@@ -53,6 +56,21 @@ import { TASK_DEEP_LINK_PATH } from "@/lib/task-link";
 
 const App = () => {
   const checkAndTriggerReminders = useReminderStore(state => state.checkAndTriggerReminders);
+  const { toast } = useToast();
+  const { t } = useTranslation();
+
+  // A restore reloads the page, so a dropped reminder→task link warning is
+  // queued across the reload and surfaced here once, after the restored data
+  // is actually on screen.
+  useEffect(() => {
+    const droppedTaskLinks = takeImportWarning();
+    if (droppedTaskLinks === null) return;
+    toast({
+      variant: 'destructive',
+      title: t('dataImport.droppedTaskLinksTitle'),
+      description: t('dataImport.droppedTaskLinks', { count: droppedTaskLinks }),
+    });
+  }, [t, toast]);
 
   useEffect(() => {
     import('@/lib/collaboration').then(({ ySystemState, clearCollaborationDocuments }) => {

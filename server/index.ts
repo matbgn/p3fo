@@ -8462,10 +8462,10 @@ app.post('/api/reminders/import', express.json({ limit: '10mb' }), async (req: R
     }
     // Force ownership to the caller; an import must not write another user's
     // reminders (or reassign an existing reminder away from its owner).
-    await db.importReminders(
+    const result = await db.importReminders(
       (reminders as Array<Partial<ReminderEntity>>).map((reminder) => ({ ...reminder, userId: access.userId }) as ReminderEntity),
     );
-    res.json({ ok: true });
+    res.json({ ok: true, droppedReminderTaskLinks: result.droppedReminderTaskLinks });
   } catch (error: unknown) {
     console.error('Failed to import reminders:', error);
     const message = error instanceof Error ? error.message : String(error);

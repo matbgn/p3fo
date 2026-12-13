@@ -993,11 +993,12 @@ export class HttpApiPersistence implements PersistenceAdapter {
     });
   }
 
-  async importReminders(reminders: ReminderEntity[]): Promise<void> {
-    await this.makeRequest('/api/reminders/import', {
+  async importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }> {
+    const result = (await this.makeRequest('/api/reminders/import', {
       method: 'POST',
       body: JSON.stringify(reminders),
-    });
+    })) as { droppedReminderTaskLinks?: number } | null;
+    return { droppedReminderTaskLinks: result?.droppedReminderTaskLinks ?? 0 };
   }
 
   // Pomodoro sessions

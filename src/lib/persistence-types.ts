@@ -343,7 +343,12 @@ export interface PersistenceAdapter {
   deleteReminder(id: string): Promise<void>;
   deleteRemindersByTaskId(taskId: string): Promise<void>;
   clearAllReminders(): Promise<void>;
-  importReminders(reminders: ReminderEntity[]): Promise<void>;
+  /**
+   * Restore reminders. Reminders whose `taskId` no longer exists are kept with
+   * the dangling link removed; the returned count lets the restore warn the
+   * operator about the dropped links.
+   */
+  importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }>;
 
   // System
   clearAllData(): Promise<void>;
