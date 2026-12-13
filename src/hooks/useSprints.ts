@@ -15,6 +15,7 @@ import {
   SprintStateEntity,
   SprintTaskLike,
   addDaysToDateOnly,
+  attachDrivingMetricsToNewlyClosed,
   buildNextDraft,
   buildScopeSnapshot,
   buildSprintTasks,
@@ -27,10 +28,14 @@ import {
   nextWorkingDay,
   previousClosedTargetPoints,
   resolveAutoCloseDueAt,
+  resolveScopeOutcome,
   sprintNameFor,
   toDateOnly,
+  toSprintTask as projectSprintTask,
 } from '@/lib/sprint-types';
 import { sweepSprintState } from '@/lib/sprint-autoclose';
+import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from '@/lib/driving-metrics';
+import { toMetricTasks } from '@/lib/metrics';
 import { getActiveScopeId, isScopeInActiveScope, isScopeReady } from '@/lib/scope-state';
 import { useScope } from '@/hooks/useScope';
 import { getPreferredWorkingDaysInRange } from '@/utils/workingdays';
@@ -111,7 +116,9 @@ async function sweepSprintStateNow(timeZone: string) {
     }
   }
 
-  const taskList = buildSprintTasks((await adapter.listTasks()).filter((task) => isScopeInActiveScope(task.scopeCircleId)));
+  const entities = await adapter.listTasks();
+  const scopedEntities = entities.filter((task) => isScopeInActiveScope(task.scopeCircleId));
+  const taskList = buildSprintTasks(scopedEntities);
   if (taskList.length === 0) return null;
   const result = sweepSprintState(sprintState, taskList, Date.now(), timeZone);
   if (!result.changed) return result;
@@ -125,9 +132,45 @@ async function sweepSprintStateNow(timeZone: string) {
       (update) => Boolean(taskById.get(update.id)?.sprintTarget) !== update.sprintTarget,
     );
     if (changed.length > 0) await adapter.bulkUpdateSprintTargets(changed);
-    await adapter.updateSprintState({ ...result.state, scopeCircleId: getActiveScopeId() });
-    sprintState = result.state;
-    confirmedUpdatedAt = result.state.updatedAt;
+
+    let nextState = result.state;
+    // Shared analytics reads, resolved lazily so a sweep that closes nothing
+    // does no extra queries. The shared helper only calls back for sprints that
+    // actually transitioned to closed.
+    const buildCaptureContext = async () => {
+      const { appSettings, users, qli } = await resolveClientCloseAnalytics(adapter);
+      return { appSettings, users, qli, metricTasks: toMetricTasks(scopedEntities) };
+    };
+    let captureContext: ReturnType<typeof buildCaptureContext> | null = null;
+    const getCaptureContext = () => {
+      if (!captureContext) captureContext = buildCaptureContext();
+      return captureContext;
+    };
+    // Capture failures must not abort persisting the close itself.
+    try {
+      nextState = await attachDrivingMetricsToNewlyClosed(
+        result.state,
+        result.closedSprintIds,
+        async (sprint) => {
+          const { appSettings, users, qli, metricTasks } = await getCaptureContext();
+          const who5 = await adapter.getSprintWellbeing(sprint.id, '');
+          return captureSprintDrivingMetrics({
+            tasks: metricTasks,
+            users,
+            settings: appSettings,
+            effectiveness: qli?.score ?? null,
+            ...who5CaptureFields(who5.aggregate),
+            capturedAt: sprint.updatedAt,
+          });
+        },
+      );
+    } catch (error) {
+      console.error('Error capturing sprint driving metrics:', error);
+    }
+
+    await adapter.updateSprintState({ ...nextState, scopeCircleId: getActiveScopeId() });
+    sprintState = nextState;
+    confirmedUpdatedAt = nextState.updatedAt;
     emit();
     await loadTasks();
     result.notifications.forEach((message) => toast.info(message));
@@ -139,22 +182,11 @@ async function sweepSprintStateNow(timeZone: string) {
 }
 
 export function toSprintTask(task: Task): SprintTaskLike {
-  return {
-    id: task.id,
-    title: task.title,
-    triageStatus: task.triageStatus,
-    impact: task.impact,
-    category: task.category,
-    difficulty: task.difficulty,
-    sprintTarget: task.sprintTarget,
-    terminationDate: task.terminationDate ?? null,
-    completedAt: task.completedAt ?? null,
-    userId: task.userId ?? null,
-    parentId: task.parentId ?? null,
-    children: task.children,
-    // Match buildSprintTasks: unset priority is the default 0, not "last".
-    priority: task.priority ?? 0,
-  };
+  // Delegate to the shared projection so a field added to SprintTaskLike cannot
+  // reach the server/browser close path while the live ceremony silently keeps
+  // the old shape. `children` comes from the client store here because a single
+  // task does not carry the whole parent/child list.
+  return projectSprintTask(task, task.children ?? []);
 }
 
 export function useSprints() {
@@ -177,21 +209,30 @@ export function useSprints() {
   const isFullListRef = React.useRef(isFullList);
   isFullListRef.current = isFullList;
 
-  const persist = React.useCallback(async (next: SprintStateEntity) => {
+  const persist = React.useCallback(async (next: SprintStateEntity): Promise<boolean> => {
     sprintState = next;
     emit();
 
     // Captured now: if a conflict refresh happens before this write runs, the
     // body below belongs to the pre-refresh document and must be dropped.
     const epoch = persistEpoch;
+    // Callers (e.g. the retro save) must be able to tell a failed write from a
+    // successful one; this helper swallows the error to keep the optimistic UI,
+    // so report the outcome explicitly instead of resolving as success.
+    let saved = true;
     const run = async () => {
-      if (epoch !== persistEpoch) return;
+      if (epoch !== persistEpoch) {
+        // A concurrent refresh superseded this write; it was not persisted.
+        saved = false;
+        return;
+      }
       const baseUpdatedAt = confirmedUpdatedAt;
       try {
         const adapter = await getPersistenceAdapter();
         await adapter.updateSprintState({ ...next, scopeCircleId: getActiveScopeId() }, { baseUpdatedAt });
         confirmedUpdatedAt = next.updatedAt;
       } catch (error) {
+        saved = false;
         console.error('Error persisting sprint state:', error);
         toast.error('Could not save the sprint state');
         const message = error instanceof Error ? error.message : '';
@@ -224,6 +265,7 @@ export function useSprints() {
     } finally {
       pendingPersists -= 1;
     }
+    return saved;
   }, []);
 
   const load = React.useCallback(async () => {
@@ -264,7 +306,7 @@ export function useSprints() {
       const workingDays = getPreferredWorkingDaysInRange(start, end, undefined).totalDays;
       return computeCapacity({
         theoreticalPoints: input.theoreticalPoints ?? 70,
-        // The wiki's practice % is a team-level planning input. It is not the
+        // The practice % is a team-level planning input. It is not the
         // paid workload field and must not be summed across workspace users.
         practicePct: input.practicePct ?? DEFAULT_PRACTICE_PCT,
         eftCount: input.eftCount ?? 1,
@@ -300,9 +342,9 @@ export function useSprints() {
   );
 
   const updateSprint = React.useCallback(
-    async (id: string, patch: Partial<SprintEntity>) => {
+    async (id: string, patch: Partial<SprintEntity>): Promise<boolean> => {
       const sprint = sprintState.sprints.find((candidate) => candidate.id === id);
-      if (!sprint) return;
+      if (!sprint) return false;
       const now = new Date().toISOString();
       let nextSprint: SprintEntity = { ...sprint, ...patch, updatedAt: now };
       if (patch.startDate || patch.endDate) {
@@ -351,7 +393,7 @@ export function useSprints() {
         sprints: sprintState.sprints.map((candidate) => (candidate.id === id ? nextSprint : candidate)),
         updatedAt: now,
       };
-      await persist(next);
+      return persist(next);
     },
     [buildCapacity, computeNextDraftCapacity, getTaskSnapshot, persist, settings.timezone],
   );
@@ -435,7 +477,7 @@ export function useSprints() {
       if (!sprint || sprint.status !== 'closed') return null;
       const taskList = await getTaskSnapshot();
       const carriedTaskIds = sprint.scope
-        .filter((item) => item.outcome === 'carried')
+        .filter((item) => resolveScopeOutcome(item) === 'carried')
         .map((item) => item.taskId);
       const draft = buildNextDraft(
         sprint,

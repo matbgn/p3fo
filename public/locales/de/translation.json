@@ -2306,6 +2306,7 @@
       "theoretical": "Theoretische Punkte",
       "practice": "Praxis %",
       "practiceHint": "Team-Planungseingabe",
+      "corrected": "Korrigiert",
       "target": "Ziel",
       "workingDays": "Arbeitstage",
       "costPerDay": "Kosten pro Hindernistag",
@@ -2317,6 +2318,7 @@
       "practiceHelp": "Der Praxisprozentsatz ist der real erreichbare Prozentsatz aufgrund nicht nachvollziehbarer Mikroaufgaben. Er liegt normalerweise unter der theoretischen / vertraglichen Arbeitslast."
     },
     "outcome": {
+      "done": "Erledigt",
       "carried": "Übertragen",
       "backlog": "Backlog",
       "dropped": "Verwerfen"
@@ -2341,7 +2343,6 @@
       "failed": "Nicht gut",
       "impediments": "Hindernisse",
       "decisions": "Entscheidungen",
-      "checklist": "Kurations-Checkliste",
       "gladSadMad": "Glad–Sad–Mad & Interaktionen zwischen Menschen",
       "gladSadMadHint": "Unterstützung durch Kollegen, Autonomie bei der Arbeit, Arbeitslast.",
       "deviations": "Punkte, die zu Termin- oder Zielabweichungen geführt haben, und Lösungen",
@@ -2355,6 +2356,9 @@
       "who5None": "Noch keine Antworten",
       "who5Privacy": "Eine Antwort pro Person und Sprint. Nur das Team-Aggregat ist sichtbar; individuelle Antworten werden nie angezeigt.",
       "who5Title": "WHO-5-Wohlbefindensindex",
+      "save": "Retro speichern",
+      "saved": "Retrospektive gespeichert",
+      "saveError": "Retrospektive konnte nicht gespeichert werden",
       "saveNext": "Speichern & weiter planen"
     },
     "open": {
@@ -2446,6 +2450,165 @@
         "4": "Meistens",
         "5": "Die ganze Zeit"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Sprintziel-Bereitschaft"
+      },
+      "curation": {
+        "retro": "Retro-Follow-ups ins Kanban oder Backlog übernehmen",
+        "externalIssues": "Externe Tickets mit Kartenbedarf importieren",
+        "prs": "Blockierte Pull Requests bereinigen",
+        "celebration": "Erledigte Sprintziele zu Celebration hinzufügen"
+      },
+      "goal": {
+        "connect": "Mit Strategien und Prioritäten verbinden",
+        "prioritization": "Storyboard-Priorisierung aktualisieren",
+        "points": "Storyboard-Punkte und Labels aktualisieren",
+        "set": "Sprintziele aus Storyboard und Unternehmensprioritäten setzen",
+        "resources": "Ressourcen bis zur nächsten Planung prüfen",
+        "backlog": "Karten aus dem nicht zugewiesenen Backlog ergänzen"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Datenqualität",
+        "help": "Berechnet aus dem Aufgabenstatus, live und in Snapshots.",
+        "clear": "Alles klar",
+        "issues": "{{count}} zu prüfen",
+        "doneInSprint": "In diesem Sprint erledigt",
+        "doneInWindow": "{{count}} im Sprintfenster erledigt"
+      },
+      "manual": {
+        "title": "Curation-Checkliste",
+        "help": "Allgemeine Prüfungen, die weiterhin eine Person brauchen."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Erledigte Karten mit offenen Unteraufgaben",
+          "hint": "Restliche Unteraufgaben schliessen oder verschieben, bevor archiviert wird."
+        },
+        "blocked": {
+          "label": "Blockierte Karten",
+          "hint": "Entblocken, aufteilen oder ins Backlog verschieben."
+        },
+        "stale": {
+          "label": "Karten ohne Update seit 30 Tagen",
+          "hint": "Karten neu planen oder schliessen, die nicht mehr vorankommen."
+        },
+        "backlog": {
+          "label": "Backlog-Karten",
+          "hint": "Backlog vor der nächsten Planung bereinigen oder verschieben."
+        },
+        "overEightPoints": {
+          "label": "Karten mit mehr als 8 Punkten",
+          "hint": "In Ergebnisse aufteilen, die in einen Sprint passen."
+        },
+        "outsideSprintTargets": {
+          "label": "Sprintziele ausserhalb dieses Sprints",
+          "hint": "Veraltete Sprint-Labels aus dem Storyboard entfernen."
+        },
+        "missingPriority": {
+          "label": "Karten ohne Priorität",
+          "hint": "Storyboard-Priorisierung ausführen."
+        },
+        "missingPoints": {
+          "label": "Karten ohne Punkte",
+          "hint": "Punkte und Labels vor der Planung setzen."
+        }
+      }
+    },
+    "history": {
+      "title": "Sprint-Verlauf",
+      "description": "Schreibgeschützte Snapshots abgeschlossener Sprints: Burndown, Kennzahlen, Ergebnisse, Retro und Team-Wohlbefinden.",
+      "button": "Verlauf",
+      "empty": "Noch kein abgeschlossener Sprint.",
+      "emptyHelp": "Schliesse einen Sprint, um Burndown und Retrospektive zu erfassen.",
+      "back": "Zurück zum Verlauf",
+      "closedAt": "Geschlossen am {{date}}",
+      "capturedAt": "Erfasst am {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Rekonstruiert",
+      "velocity": "Velocity",
+      "error": "Fehler",
+      "lastTheoretical": "Letzte theoretische",
+      "workingDays": "Arbeitstage",
+      "impedimentDays": "Hindernistage",
+      "capacity": "Sprint-Kapazitätsmatrix",
+      "practice": "Praxis",
+      "burndown": "Burndown bei Abschluss",
+      "scope": "Sprintziel und Ergebnisse",
+      "retro": "Retrospektive",
+      "curation": "Curation-Snapshot",
+      "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
+      "who5None": "Kein Team-Aggregat erfasst.",
+      "who5Short": "WHO-5",
+      "readOnly": "Schreibgeschützte historische Ansicht. Das Wiederherstellen eines geschlossenen Sprints wird nicht unterstützt.",
+      "noScope": "Kein Umfang festgelegt.",
+      "emptyEntry": "Kein Eintrag.",
+      "drivingMetrics": "Driving-Metrics-Eintrag",
+      "drivingMetricsNotCaptured": "Für diesen Sprint wurde kein Driving-Metrics-Eintrag erfasst.",
+      "drivingMetricsNotCapturedShort": "Driving Metrics nicht erfasst"
+    },
+    "driving": {
+      "speed": "Geschwindigkeit (High Impact / EFT / Woche)",
+      "speedPrs": "Geschwindigkeit (Gesamt-PRs)",
+      "speedShort": "Tempo",
+      "speedGoal": "Ziel ≥ {{goal}}",
+      "speedHint": "{{count}} erledigte High-Impact-Aufgaben",
+      "quality": "Qualität (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Ziel ≤ {{goal}}%",
+      "effectiveness": "Wirksamkeit (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Ziel ≥ {{goal}}%",
+      "effectivenessHint": "Team-Lebensqualitätsindex",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Ziel ≥ {{goal}}%",
+      "impactHint": "Zeit für neue Fähigkeiten",
+      "who5": "Team-WHO-5-Durchschnitt",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} Team-Antworten",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Driving-Metrics-Bericht",
+      "description": "Aktueller Monat im Vergleich zum letzten erfassten Driving-Metrics-Bericht.",
+      "button": "Metrics-Bericht",
+      "current": "Aktuell (live)",
+      "latest": "Zuletzt erfasst",
+      "live": "Live",
+      "previous": "Vorheriger Bericht",
+      "noPrevious": "Noch kein vorheriger Driving-Metrics-Bericht.",
+      "noRecords": "Noch keine Driving-Metrics-Berichte erfasst.",
+      "noRecordsHelp": "Schliesse einen Sprint oder füge einen vergangenen Bericht hinzu, um Monate zu vergleichen.",
+      "recorded": "Erfasste Berichte",
+      "fromPage": "Importierter Bericht",
+      "fromApp": "P3Fo-Abschluss",
+      "personal": "Persönlich",
+      "vsPrev": "vs. vorher {{value}}",
+      "previousValue": "Vorher {{value}}",
+      "capturedAt": "Erfasst am {{date}}",
+      "basisNote": "Deltas vergleichen Berichte derselben Quelle; WHO-5 ist immer vergleichbar.",
+      "addPast": "Vergangenen Bericht hinzufügen",
+      "editPast": "Vergangenen Bericht bearbeiten",
+      "date": "Berichtsdatum",
+      "label": "Bezeichnung",
+      "labelPlaceholder": "z. B. November 2026",
+      "manualHint": "Historische Messwerte eingeben.",
+      "save": "Bericht speichern",
+      "saved": "Driving-Metrics-Bericht gespeichert",
+      "saveError": "Bericht konnte nicht gespeichert werden",
+      "delete": "Bericht löschen",
+      "confirmDelete": "Diesen Driving-Metrics-Bericht löschen?",
+      "deleted": "Driving-Metrics-Bericht gelöscht",
+      "deleteError": "Bericht konnte nicht gelöscht werden",
+      "invalid": "Datum und gültige Zahlen eingeben."
     }
   },
   "planner": {

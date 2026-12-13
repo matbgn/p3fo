@@ -6,7 +6,9 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
+import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
+import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
 import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity } from '../src/lib/persistence-types.js';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
@@ -85,9 +87,14 @@ import {
   createEmptySprintState,
   isTerminalTask,
   previousClosedTargetPoints,
+  scopeSprintTargetUpdates,
   startSprint,
+  type SprintEntity,
 } from '../src/lib/sprint-types.js';
+import { captureSprintDrivingMetrics, who5CaptureFields } from '../src/lib/driving-metrics.js';
+import { toMetricTasks } from '../src/lib/metrics.js';
 import { startSprintScheduler, toSprintTasks } from './sprint-scheduler.js';
+import { resolveCloseAnalytics, resolveSprintWho5 } from './sprint-analytics.js';
 import { withSprintStateLock } from './sprint-state-lock.js';
 import { z } from 'zod';
 import QRCode from 'qrcode';
@@ -3436,6 +3443,24 @@ app.delete('/api/board-snapshots/:id', async (req: Request, res: Response) => {
 });
 
 // Sprint ceremony routes
+function redactDrivingEffectiveness(
+  state: SprintStateEntity,
+  canReadMetrics: boolean,
+): SprintStateEntity {
+  if (canReadMetrics) return state;
+  return {
+    ...state,
+    sprints: state.sprints.map((sprint) =>
+      sprint.drivingMetrics
+        ? {
+            ...sprint,
+            drivingMetrics: { ...sprint.drivingMetrics, effectiveness: null },
+          }
+        : sprint,
+    ),
+  };
+}
+
 app.get('/api/sprint-state', async (req: Request, res: Response) => {
   try {
     const access = await requireRequestState(req, res);
@@ -3443,7 +3468,20 @@ app.get('/api/sprint-state', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedRead(access, 'sprints', req, res);
     if (!scopeId) return;
     const state = await db.getSprintState(scopeId);
-    res.json(state);
+    if (!state) {
+      res.json(state);
+      return;
+    }
+    // The QLI aggregate is gated behind `metrics:read` at the workspace root by
+    // `/api/qol/aggregate`; the recorded effectiveness is the same workspace-wide
+    // value, so redact it unless the reader can read metrics at the root scope
+    // (a child-scope grant must not disclose other circles' QoL data).
+    res.json(
+      redactDrivingEffectiveness(
+        state,
+        access.evaluator.can('metrics', 'read', access.rootScopeId),
+      ),
+    );
   } catch (error: unknown) {
     console.error('Error fetching sprint state:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -3502,7 +3540,14 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedWrite(access, 'sprints', 'manage', req, res, 'Invalid scope for sprint state');
     if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const force = body.force === true;
+    // `force` is a full-state restore that bypasses the concurrency and status
+    // guards below and the immutable-artifact merge. That is a data-import
+    // operation, so only a caller with root `data.import` may request it.
+    // Otherwise a sprint manager could erase server-computed driving metrics or
+    // snapshots (and bypass the start/close invariants) from a plain write.
+    const force =
+      body.force === true &&
+      access.evaluator.can('data.import', 'manage', access.rootScopeId);
     const baseUpdatedAt = typeof body.baseUpdatedAt === 'string' ? body.baseUpdatedAt : undefined;
     const stateBody = { ...body };
     delete stateBody.force;
@@ -3573,7 +3618,38 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
         }
       }
 
-      await db.updateSprintState({ ...incoming, scopeCircleId: scopeId }, scopeId);
+      // Driving metrics and the close snapshot are server-computed, immutable
+      // artifacts. This client write round-trips the whole per-scope document
+      // (including a redacted copy for readers without root `metrics:read`), so
+      // merge the stored artifacts back before it is persisted. A forced restore
+      // (data import) is the only caller allowed to overwrite them.
+      if (force) {
+        await db.updateSprintState(
+          { ...incoming, scopeCircleId: scopeId },
+          scopeId,
+          { mergeServerArtifacts: false },
+        );
+      } else {
+        const merged = {
+          ...mergeServerOwnedSprintArtifacts(incoming, current),
+          scopeCircleId: scopeId,
+        };
+        // Write through the atomic compare-and-update so this is safe across
+        // replicas too: the condition is the `updatedAt` read above, and the
+        // `ON CONFLICT` path re-checks it in SQL. A close (or any other write)
+        // that lands on another replica between our read and here makes this
+        // write a no-op instead of overwriting the closed sprint with the
+        // pre-close document and losing its server-owned artifacts.
+        const written = await db.compareAndUpdateSprintState(
+          merged,
+          current?.updatedAt ?? null,
+          scopeId,
+        );
+        if (!written) {
+          res.status(409).json({ error: 'Sprint state changed by another writer; retry' });
+          return;
+        }
+      }
       res.json({ success: true });
     });
   } catch (error: unknown) {
@@ -3596,47 +3672,182 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
       'Invalid scope for sprint close',
     );
     if (!scopeId) return;
-    await withSprintStateLock(async () => {
-      const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
-      const { sprintId, outcomes = {} } = req.body as {
-        sprintId?: string;
-        outcomes?: Record<string, 'done' | 'carried' | 'backlog' | 'dropped'>;
-      };
-      const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
-      if (!sprint) {
-        res.status(404).json({ error: 'Sprint not found' });
-        return;
-      }
-      if (sprint.status !== 'active') {
-        res.status(409).json({ error: 'Only an active sprint can be closed' });
-        return;
-      }
-      const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
-      const tasks = toSprintTasks(entities);
-      const appSettings = await db.getAppSettings();
-      const timeZone = appSettings?.timezone ?? 'Europe/Zurich';
-      const closed = applyClose(
-        sprint,
-        tasks,
-        outcomes,
-        previousClosedTargetPoints(state, sprint),
-        'manual',
-        new Date().toISOString(),
-        timeZone,
+    const { sprintId, outcomes = {} } = req.body as {
+      sprintId?: string;
+      outcomes?: Record<string, 'done' | 'carried' | 'backlog' | 'dropped'>;
+    };
+    // Read the source state and reject a missing or draft sprint before doing
+    // any expensive work: a duplicate, retry or stale close must not pay the
+    // task scan and analytics reads only to return 404/409.
+    const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
+      res.status(404).json({ error: 'Sprint not found' });
+      return;
+    }
+    if (sprint.status === 'draft') {
+      res.status(409).json({ error: 'Only an active sprint can be closed' });
+      return;
+    }
+    if (sprint.status === 'closed') {
+      // Closing is two separate DB writes: the authoritative sprint state, then
+      // the derived task `sprintTarget` flags. If the process died or the flag
+      // write failed after the state landed, the sprint is already closed and a
+      // plain retry used to be rejected with 409, leaving done/backlog/dropped
+      // tasks mis-flagged with no self-healing path (`sweepSprintState` never
+      // reconciles closed sprints). Re-derive the flags from the persisted close
+      // scope so a retry or duplicate close converges instead of stranding the
+      // stale flags. The derivation mirrors the primary close path exactly.
+      const repairEntities = (
+        await db.getTasks(undefined, undefined, undefined, undefined, undefined, {
+          scopeIds: [scopeId],
+        })
+      ).data;
+      const repairById = new Map(repairEntities.map((entity) => [entity.id, entity]));
+      // A duplicate or retried close of an *older* sprint must not override the
+      // targeting decision of a newer sprint. A newer sprint's start (or close)
+      // owns the flag for the tasks it covers, so re-deriving from this
+      // historical close would clear a task the newer sprint targets (`backlog`
+      // outcome → false) or re-assert a `carried` flag the newer sprint
+      // deliberately dropped. Skip the tasks a newer sprint governs and skip the
+      // `carried` direction once a newer sprint has actually started.
+      const newerSprints = state.sprints.filter(
+        (candidate) => candidate.id !== sprint.id && candidate.startDate > sprint.startDate,
       );
-      const next: SprintStateEntity = {
-        ...state,
-        sprints: state.sprints.map((candidate) => (candidate.id === sprint.id ? closed : candidate)),
-        activeSprintId: state.activeSprintId === sprint.id ? null : state.activeSprintId,
-        updatedAt: new Date().toISOString(),
-      };
-      const byId = new Map(entities.map((entity) => [entity.id, entity]));
-      const updates = closed.scope
-        .map((item) => ({
-          id: item.taskId,
-          sprintTarget: item.outcome === 'carried',
-        }))
-        .filter((update) => Boolean(byId.get(update.id)?.sprintTarget) !== update.sprintTarget);
+      const newerTargetedIds = new Set(
+        newerSprints.flatMap((candidate) => candidate.scope.map((item) => item.taskId)),
+      );
+      const hasNewerStartedSprint = newerSprints.some(
+        (candidate) => candidate.status !== 'draft',
+      );
+      const repairUpdates = scopeSprintTargetUpdates(sprint.scope)
+        .filter((update) => {
+          const entity = repairById.get(update.id);
+          if (!entity) return false;
+          if (newerTargetedIds.has(update.id)) return false;
+          if (update.sprintTarget && hasNewerStartedSprint) return false;
+          // A stored close outcome of `carried` must not re-flag a task that has
+          // since become terminal (Done/Dropped/Archived). `applyClose` only
+          // carries a non-terminal task, and the next sprint's start
+          // reconciliation clears the flag on terminal tasks; forcing it back to
+          // true from the historical scope would corrupt the task's current
+          // state. Leave already-correct terminal flags untouched.
+          if (update.sprintTarget && isTerminalTask(entity)) return false;
+          return Boolean(entity.sprintTarget) !== update.sprintTarget;
+        });
+      if (repairUpdates.length > 0) {
+        await withSprintStateLock(async () => {
+          await db.bulkUpdateSprintTargets(repairUpdates);
+          for (const update of repairUpdates) {
+            const entity = repairById.get(update.id);
+            if (entity) broadcastTaskToYjs({ ...entity, sprintTarget: update.sprintTarget });
+          }
+        });
+      }
+      res.json(
+        redactDrivingEffectiveness(
+          state,
+          access.evaluator.can('metrics', 'read', access.rootScopeId),
+        ),
+      );
+      return;
+    }
+    // Gather the close inputs and the heavyweight analytics reads *before*
+    // acquiring the process-wide sprint-state lock. The critical section must
+    // only cover the state read-modify-write; running `listUsers`,
+    // `getAllQolSurveyResponses` or the per-sprint WHO-5 read inside it
+    // serializes every other sprint-state writer behind those scans.
+    const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
+    const tasks = toSprintTasks(entities);
+    const metricTasks = toMetricTasks(entities);
+    const appSettings = await db.getAppSettings();
+    const timeZone = appSettings?.timezone ?? 'Europe/Zurich';
+    // Driving-metrics capture is best-effort: a slow or failing analytics read
+    // must never abort the close itself (the scheduler and browser paths follow
+    // the same rule). On failure the sprint still closes without metrics.
+    let analytics: {
+      users: UserWorkloadRow[];
+      qli: ReturnType<typeof computeQliAggregate> | null;
+      who5: ReturnType<typeof buildWellbeingAggregate> | null;
+    } | null = null;
+    try {
+      // Capture the aggregate on every path: reads are gated at the
+      // sprint-state endpoint, and the scheduler/browser close paths always
+      // record it, so gating capture here would make the stored numbers depend
+      // on who closed.
+      const { users, qli } = await resolveCloseAnalytics(db);
+      const who5 = await resolveSprintWho5(db, sprint.id);
+      analytics = { users, qli, who5 };
+    } catch (metricsError: unknown) {
+      console.error('Error gathering sprint close analytics:', metricsError);
+    }
+    // Compute the entire closed sprint before acquiring the process-wide lock:
+    // `applyClose` builds the burndown and curation snapshot (a per-day walk over
+    // every task) and `captureSprintDrivingMetrics` builds task/ancestor/timer
+    // maps. Both are CPU work that must not serialize every other sprint-state
+    // writer. This mirrors the scheduler's compute-outside / write-inside split:
+    // only the compare-and-update and the dependent task-flag writes run under
+    // the lock.
+    const closed = applyClose(
+      sprint,
+      tasks,
+      outcomes,
+      previousClosedTargetPoints(state, sprint),
+      'manual',
+      new Date().toISOString(),
+      timeZone,
+    );
+    let closedWithMetrics: SprintEntity = closed;
+    if (analytics) {
+      // Building the record is best-effort like the analytics read above: a
+      // failure here (e.g. a malformed persisted timer entry) must not abort the
+      // close. The sprint still closes without metrics, matching the scheduler
+      // and browser close paths.
+      try {
+        closedWithMetrics = {
+          ...closed,
+          drivingMetrics: captureSprintDrivingMetrics({
+            tasks: metricTasks,
+            users: analytics.users,
+            settings: appSettings,
+            effectiveness: analytics.qli?.score ?? null,
+            ...who5CaptureFields(analytics.who5),
+            capturedAt: closed.updatedAt,
+          }),
+        };
+      } catch (metricsError: unknown) {
+        console.error('Error capturing sprint driving metrics:', metricsError);
+      }
+    }
+    const next: SprintStateEntity = {
+      ...state,
+      sprints: state.sprints.map((candidate) =>
+        candidate.id === sprint.id ? closedWithMetrics : candidate,
+      ),
+      activeSprintId: state.activeSprintId === sprint.id ? null : state.activeSprintId,
+      updatedAt: new Date().toISOString(),
+    };
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    const updates = scopeSprintTargetUpdates(closedWithMetrics.scope)
+      // A sprint's scope is client-writable (PUT /api/sprint-state), so only
+      // write flags for a task that actually belongs to the authorized scope
+      // (`entities` is fetched with scopeIds: [scopeId]). Without this check a
+      // `sprints:manage` caller could embed a foreign task id in the scope and
+      // flip its `sprintTarget` flag on close, even lacking write access there.
+      .filter((update) => byId.has(update.id))
+      .filter((update) => Boolean(byId.get(update.id)?.sprintTarget) !== update.sprintTarget);
+
+    // Write phase: guard the persisted `updatedAt` so a sprint that another
+    // writer closed (or otherwise changed) between our read and here is not
+    // re-closed from a stale snapshot. Only after the state write lands do we
+    // touch the derived task flags, matching the scheduler's ordering.
+    const applied = await withSprintStateLock(async () => {
+      const written = await db.compareAndUpdateSprintState(
+        { ...next, scopeCircleId: scopeId },
+        state.updatedAt ?? null,
+        scopeId,
+      );
+      if (!written) return false;
       if (updates.length > 0) {
         await db.bulkUpdateSprintTargets(updates);
         for (const update of updates) {
@@ -3644,9 +3855,20 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
           if (entity) broadcastTaskToYjs({ ...entity, sprintTarget: update.sprintTarget });
         }
       }
-      await db.updateSprintState({ ...next, scopeCircleId: scopeId }, scopeId);
-      res.json(next);
+      return true;
     });
+    if (!applied) {
+      // Another writer (scheduler or a concurrent close) won the race. The
+      // client refetches on 409 and converges on the persisted state.
+      res.status(409).json({ error: 'Sprint state changed by another writer; retry the close' });
+      return;
+    }
+    res.json(
+      redactDrivingEffectiveness(
+        next,
+        access.evaluator.can('metrics', 'read', access.rootScopeId),
+      ),
+    );
   } catch (error: unknown) {
     console.error('Error closing sprint:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -3678,7 +3900,7 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
     const answered = answers.some((entry) => entry.userId === userId);
     res.json({
       answered,
-      // Small samples stay hidden so nobody can derive an individual score.
+      // The aggregate is team-level; individual answers are never returned.
       aggregate: buildWellbeingAggregate(answers.map((entry) => entry.answers)),
     });
   } catch (error: unknown) {
@@ -3792,7 +4014,12 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
         }
       }
       await db.updateSprintState({ ...next, scopeCircleId: scopeId }, scopeId);
-      res.json(next);
+      res.json(
+        redactDrivingEffectiveness(
+          next,
+          access.evaluator.can('metrics', 'read', access.rootScopeId),
+        ),
+      );
     });
   } catch (error: unknown) {
     console.error('Error starting sprint:', error);

@@ -1,12 +1,95 @@
-import { Task, TriageStatus } from "@/hooks/useTasks";
+import type { TaskEntity } from './persistence-types';
+
+/**
+ * Structural task shape used by the pure metrics. `Task` from the client and
+ * server `TaskEntity` rows can both be mapped into it without pulling React or
+ * app-only code into the server metric capture.
+ */
+export interface MetricTask {
+  id: string;
+  parentId?: string | null;
+  triageStatus: string;
+  impact?: boolean;
+  userId?: string | null;
+  createdAt: number;
+  completedAt?: number;
+  terminationDate?: number;
+  timer?: { startTime: number; endTime: number }[];
+  majorIncident?: boolean;
+}
+
+type Task = MetricTask;
+type TriageStatus = string;
+
+/** Normalize a millisecond timestamp or ISO/date string, treating blanks as absent. */
+function toTimeMs(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = new Date(value).getTime();
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * The one completion-time rule. `completedAt` always wins; a Done task without
+ * one falls back to `terminationDate`. Shared by the metrics window, the entity
+ * projection and the sprint helpers (burndown/snapshot) so their completion
+ * timestamps cannot drift.
+ */
+export function resolveCompletedAtMs(input: {
+  completedAt?: number | string | null;
+  triageStatus: string;
+  terminationDate?: number | string | null;
+}): number | undefined {
+  const completed = toTimeMs(input.completedAt);
+  if (completed !== null) return completed;
+  if (input.triageStatus === 'Done') {
+    return toTimeMs(input.terminationDate) ?? undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Completion time a persisted task achieved, in epoch ms. Done tasks fall back
+ * to `terminationDate` when `completedAt` is absent. Shared with
+ * `convertEntitiesToTasks` so the metrics window and the client Task view use a
+ * single rule instead of drifting.
+ */
+export function resolveEntityCompletedAt(entity: {
+  completedAt?: string | null;
+  triageStatus: string;
+  terminationDate?: string | null;
+}): number | undefined {
+  return resolveCompletedAtMs(entity);
+}
+
+export function toMetricTasks(entities: TaskEntity[]): MetricTask[] {
+  const toMs = (value: string | null | undefined): number | undefined =>
+    value ? new Date(value).getTime() : undefined;
+  // Match the HTTP task query: soft-deleted tombstones never count toward
+  // metrics. Browser mode returns them from listTasks, so filter here too.
+  return entities
+    .filter((entity) => !entity.deletedAt)
+    .map((entity) => ({
+      id: entity.id,
+      parentId: entity.parentId,
+      triageStatus: entity.triageStatus,
+      impact: entity.impact,
+      userId: entity.userId,
+      createdAt: new Date(entity.createdAt).getTime(),
+      completedAt: resolveEntityCompletedAt(entity),
+      terminationDate: toMs(entity.terminationDate),
+      timer: entity.timer,
+      majorIncident: entity.majorIncident,
+    }));
+}
 
 // Completion time of a task. Done tasks are guaranteed to carry a
 // terminationDate set at completion (useTasks.ts:603). No fallback to
 // updatedAt/createdAt: updatedAt is an edit timestamp and createdAt is the
 // created-vs-achieved flaw this windowing fixes. A Done task without a
 // terminationDate carries no achievement time and is excluded from windowed
-// metrics.
-const getAchievedTime = (task: Task): number => task.completedAt ?? task.terminationDate ?? 0;
+// metrics. Delegates to the shared completion-time rule above.
+const getAchievedTime = (task: Task): number => resolveCompletedAtMs(task) ?? 0;
 
 // A task is "in flight" when it has not reached a terminal status
 // (Done/Dropped/Archived). Such tasks were never shipped.
@@ -84,17 +167,30 @@ export interface UserWorkload {
   workload: number;
 }
 
-export const calculateHighImpactTaskFrequencyPerEFT = (
+export interface HighImpactAchievement {
+  count: number;
+  /** Completed high-impact tasks per EFT per week. */
+  speed: number;
+}
+
+/**
+ * Single source of truth for the completed high-impact count and the speed
+ * derived from it. Callers that need both (e.g. the driving-metrics capture)
+ * must not recompute each independently or the displayed count can drift from
+ * `speed`.
+ */
+export const calculateHighImpactAchievement = (
   tasks: Task[],
   weeks: number = 4,
   userWorkloads: UserWorkload[],
   taskMap?: Record<string, Task>,
   highImpactMap?: Record<string, boolean>
-): number => {
-  if (weeks === 0) return 0;
+): HighImpactAchievement => {
+  // A zero-length window has no completed tasks by definition, so skip the
+  // whole-task scan that would otherwise run before this short-circuit.
+  if (weeks === 0) return { count: 0, speed: 0 };
 
   const totalEFT = userWorkloads.reduce((sum, uw) => sum + (uw.workload || 0), 0) / 100;
-  if (totalEFT === 0) return 0;
 
   const activeUserIds = new Set(
     userWorkloads.filter(uw => (uw.workload || 0) > 0).map(uw => uw.userId)
@@ -104,9 +200,25 @@ export const calculateHighImpactTaskFrequencyPerEFT = (
     ? tasks.filter(t => activeUserIds.has(t.userId || ''))
     : tasks;
 
-  const completedHighImpactTasks = getCompletedHighImpactTasks(filteredTasks, weeks, taskMap, highImpactMap);
+  const completed = getCompletedHighImpactTasks(filteredTasks, weeks, taskMap, highImpactMap);
+  const speed = totalEFT === 0 ? 0 : completed.length / totalEFT / weeks;
 
-  return completedHighImpactTasks.length / totalEFT / weeks;
+  return { count: completed.length, speed };
+};
+
+export const calculateHighImpactTaskFrequencyPerEFT = (
+  tasks: Task[],
+  weeks: number = 4,
+  userWorkloads: UserWorkload[],
+  taskMap?: Record<string, Task>,
+  highImpactMap?: Record<string, boolean>
+): number => {
+  // Render-path guard: with no window or no tracked workload the frequency is
+  // zero, and the count this helper discards is not worth a full task scan.
+  if (weeks === 0) return 0;
+  const totalEFT = userWorkloads.reduce((sum, uw) => sum + (uw.workload || 0), 0) / 100;
+  if (totalEFT === 0) return 0;
+  return calculateHighImpactAchievement(tasks, weeks, userWorkloads, taskMap, highImpactMap).speed;
 };
 
 export const calculateHighImpactTaskFrequency = (

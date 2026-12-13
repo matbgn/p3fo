@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MIN_WELLBEING_RESPONDENTS,
   SPRINT_CHECKLIST,
   aggregateWellbeing,
   applyClose,
   buildBurndown,
   buildNextDraft,
   buildScopeSnapshot,
+  buildSprintCurationReport,
   buildWellbeingAggregate,
   computeCapacity,
   computeSprintMetrics,
@@ -14,6 +14,8 @@ import {
   planAutoClose,
   reconcileChecklist,
   resolveAutoCloseDueAt,
+  resolveScopeOutcome,
+  scopeSprintTargetUpdates,
   type SprintEntity,
   type SprintTaskLike,
 } from './sprint-types';
@@ -49,6 +51,7 @@ function task(overrides: Partial<SprintTaskLike> & { id: string }): SprintTaskLi
     impact: false,
     category: 'Development',
     children: [],
+    priority: 5,
     ...overrides,
   };
 }
@@ -253,23 +256,17 @@ describe('auto-close', () => {
     expect(aggregate.score).toBe(50);
   });
 
-  it('suppresses wellbeing aggregates below three respondents', () => {
-    expect(MIN_WELLBEING_RESPONDENTS).toBe(3);
-    expect(
-      buildWellbeingAggregate([
-        [5, 5, 5, 5, 5],
-        [0, 0, 0, 0, 0],
-      ]),
-    ).toBeNull();
-    const aggregate = buildWellbeingAggregate([
-      [5, 5, 5, 5, 5],
-      [0, 0, 0, 0, 0],
-      [1, 1, 1, 1, 1],
-    ]);
+  it('aggregates a single respondent so a solo team gets a WHO-5 score', () => {
+    const aggregate = buildWellbeingAggregate([[5, 4, 3, 2, 1]]);
     expect(aggregate).not.toBeNull();
-    expect(aggregate?.count).toBe(3);
-    expect(aggregate?.meanRaw).toBe(10);
-    expect(aggregate?.score).toBe(40);
+    expect(aggregate?.count).toBe(1);
+    expect(aggregate?.meanRaw).toBe(15);
+    expect(aggregate?.score).toBe(60);
+  });
+
+  it('returns null when nobody answered', () => {
+    expect(buildWellbeingAggregate([])).toBeNull();
+    expect(buildWellbeingAggregate([[]])).toBeNull();
   });
 
   it('closes with outcomes and computes velocity against the frozen target', () => {
@@ -454,29 +451,151 @@ describe('auto-close sweep', () => {
   });
 });
 
+describe('sprint snapshot', () => {
+  it('captures burndown and automatic curation at close', () => {
+    const now = Date.parse('2026-10-31T00:00:00Z');
+    const tasks = [
+      task({
+        id: 'parent',
+        triageStatus: 'Done',
+        difficulty: 5,
+        impact: true,
+        completedAt: Date.parse('2026-10-20T10:00:00Z'),
+        updatedAt: Date.parse('2026-10-20T10:00:00Z'),
+      }),
+      task({ id: 'child', triageStatus: 'Ready', difficulty: 2, parentId: 'parent' }),
+      task({ id: 'blocked', triageStatus: 'Blocked', difficulty: 3 }),
+      task({ id: 'stale', triageStatus: 'Ready', difficulty: 1, updatedAt: now - 40 * DAY }),
+      task({ id: 'backlog', triageStatus: 'Backlog', difficulty: 2 }),
+      task({ id: 'big', triageStatus: 'Ready', difficulty: 13 }),
+      task({ id: 'outside', triageStatus: 'Ready', difficulty: 2, sprintTarget: true }),
+      task({ id: 'noprio', triageStatus: 'Ready', difficulty: 2, priority: 0 }),
+      task({ id: 'nopoints', triageStatus: 'Ready', difficulty: 0 }),
+    ];
+    const entity = sprint({ scope: buildScopeSnapshot(['parent', 'child'], tasks) });
+    const closed = applyClose(
+      entity,
+      tasks,
+      { child: 'carried' },
+      42,
+      'manual',
+      new Date(now).toISOString(),
+    );
+
+    expect(closed.snapshot).toBeDefined();
+    expect(closed.snapshot?.burndown.length).toBeGreaterThan(0);
+    const checks = closed.snapshot?.curation.checks ?? [];
+    const count = (id: string) => checks.find((check) => check.id === id)?.count;
+    expect(count('doneOpenSubtasks')).toBe(1);
+    expect(count('blocked')).toBe(1);
+    expect(count('stale')).toBe(1);
+    expect(count('backlog')).toBe(1);
+    expect(count('overEightPoints')).toBe(1);
+    expect(count('outsideSprintTargets')).toBe(1);
+    expect(count('missingPriority')).toBe(1);
+    expect(count('missingPoints')).toBe(1);
+    expect(closed.snapshot?.curation.doneInSprint).toBe(1);
+    expect(closed.snapshot?.curation.donePointsInSprint).toBe(5);
+  });
+
+  it('keeps the live report independent from snapshot storage', () => {
+    const tasks = [task({ id: 'a', triageStatus: 'Ready', difficulty: 3 })];
+    const entity = sprint({ scope: buildScopeSnapshot(['a'], tasks) });
+    const report = buildSprintCurationReport(entity, tasks);
+    expect(report.checks).toHaveLength(8);
+    expect(report.doneInWindow).toBe(0);
+  });
+
+  it('sizes parents by rolled-up points and does not flag them as missing points', () => {
+    const tasks = [
+      // Parent with no own estimate: its points derive from the children.
+      task({ id: 'epic' }),
+      task({ id: 'leaf-a', difficulty: 5, parentId: 'epic' }),
+      task({ id: 'leaf-b', difficulty: 5, parentId: 'epic' }),
+    ];
+    const report = buildSprintCurationReport(sprint(), tasks);
+    const checks = new Map(report.checks.map((check) => [check.id, check]));
+
+    expect(checks.get('overEightPoints')?.samples.map((sample) => sample.id)).toEqual(['epic']);
+    expect(checks.get('missingPoints')?.count).toBe(0);
+  });
+
+  it('counts only Done tasks as completed in the window', () => {
+    const tasks = [
+      task({
+        id: 'done',
+        triageStatus: 'Done',
+        completedAt: inRange,
+        terminationDate: inRange,
+      }),
+      // An open card mirrors its due date into terminationDate; it was not
+      // completed and must not inflate doneInWindow.
+      task({ id: 'open-due', triageStatus: 'Ready', terminationDate: inRange }),
+    ];
+    const entity = sprint({ scope: buildScopeSnapshot(['done', 'open-due'], tasks) });
+    const report = buildSprintCurationReport(entity, tasks);
+    expect(report.doneInWindow).toBe(1);
+  });
+});
+
+describe('scope outcome to sprintTarget flag', () => {
+  it('shares the legacy outcome resolver so labels and flags cannot disagree', () => {
+    const legacyCarried = {
+      taskId: 'a',
+      title: 'A',
+      points: 3,
+      userId: null,
+      statusAtCommit: 'Ready',
+    };
+    const legacyDone = {
+      taskId: 'b',
+      title: 'B',
+      points: 2,
+      userId: null,
+      statusAtCommit: 'Done',
+    };
+    expect(resolveScopeOutcome(legacyCarried)).toBe('carried');
+    expect(resolveScopeOutcome(legacyDone)).toBe('done');
+    expect(scopeSprintTargetUpdates([legacyCarried, legacyDone])).toEqual([
+      { id: 'a', sprintTarget: true },
+      { id: 'b', sprintTarget: false },
+    ]);
+  });
+});
+
 describe('sprint checklist migration', () => {
-  it('maps an unambiguous legacy key to the renamed item', () => {
+  it('maps an explicitly renamed legacy key to the current item', () => {
     const currentIds = SPRINT_CHECKLIST.map((item) => item.id);
     const checklist: Record<string, boolean> = Object.fromEntries(
       currentIds
         .filter((id) => id !== 'curation.externalIssues')
         .map((id) => [id, true]),
     );
-    checklist['curation.legacy'] = true;
+    checklist['curation.zammad'] = true;
 
     const migrated = reconcileChecklist(checklist);
 
     expect(migrated['curation.externalIssues']).toBe(true);
-    expect(migrated['curation.legacy']).toBeUndefined();
-    for (const id of currentIds.filter((id) => id !== 'curation.externalIssues')) {
+    expect(migrated['curation.zammad']).toBeUndefined();
+    for (const id of currentIds) {
       expect(migrated[id]).toBe(true);
     }
   });
 
-  it('does not guess when legacy and missing counts differ', () => {
-    const migrated = reconcileChecklist({ 'curation.legacy': true });
+  it('does not remap a removed id onto a surviving item', () => {
+    // Under the old positional reconciliation a single checked removed id was
+    // moved onto the one missing current curation item. That silently transferred
+    // a checked state to an unrelated check.
+    const currentIds = SPRINT_CHECKLIST.map((item) => item.id);
+    const checklist: Record<string, boolean> = Object.fromEntries(
+      currentIds
+        .filter((id) => id !== 'curation.externalIssues')
+        .map((id) => [id, true]),
+    );
+    checklist['curation.stale'] = true;
+
+    const migrated = reconcileChecklist(checklist);
 
     expect(migrated['curation.externalIssues']).toBeUndefined();
-    expect(migrated['curation.legacy']).toBe(true);
   });
 });

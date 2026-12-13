@@ -2306,6 +2306,7 @@
       "theoretical": "Theoretical points",
       "practice": "Practice %",
       "practiceHint": "team planning input",
+      "corrected": "Corrected",
       "target": "Target",
       "workingDays": "Working days",
       "costPerDay": "Cost per impediment day",
@@ -2317,6 +2318,7 @@
       "practiceHelp": "Practice % is the pourcentage achievable in reality due to untraceable microtasks. It's usually lower than theory / contract workload."
     },
     "outcome": {
+      "done": "Done",
       "carried": "Carry",
       "backlog": "Backlog",
       "dropped": "Drop"
@@ -2341,7 +2343,6 @@
       "failed": "Didn't",
       "impediments": "Impediments",
       "decisions": "Decisions",
-      "checklist": "Curation checklist",
       "gladSadMad": "Glad–Sad–Mad & interactions between people",
       "gladSadMadHint": "Support from colleagues, autonomy at work, workload.",
       "deviations": "Points that led to schedule or goal deviations, and solutions found",
@@ -2355,6 +2356,9 @@
       "who5None": "No responses yet",
       "who5Privacy": "One response per person per sprint. Only the team aggregate is visible; individual answers are never shown.",
       "who5Title": "WHO-5 well-being index",
+      "save": "Save retro",
+      "saved": "Retrospective saved",
+      "saveError": "Could not save the retrospective",
       "saveNext": "Save & plan next"
     },
     "open": {
@@ -2446,6 +2450,165 @@
         "4": "Most of the time",
         "5": "All of the time"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Sprint goal readiness"
+      },
+      "curation": {
+        "retro": "Introduce retro follow-ups in the kanban or backlog",
+        "externalIssues": "Import external issues that need tracking cards",
+        "prs": "Cure stuck pull requests",
+        "celebration": "Add done sprint goals to Celebration"
+      },
+      "goal": {
+        "connect": "Connect to Strategies and Priorities",
+        "prioritization": "Update Storyboard prioritization",
+        "points": "Update Storyboard points and labels",
+        "set": "Set Sprint Goals from Storyboard and company priorities",
+        "resources": "Check Resources until the next planning",
+        "backlog": "Add cards from unassigned Backlog if needed"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Data health",
+        "help": "Computed from task state, live and in snapshots.",
+        "clear": "All clear",
+        "issues": "{{count}} to review",
+        "doneInSprint": "Done in this sprint",
+        "doneInWindow": "{{count}} completed in the sprint window"
+      },
+      "manual": {
+        "title": "Curation checklist",
+        "help": "General checks that still need a person."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Done cards with open sub-tasks",
+          "hint": "Close or move the remaining sub-tasks before archiving."
+        },
+        "blocked": {
+          "label": "Blocked cards",
+          "hint": "Unblock, split, or move them to the backlog."
+        },
+        "stale": {
+          "label": "Cards without updates for 30 days",
+          "hint": "Re-plan or close cards that no longer move."
+        },
+        "backlog": {
+          "label": "Backlog cards",
+          "hint": "Cure or postpone the backlog before the next planning."
+        },
+        "overEightPoints": {
+          "label": "Cards over 8 points",
+          "hint": "Split them into outcomes that fit one sprint."
+        },
+        "outsideSprintTargets": {
+          "label": "Sprint targets outside this sprint",
+          "hint": "Clear stale sprint labels from the Storyboard."
+        },
+        "missingPriority": {
+          "label": "Cards without priority",
+          "hint": "Run the Storyboard prioritization."
+        },
+        "missingPoints": {
+          "label": "Cards without points",
+          "hint": "Set points and labels before planning."
+        }
+      }
+    },
+    "history": {
+      "title": "Sprint history",
+      "description": "Read-only snapshots of closed sprints: burndown, key numbers, outcomes, retro and team well-being.",
+      "button": "History",
+      "empty": "No closed sprint yet.",
+      "emptyHelp": "Close a sprint to capture its burndown and retrospective.",
+      "back": "Back to history",
+      "closedAt": "Closed {{date}}",
+      "capturedAt": "Captured {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Reconstructed",
+      "velocity": "Velocity",
+      "error": "Error",
+      "lastTheoretical": "Last theoretical",
+      "workingDays": "Working days",
+      "impedimentDays": "Impediment days",
+      "capacity": "Sprint capacity matrix",
+      "practice": "Practice",
+      "burndown": "Burndown at close",
+      "scope": "Sprint goal and outcomes",
+      "retro": "Retrospective",
+      "curation": "Curation snapshot",
+      "who5Aggregate": "{{count}} responses · team aggregate only",
+      "who5None": "No team aggregate recorded.",
+      "who5Short": "WHO-5",
+      "readOnly": "Read-only historical view. Restoring a closed sprint is not supported.",
+      "noScope": "No scope was committed.",
+      "emptyEntry": "No entry.",
+      "drivingMetrics": "Driving metrics record",
+      "drivingMetricsNotCaptured": "No driving-metrics record was captured for this sprint.",
+      "drivingMetricsNotCapturedShort": "Driving metrics not captured"
+    },
+    "driving": {
+      "speed": "Speed (high impact / EFT / week)",
+      "speedPrs": "Speed (Total PRs)",
+      "speedShort": "Speed",
+      "speedGoal": "Goal ≥ {{goal}}",
+      "speedHint": "{{count}} completed high-impact tasks",
+      "quality": "Quality (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Goal ≤ {{goal}}%",
+      "effectiveness": "Effectiveness (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Goal ≥ {{goal}}%",
+      "effectivenessHint": "Team Quality of Life Index",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Goal ≥ {{goal}}%",
+      "impactHint": "Time on new capabilities",
+      "who5": "Team WHO-5 avg",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} team responses",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Driving metrics report",
+      "description": "Current month against the last recorded driving-metrics report.",
+      "button": "Metrics report",
+      "current": "Current (live)",
+      "latest": "Latest recorded",
+      "live": "Live",
+      "previous": "Previous report",
+      "noPrevious": "No previous driving-metrics report yet.",
+      "noRecords": "No driving-metrics records yet.",
+      "noRecordsHelp": "Close a sprint or add a past report to start comparing months.",
+      "recorded": "Recorded reports",
+      "fromPage": "Imported report",
+      "fromApp": "P3Fo close",
+      "personal": "Personal",
+      "vsPrev": "vs prev {{value}}",
+      "previousValue": "Previous {{value}}",
+      "capturedAt": "Captured {{date}}",
+      "basisNote": "Deltas compare reports from the same source; WHO-5 is always comparable.",
+      "addPast": "Add past report",
+      "editPast": "Edit past report",
+      "date": "Report date",
+      "label": "Label",
+      "labelPlaceholder": "e.g. November 2026",
+      "manualHint": "Enter the historical metric values.",
+      "save": "Save report",
+      "saved": "Driving-metrics report saved",
+      "saveError": "Could not save the report",
+      "delete": "Delete report",
+      "confirmDelete": "Delete this driving-metrics report?",
+      "deleted": "Driving-metrics report deleted",
+      "deleteError": "Could not delete the report",
+      "invalid": "Enter a date and valid numbers."
     }
   },
   "planner": {

@@ -2306,6 +2306,7 @@
       "theoretical": "Points théoriques",
       "practice": "% pratique",
       "practiceHint": "saisie de planification d'équipe",
+      "corrected": "Corrigé",
       "target": "Cible",
       "workingDays": "Jours ouvrés",
       "costPerDay": "Coût par jour d'impediment",
@@ -2317,6 +2318,7 @@
       "practiceHelp": "Le % pratique est le pourcentage réellement atteignable en raison des microtâches non traçables. Il est généralement inférieur à la charge théorique / contractuelle."
     },
     "outcome": {
+      "done": "Terminé",
       "carried": "Reporter",
       "backlog": "Backlog",
       "dropped": "Abandonner"
@@ -2341,7 +2343,6 @@
       "failed": "N'a pas marché",
       "impediments": "Impediments",
       "decisions": "Décisions",
-      "checklist": "Checklist de curation",
       "gladSadMad": "Glad–Sad–Mad et interactions entre les personnes",
       "gladSadMadHint": "Soutien des collègues, autonomie au travail, charge de travail.",
       "deviations": "Points ayant entraîné des écarts de planning ou d'objectif, et solutions trouvées",
@@ -2355,6 +2356,9 @@
       "who5None": "Aucune réponse pour l'instant",
       "who5Privacy": "Une réponse par personne et par sprint. Seul l'agrégat d'équipe est visible ; les réponses individuelles ne sont jamais affichées.",
       "who5Title": "Indice de bien-être WHO-5",
+      "save": "Enregistrer la rétro",
+      "saved": "Rétrospective enregistrée",
+      "saveError": "Impossible d'enregistrer la rétrospective",
       "saveNext": "Enregistrer & continuer"
     },
     "open": {
@@ -2446,6 +2450,165 @@
         "4": "La plupart du temps",
         "5": "Tout le temps"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Préparation des objectifs"
+      },
+      "curation": {
+        "retro": "Intégrer les suivis de rétro dans le kanban ou le backlog",
+        "externalIssues": "Importer les tickets externes qui nécessitent une carte",
+        "prs": "Traiter les pull requests bloquées",
+        "celebration": "Ajouter les objectifs terminés à Celebration"
+      },
+      "goal": {
+        "connect": "Se connecter aux Stratégies et Priorités",
+        "prioritization": "Mettre à jour la priorisation du Storyboard",
+        "points": "Mettre à jour les points et labels du Storyboard",
+        "set": "Définir les objectifs de sprint depuis le Storyboard et les priorités",
+        "resources": "Vérifier les ressources jusqu'à la prochaine planification",
+        "backlog": "Ajouter des cartes du backlog non assigné si nécessaire"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Santé des données",
+        "help": "Calculée depuis l'état des tâches, en direct et dans les snapshots.",
+        "clear": "Tout est clair",
+        "issues": "{{count}} à revoir",
+        "doneInSprint": "Terminé dans ce sprint",
+        "doneInWindow": "{{count}} terminées pendant la fenêtre du sprint"
+      },
+      "manual": {
+        "title": "Checklist de curation",
+        "help": "Vérifications générales qui nécessitent encore une personne."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Cartes terminées avec sous-tâches ouvertes",
+          "hint": "Fermer ou déplacer les sous-tâches restantes avant l'archivage."
+        },
+        "blocked": {
+          "label": "Cartes bloquées",
+          "hint": "Débloquer, découper ou déplacer vers le backlog."
+        },
+        "stale": {
+          "label": "Cartes sans mise à jour depuis 30 jours",
+          "hint": "Replanifier ou fermer les cartes qui n'avancent plus."
+        },
+        "backlog": {
+          "label": "Cartes en backlog",
+          "hint": "Traiter ou reporter le backlog avant la prochaine planification."
+        },
+        "overEightPoints": {
+          "label": "Cartes de plus de 8 points",
+          "hint": "Les découper en résultats tenant dans un sprint."
+        },
+        "outsideSprintTargets": {
+          "label": "Objectifs de sprint hors de ce sprint",
+          "hint": "Nettoyer les labels de sprint obsolètes du Storyboard."
+        },
+        "missingPriority": {
+          "label": "Cartes sans priorité",
+          "hint": "Lancer la priorisation du Storyboard."
+        },
+        "missingPoints": {
+          "label": "Cartes sans points",
+          "hint": "Définir les points et labels avant la planification."
+        }
+      }
+    },
+    "history": {
+      "title": "Historique des sprints",
+      "description": "Snapshots en lecture seule des sprints clôturés : burndown, chiffres clés, résultats, rétro et bien-être d'équipe.",
+      "button": "Historique",
+      "empty": "Aucun sprint clôturé pour le moment.",
+      "emptyHelp": "Clôturez un sprint pour capturer son burndown et sa rétrospective.",
+      "back": "Retour à l'historique",
+      "closedAt": "Clôturé le {{date}}",
+      "capturedAt": "Capturé le {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Reconstruit",
+      "velocity": "Vélocité",
+      "error": "Erreur",
+      "lastTheoretical": "Dernière théorique",
+      "workingDays": "Jours ouvrés",
+      "impedimentDays": "Jours d'impediment",
+      "capacity": "Matrice de capacité du sprint",
+      "practice": "Pratique",
+      "burndown": "Burndown à la clôture",
+      "scope": "Objectif de sprint et résultats",
+      "retro": "Rétrospective",
+      "curation": "Snapshot de curation",
+      "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
+      "who5None": "Aucun agrégat d'équipe enregistré.",
+      "who5Short": "WHO-5",
+      "readOnly": "Vue historique en lecture seule. La restauration d'un sprint clôturé n'est pas prise en charge.",
+      "noScope": "Aucun périmètre engagé.",
+      "emptyEntry": "Aucune entrée.",
+      "drivingMetrics": "Relevé des métriques de pilotage",
+      "drivingMetricsNotCaptured": "Aucun relevé de métriques de pilotage n'a été capturé pour ce sprint.",
+      "drivingMetricsNotCapturedShort": "Métriques de pilotage non capturées"
+    },
+    "driving": {
+      "speed": "Vitesse (high impact / EFT / semaine)",
+      "speedPrs": "Vitesse (PR totales)",
+      "speedShort": "Vitesse",
+      "speedGoal": "Objectif ≥ {{goal}}",
+      "speedHint": "{{count}} tâches à fort impact terminées",
+      "quality": "Qualité (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Objectif ≤ {{goal}}%",
+      "effectiveness": "Efficacité (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Objectif ≥ {{goal}}%",
+      "effectivenessHint": "Indice de qualité de vie d'équipe",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Objectif ≥ {{goal}}%",
+      "impactHint": "Temps sur les nouvelles capacités",
+      "who5": "WHO-5 moyen de l'équipe",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} réponses d'équipe",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Rapport des métriques de pilotage",
+      "description": "Mois en cours comparé au dernier rapport de métriques de pilotage enregistré.",
+      "button": "Rapport des métriques",
+      "current": "Mois en cours (live)",
+      "latest": "Dernier enregistré",
+      "live": "Live",
+      "previous": "Rapport précédent",
+      "noPrevious": "Aucun rapport de métriques de pilotage précédent.",
+      "noRecords": "Aucun rapport de métriques de pilotage enregistré.",
+      "noRecordsHelp": "Clôturez un sprint ou ajoutez un rapport passé pour commencer à comparer les mois.",
+      "recorded": "Rapports enregistrés",
+      "fromPage": "Rapport importé",
+      "fromApp": "Clôture P3Fo",
+      "personal": "Personnel",
+      "vsPrev": "vs préc. {{value}}",
+      "previousValue": "Précédent {{value}}",
+      "capturedAt": "Capturé le {{date}}",
+      "basisNote": "Les deltas comparent des rapports de même source ; le WHO-5 est toujours comparable.",
+      "addPast": "Ajouter un rapport passé",
+      "editPast": "Modifier le rapport passé",
+      "date": "Date du rapport",
+      "label": "Libellé",
+      "labelPlaceholder": "ex. novembre 2026",
+      "manualHint": "Saisissez les valeurs historiques.",
+      "save": "Enregistrer le rapport",
+      "saved": "Rapport de métriques de pilotage enregistré",
+      "saveError": "Impossible d'enregistrer le rapport",
+      "delete": "Supprimer le rapport",
+      "confirmDelete": "Supprimer ce rapport de métriques de pilotage ?",
+      "deleted": "Rapport de métriques de pilotage supprimé",
+      "deleteError": "Impossible de supprimer le rapport",
+      "invalid": "Saisissez une date et des nombres valides."
     }
   },
   "planner": {

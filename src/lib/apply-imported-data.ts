@@ -23,6 +23,7 @@ import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonom
 import { migrateOfflineVotes } from '@/lib/board-migrations';
 import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
+import type { ManualDrivingMetricsReport } from '@/lib/sprint-types';
 
 export { CURRENT_SCHEMA_VERSION };
 
@@ -65,6 +66,7 @@ export interface ImportedUserSettings {
   preferredWorkingDays?: number[];
   trigram?: string;
   nonActionPeriodHours?: number;
+  drivingMetricsReports?: ManualDrivingMetricsReport[];
   archived?: boolean;
   hasSeenProductTour?: boolean;
   productTourVersion?: number;
@@ -208,6 +210,13 @@ export async function applyImportedData(
         preferredWorkingDays: settings.preferredWorkingDays,
         trigram: settings.trigram,
         nonActionPeriodHours: settings.nonActionPeriodHours,
+        // Carry manually entered driving-metrics reports when the backup has
+        // them, so a restore into an empty workspace does not silently drop the
+        // field (it is omitted from a pre-feature backup and must not wipe an
+        // existing user's reports).
+        ...(settings.drivingMetricsReports !== undefined
+          ? { drivingMetricsReports: settings.drivingMetricsReports }
+          : {}),
         // Only carry the archive state when the backup actually has it, so a
         // pre-archive backup does not reactivate or archive existing users.
         ...(settings.archived !== undefined ? { archived: settings.archived } : {}),

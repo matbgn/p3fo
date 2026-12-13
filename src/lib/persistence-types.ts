@@ -8,7 +8,7 @@ import { PomodoroConfig, FocusModeConfig, PomodoroSession } from './pomodoro-typ
 import { TravelerConfig } from './traveler-types.js';
 import type { PokerConfig } from './poker.js';
 import type { BudgetConfig } from './budget.js';
-import type { SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
+import type { ManualDrivingMetricsReport, SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
 import type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 import type { QliAggregate } from './qol-scoring.js';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics.js';
@@ -198,6 +198,7 @@ export interface UserSettingsEntity {
   focusModeConfig?: FocusModeConfig;
   travelerConfig?: TravelerConfig;
   nonActionPeriodHours?: number;
+  drivingMetricsReports?: ManualDrivingMetricsReport[];
   /** Archived users keep their data but are hidden from active user lists. */
   archived?: boolean;
   /** Whether the user has completed or skipped the product tour. */

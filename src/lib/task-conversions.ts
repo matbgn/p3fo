@@ -10,6 +10,7 @@
 
 import type { Task, TriageStatus, Category } from '@/hooks/useTasks';
 import type { TaskEntity } from './persistence-types';
+import { resolveEntityCompletedAt } from './metrics';
 import { parseStoredRecurrence, resolveSeriesAnchorDate } from './recurrence/engine';
 import { isTaskColor } from './planner/colors';
 import { normalizeDueTimestamp, resolveTaskDueFields } from './planner/dates';
@@ -53,11 +54,7 @@ export const convertEntitiesToTasks = (entities: TaskEntity[]): Task[] => {
             terminationDate: entity.terminationDate ? new Date(entity.terminationDate).getTime() : undefined,
             dueDate,
             dueTime,
-            completedAt: entity.completedAt
-                ? new Date(entity.completedAt).getTime()
-                : entity.triageStatus === 'Done' && entity.terminationDate
-                    ? new Date(entity.terminationDate).getTime()
-                    : undefined,
+            completedAt: resolveEntityCompletedAt(entity),
             comment: entity.comment || undefined,
             durationInMinutes: entity.durationInMinutes || undefined,
             priority: entity.priority || 0,

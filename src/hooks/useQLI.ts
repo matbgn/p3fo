@@ -1,6 +1,6 @@
 import * as React from "react";
 import { usePersistence } from "@/hooks/usePersistence";
-import { computeQliAggregate } from "@/lib/qol-scoring";
+import { resolveQliAggregate } from "@/lib/qol-scoring";
 
 // Type for the QLI data
 export type QLIData = {
@@ -26,10 +26,9 @@ export function useQLI() {
         // Prefer the server-computed aggregate: the metrics card only needs the
         // score, and raw per-user wellbeing answers must not be fetched just to
         // render it. Adapters that do not implement the aggregate (older mocks)
-        // fall back to computing it locally from their own responses.
-        const aggregate = persistence.getQolSurveyAggregate
-          ? await persistence.getQolSurveyAggregate()
-          : computeQliAggregate(await persistence.getAllQolSurveyResponses());
+        // fall back to computing it locally. This single rule keeps the card and
+        // every sprint-close path in sync.
+        const aggregate = await resolveQliAggregate(persistence);
 
         if (!aggregate) {
           // No responses yet, return null data without error

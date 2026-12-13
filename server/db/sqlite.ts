@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserWorkloadRow } from './index.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
+import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
 import type {
@@ -125,6 +126,7 @@ interface UserSettingsDbRow {
   oidcIssuer: string | null;
   email: string | null;
   emailVerified: number | null;
+  drivingMetricsReports: string | null;
 }
 
 interface AppSettingsDbRow {
@@ -487,7 +489,8 @@ class SqliteClient implements DbClient {
         "trigram" TEXT,
         "archived" BOOLEAN DEFAULT 0,
         "hasSeenProductTour" BOOLEAN DEFAULT 0,
-        "productTourVersion" INTEGER DEFAULT 0
+        "productTourVersion" INTEGER DEFAULT 0,
+        "drivingMetricsReports" TEXT
       )
     `);
 
@@ -660,7 +663,8 @@ class SqliteClient implements DbClient {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
           "scopeCircleId" TEXT PRIMARY KEY,
-          "data" TEXT NOT NULL
+          "data" TEXT NOT NULL,
+          "serverArtifacts" TEXT
         )
         `);
 
@@ -1004,6 +1008,10 @@ class SqliteClient implements DbClient {
     addColumn('userSettings', 'archived', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT 0');
     addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
+    addColumn('userSettings', 'drivingMetricsReports', 'TEXT');
+    // Server-owned sprint artifacts mirrored outside the client-writable
+    // document so a pre-fix replica cannot erase them during a rolling deploy.
+    addColumn('sprintStateScoped', 'serverArtifacts', 'TEXT');
     addColumn('userSettings', 'oidcSub', 'TEXT');
     addColumn('userSettings', 'oidcIssuer', 'TEXT');
     addColumn('userSettings', 'email', 'TEXT');
@@ -1799,6 +1807,7 @@ class SqliteClient implements DbClient {
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      drivingMetricsReports: row.drivingMetricsReports ? JSON.parse(row.drivingMetricsReports) : [],
       archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
@@ -1832,6 +1841,7 @@ class SqliteClient implements DbClient {
       focusModeConfig: updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       travelerConfig: updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
       nonActionPeriodHours: updated.nonActionPeriodHours ?? null,
+      drivingMetricsReports: updated.drivingMetricsReports ? JSON.stringify(updated.drivingMetricsReports) : null,
       archived: updated.archived ? 1 : 0,
       hasSeenProductTour: updated.hasSeenProductTour ? 1 : 0,
       productTourVersion: updated.productTourVersion ?? 0,
@@ -1842,8 +1852,8 @@ class SqliteClient implements DbClient {
     };
 
     this.db.prepare(`
-      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion", "oidcSub", "oidcIssuer", "email", "emailVerified")
-      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @archived, @hasSeenProductTour, @productTourVersion, @oidcSub, @oidcIssuer, @email, @emailVerified)
+      INSERT INTO "userSettings"("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "drivingMetricsReports", "archived", "hasSeenProductTour", "productTourVersion", "oidcSub", "oidcIssuer", "email", "emailVerified")
+      VALUES(@userId, @username, @logo, @hasCompletedOnboarding, @workload, @splitTime, @monthlyBalances, @timezone, @cardCompactness, @weekStartDay, @defaultPlanView, @plannerDefault, @preferredWorkingDays, @trigram, @pomodoroConfig, @focusModeConfig, @travelerConfig, @nonActionPeriodHours, @drivingMetricsReports, @archived, @hasSeenProductTour, @productTourVersion, @oidcSub, @oidcIssuer, @email, @emailVerified)
       ON CONFLICT("userId") DO UPDATE SET
       "username" = excluded."username",
         "logo" = excluded."logo",
@@ -1862,6 +1872,7 @@ class SqliteClient implements DbClient {
         "focusModeConfig" = excluded."focusModeConfig",
         "travelerConfig" = excluded."travelerConfig",
         "nonActionPeriodHours" = excluded."nonActionPeriodHours",
+        "drivingMetricsReports" = excluded."drivingMetricsReports",
         "archived" = excluded."archived",
         "hasSeenProductTour" = excluded."hasSeenProductTour",
         "productTourVersion" = excluded."productTourVersion",
@@ -1889,6 +1900,7 @@ class SqliteClient implements DbClient {
       focusModeConfig: row.focusModeConfig ? JSON.parse(row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? JSON.parse(row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      drivingMetricsReports: row.drivingMetricsReports ? JSON.parse(row.drivingMetricsReports) : [],
       archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,
@@ -1896,6 +1908,17 @@ class SqliteClient implements DbClient {
       oidcIssuer: row.oidcIssuer ?? null,
       email: row.email ?? null,
       emailVerified: Boolean(row.emailVerified),
+    }));
+  }
+
+  async listUserWorkloads(): Promise<UserWorkloadRow[]> {
+    const rows = this.db
+      .prepare('SELECT "userId", "workload", "archived" FROM "userSettings"')
+      .all() as { userId: string; workload: number | null; archived: number | null }[];
+    return rows.map((row) => ({
+      userId: row.userId,
+      workload: row.workload ?? undefined,
+      archived: Boolean(row.archived),
     }));
   }
 
@@ -2380,24 +2403,71 @@ class SqliteClient implements DbClient {
   }
 
   // Sprint ceremony
+  /**
+   * Synchronous per-scope document read plus artifact projection. Shared by the
+   * async getter and the update transaction, which must stay await-free so the
+   * BEGIN IMMEDIATE ... COMMIT section cannot interleave with another handler.
+   */
+  private readSprintState(scopeCircleId: string): SprintStateEntity | null {
+    const row = this.db
+      .prepare('SELECT data, serverArtifacts FROM "sprintStateScoped" WHERE "scopeCircleId" = ?')
+      .get(scopeCircleId) as { data?: string; serverArtifacts?: string | null } | undefined;
+    if (!row?.data) return null;
+    return applyStoredSprintArtifacts(
+      { ...JSON.parse(row.data), scopeCircleId },
+      parseSprintArtifacts(row.serverArtifacts),
+    );
+  }
+
   async getSprintState(scopeCircleId = 'root'): Promise<SprintStateEntity | null> {
-    const row = this.db.prepare('SELECT data FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
-    return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
+    return this.readSprintState(scopeCircleId);
   }
 
   async getAllSprintStates(): Promise<SprintStateEntity[]> {
-    const rows = this.db.prepare('SELECT scopeCircleId, data FROM "sprintStateScoped"').all() as { scopeCircleId: string; data?: string }[];
+    const rows = this.db
+      .prepare('SELECT scopeCircleId, data, serverArtifacts FROM "sprintStateScoped"')
+      .all() as { scopeCircleId: string; data?: string; serverArtifacts?: string | null }[];
     return rows
       .filter((row) => row.data)
-      .map((row) => ({ ...JSON.parse(row.data as string), scopeCircleId: row.scopeCircleId }));
+      .map((row) =>
+        applyStoredSprintArtifacts(
+          { ...JSON.parse(row.data as string), scopeCircleId: row.scopeCircleId },
+          parseSprintArtifacts(row.serverArtifacts),
+        ),
+      );
   }
 
-  async updateSprintState(state: SprintStateEntity, scopeCircleId = 'root'): Promise<void> {
-    this.db.prepare(`
-      INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
-      VALUES(@scopeCircleId, @data)
-      ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
-        `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
+  async updateSprintState(
+    state: SprintStateEntity,
+    scopeCircleId = 'root',
+    options: { mergeServerArtifacts?: boolean } = {},
+  ): Promise<void> {
+    // IMMEDIATE takes the write lock before the read so the artifact merge and
+    // the upsert cannot interleave with another process sharing this file. The
+    // stored document is read inside the transaction (never from a caller
+    // snapshot taken before the lock) so a concurrent close is always merged.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let next = state;
+      if (options.mergeServerArtifacts !== false) {
+        next = mergeServerOwnedSprintArtifacts(state, this.readSprintState(scopeCircleId));
+      }
+      this.db.prepare(`
+      INSERT INTO "sprintStateScoped"("scopeCircleId", "data", "serverArtifacts")
+      VALUES(@scopeCircleId, @data, @serverArtifacts)
+      ON CONFLICT("scopeCircleId") DO UPDATE SET
+        "data" = excluded."data",
+        "serverArtifacts" = excluded."serverArtifacts"
+        `).run({
+          scopeCircleId,
+          data: JSON.stringify({ ...next, scopeCircleId }),
+          serverArtifacts: JSON.stringify(collectSprintArtifacts(next)),
+        });
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   async compareAndUpdateSprintState(
@@ -2419,10 +2489,16 @@ class SqliteClient implements DbClient {
       }
 
       this.db.prepare(`
-        INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
-        VALUES(@scopeCircleId, @data)
-        ON CONFLICT("scopeCircleId") DO UPDATE SET "data" = excluded."data"
-          `).run({ scopeCircleId, data: JSON.stringify({ ...state, scopeCircleId }) });
+        INSERT INTO "sprintStateScoped"("scopeCircleId", "data", "serverArtifacts")
+        VALUES(@scopeCircleId, @data, @serverArtifacts)
+        ON CONFLICT("scopeCircleId") DO UPDATE SET
+          "data" = excluded."data",
+          "serverArtifacts" = excluded."serverArtifacts"
+          `).run({
+            scopeCircleId,
+            data: JSON.stringify({ ...state, scopeCircleId }),
+            serverArtifacts: JSON.stringify(collectSprintArtifacts(state)),
+          });
       this.db.exec('COMMIT');
       return true;
     } catch (error) {

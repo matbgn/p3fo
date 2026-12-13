@@ -1,5 +1,7 @@
 import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate } from './persistence-types';
 import { computeQliAggregate } from './qol-scoring';
+import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from './driving-metrics';
+import { toMetricTasks } from './metrics';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles } from './access/defaults';
 import {
   BoardSnapshotNotFoundError,
@@ -10,7 +12,7 @@ import {
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from './board-snapshots';
-import type { SprintStateEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
+import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
 import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from './individual-metrics';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
@@ -21,6 +23,7 @@ import {
   createEmptySprintState,
   isTerminalTask,
   previousClosedTargetPoints,
+  scopeSprintTargetUpdates,
   startSprint as startSprintEntity,
 } from './sprint-types';
 import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-types';
@@ -1074,7 +1077,8 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     if (!sprint) throw new Error('Sprint not found');
     if (sprint.status !== 'active') throw new Error('Only an active sprint can be closed');
 
-    const tasks = buildSprintTasks((await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId)));
+    const entities = (await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId));
+    const tasks = buildSprintTasks(entities);
     const closed = applyClose(
       sprint,
       tasks,
@@ -1084,21 +1088,37 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       new Date().toISOString(),
       timeZone,
     );
+    // Analytics capture must never abort the close itself; on failure the
+    // sprint still closes, just without a driving-metrics record.
+    let closedWithMetrics: SprintEntity = closed;
+    try {
+      const { appSettings, users, qli } = await resolveClientCloseAnalytics(this);
+      const who5 = await this.getSprintWellbeing(sprint.id, '');
+      closedWithMetrics = {
+        ...closed,
+        drivingMetrics: captureSprintDrivingMetrics({
+          tasks: toMetricTasks(entities),
+          users,
+          settings: appSettings,
+          effectiveness: qli?.score ?? null,
+          ...who5CaptureFields(who5.aggregate),
+          capturedAt: closed.updatedAt,
+        }),
+      };
+    } catch (error) {
+      console.error('Error capturing sprint driving metrics:', error);
+    }
     const next: SprintStateEntity = {
       ...state,
       sprints: state.sprints.map((candidate) =>
-        candidate.id === sprint.id ? closed : candidate,
+        candidate.id === sprint.id ? closedWithMetrics : candidate,
       ),
       activeSprintId: state.activeSprintId === sprint.id ? null : state.activeSprintId,
       updatedAt: new Date().toISOString(),
     };
     const taskById = new Map(tasks.map((task) => [task.id, task]));
     await this.bulkUpdateSprintTargets(
-      closed.scope
-        .map((item) => ({
-          id: item.taskId,
-          sprintTarget: item.outcome === 'carried',
-        }))
+      scopeSprintTargetUpdates(closedWithMetrics.scope)
         .filter(
           (update) => Boolean(taskById.get(update.id)?.sprintTarget) !== update.sprintTarget,
         ),

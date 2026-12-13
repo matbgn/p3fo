@@ -1,8 +1,9 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserWorkloadRow } from './index.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
+import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
 import type {
@@ -103,6 +104,7 @@ interface UserSettingsDbRow {
   focusModeConfig: Record<string, unknown> | null;
   travelerConfig: Record<string, unknown> | null;
   nonActionPeriodHours: number | null;
+  drivingMetricsReports: unknown;
   archived: boolean | null;
   hasSeenProductTour: boolean | null;
   productTourVersion: number | null;
@@ -443,6 +445,7 @@ class PostgresClient implements DbClient {
          "archived" BOOLEAN DEFAULT false,
          "hasSeenProductTour" BOOLEAN DEFAULT false,
          "productTourVersion" INTEGER DEFAULT 0,
+         "drivingMetricsReports" JSONB,
          "oidcSub" TEXT,
          "oidcIssuer" TEXT,
          "email" TEXT,
@@ -625,7 +628,8 @@ class PostgresClient implements DbClient {
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
         "scopeCircleId" TEXT PRIMARY KEY,
-        "data" JSONB NOT NULL
+        "data" JSONB NOT NULL,
+        "serverArtifacts" JSONB
       )
     `);
 
@@ -1060,6 +1064,10 @@ class PostgresClient implements DbClient {
     await addColumn('userSettings', 'archived', 'BOOLEAN DEFAULT false');
     await addColumn('userSettings', 'hasSeenProductTour', 'BOOLEAN DEFAULT false');
     await addColumn('userSettings', 'productTourVersion', 'INTEGER DEFAULT 0');
+    await addColumn('userSettings', 'drivingMetricsReports', 'JSONB');
+    // Server-owned sprint artifacts mirrored outside the client-writable
+    // document so a pre-fix replica cannot erase them during a rolling deploy.
+    await addColumn('sprintStateScoped', 'serverArtifacts', 'JSONB');
 
     // AppSettings columns
     await runMigration('appSettings', 'split_time', 'splitTime');
@@ -1756,8 +1764,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     const updated = { ...current, ...data, userId };
 
     await this.pool.query(`
-      INSERT INTO "userSettings" ("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "archived", "hasSeenProductTour", "productTourVersion", "oidcSub", "oidcIssuer", "email", "emailVerified")
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+      INSERT INTO "userSettings" ("userId", "username", "logo", "hasCompletedOnboarding", "workload", "splitTime", "monthlyBalances", "timezone", "cardCompactness", "weekStartDay", "defaultPlanView", "plannerDefault", "preferredWorkingDays", "trigram", "pomodoroConfig", "focusModeConfig", "travelerConfig", "nonActionPeriodHours", "drivingMetricsReports", "archived", "hasSeenProductTour", "productTourVersion", "oidcSub", "oidcIssuer", "email", "emailVerified")
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
       ON CONFLICT ("userId") DO UPDATE SET
         "username" = EXCLUDED."username",
         "logo" = EXCLUDED."logo",
@@ -1776,6 +1784,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         "focusModeConfig" = EXCLUDED."focusModeConfig",
         "travelerConfig" = EXCLUDED."travelerConfig",
         "nonActionPeriodHours" = EXCLUDED."nonActionPeriodHours",
+        "drivingMetricsReports" = EXCLUDED."drivingMetricsReports",
         "archived" = EXCLUDED."archived",
         "hasSeenProductTour" = EXCLUDED."hasSeenProductTour",
         "productTourVersion" = EXCLUDED."productTourVersion",
@@ -1802,6 +1811,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       updated.focusModeConfig ? JSON.stringify(updated.focusModeConfig) : null,
       updated.travelerConfig ? JSON.stringify(updated.travelerConfig) : null,
       updated.nonActionPeriodHours ?? null,
+      updated.drivingMetricsReports ? JSON.stringify(updated.drivingMetricsReports) : null,
       updated.archived ?? false,
       updated.hasSeenProductTour ?? false,
       updated.productTourVersion ?? 0,
@@ -1817,6 +1827,15 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
   async listUsers(): Promise<UserSettingsEntity[]> {
     const result = await this.pool.query('SELECT * FROM "userSettings"');
     return result.rows.map(row => this.mapUserSettingsDbRowToEntity(row));
+  }
+
+  async listUserWorkloads(): Promise<UserWorkloadRow[]> {
+    const result = await this.pool.query('SELECT "userId", "workload", "archived" FROM "userSettings"');
+    return result.rows.map(row => ({
+      userId: row.userId as string,
+      workload: (row.workload as number | null) ?? undefined,
+      archived: Boolean(row.archived),
+    }));
   }
 
   async migrateUser(oldUserId: string, newUserId: string): Promise<void> {
@@ -2363,26 +2382,94 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
   // Sprint ceremony
   async getSprintState(scopeCircleId = 'root'): Promise<SprintStateEntity | null> {
-    const result = await this.pool.query('SELECT "data" FROM "sprintStateScoped" WHERE "scopeCircleId" = $1', [scopeCircleId]);
+    const result = await this.pool.query(
+      'SELECT "data", "serverArtifacts" FROM "sprintStateScoped" WHERE "scopeCircleId" = $1',
+      [scopeCircleId],
+    );
     if (result.rows.length > 0 && result.rows[0].data) {
-      return { ...result.rows[0].data, scopeCircleId };
+      return applyStoredSprintArtifacts(
+        { ...result.rows[0].data, scopeCircleId },
+        parseSprintArtifacts(result.rows[0].serverArtifacts),
+      );
     }
     return null;
   }
 
   async getAllSprintStates(): Promise<SprintStateEntity[]> {
-    const result = await this.pool.query('SELECT "scopeCircleId", "data" FROM "sprintStateScoped"');
+    const result = await this.pool.query(
+      'SELECT "scopeCircleId", "data", "serverArtifacts" FROM "sprintStateScoped"',
+    );
     return result.rows
       .filter((row) => row.data)
-      .map((row) => ({ ...row.data, scopeCircleId: row.scopeCircleId as string }));
+      .map((row) =>
+        applyStoredSprintArtifacts(
+          { ...row.data, scopeCircleId: row.scopeCircleId as string },
+          parseSprintArtifacts(row.serverArtifacts),
+        ),
+      );
   }
 
-  async updateSprintState(state: SprintStateEntity, scopeCircleId = 'root'): Promise<void> {
-    await this.pool.query(`
-        INSERT INTO "sprintStateScoped" ("scopeCircleId", "data")
-        VALUES ($1, $2)
-        ON CONFLICT ("scopeCircleId") DO UPDATE SET "data" = EXCLUDED."data"
-      `, [scopeCircleId, JSON.stringify({ ...state, scopeCircleId })]);
+  async updateSprintState(
+    state: SprintStateEntity,
+    scopeCircleId = 'root',
+    options: { mergeServerArtifacts?: boolean } = {},
+  ): Promise<void> {
+    if (options.mergeServerArtifacts === false) {
+      // Deliberate full-state import: overwrite verbatim, no artifact merge.
+      await this.pool.query(`
+        INSERT INTO "sprintStateScoped" ("scopeCircleId", "data", "serverArtifacts")
+        VALUES ($1, $2, $3)
+        ON CONFLICT ("scopeCircleId") DO UPDATE SET
+          "data" = EXCLUDED."data",
+          "serverArtifacts" = EXCLUDED."serverArtifacts"
+      `, [
+        scopeCircleId,
+        JSON.stringify({ ...state, scopeCircleId }),
+        JSON.stringify(collectSprintArtifacts(state)),
+      ]);
+      return;
+    }
+
+    // The artifact read, merge and upsert must be atomic. A separate read
+    // followed by the upsert (the old shape) let a concurrent close on another
+    // replica commit between the two, after which this write overwrote the
+    // closed sprint and erased its server-owned drivingMetrics/snapshot. Lock
+    // the row `FOR UPDATE` inside the same transaction so the merge always sees
+    // the latest committed close and the upsert cannot interleave with another
+    // writer. This mirrors SQLite's `BEGIN IMMEDIATE` read-merge-write.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const locked = await client.query(
+        'SELECT "data", "serverArtifacts" FROM "sprintStateScoped" WHERE "scopeCircleId" = $1 FOR UPDATE',
+        [scopeCircleId],
+      );
+      const stored =
+        locked.rows.length > 0 && locked.rows[0].data
+          ? applyStoredSprintArtifacts(
+              { ...locked.rows[0].data, scopeCircleId },
+              parseSprintArtifacts(locked.rows[0].serverArtifacts),
+            )
+          : null;
+      const next = mergeServerOwnedSprintArtifacts(state, stored);
+      await client.query(`
+        INSERT INTO "sprintStateScoped" ("scopeCircleId", "data", "serverArtifacts")
+        VALUES ($1, $2, $3)
+        ON CONFLICT ("scopeCircleId") DO UPDATE SET
+          "data" = EXCLUDED."data",
+          "serverArtifacts" = EXCLUDED."serverArtifacts"
+      `, [
+        scopeCircleId,
+        JSON.stringify({ ...next, scopeCircleId }),
+        JSON.stringify(collectSprintArtifacts(next)),
+      ]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async compareAndUpdateSprintState(
@@ -2390,22 +2477,25 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     expectedUpdatedAt: string | null,
     scopeCircleId = 'root',
   ): Promise<boolean> {
+    const artifacts = JSON.stringify(collectSprintArtifacts(state));
     if (expectedUpdatedAt === null) {
       const result = await this.pool.query(
-        `INSERT INTO "sprintStateScoped" ("scopeCircleId", "data")
-         VALUES ($1, $2)
-         ON CONFLICT ("scopeCircleId") DO UPDATE SET "data" = EXCLUDED."data"
+        `INSERT INTO "sprintStateScoped" ("scopeCircleId", "data", "serverArtifacts")
+         VALUES ($1, $2, $3)
+         ON CONFLICT ("scopeCircleId") DO UPDATE SET
+           "data" = EXCLUDED."data",
+           "serverArtifacts" = EXCLUDED."serverArtifacts"
          WHERE ("sprintStateScoped"."data"->>'updatedAt') IS NULL`,
-        [scopeCircleId, JSON.stringify({ ...state, scopeCircleId })],
+        [scopeCircleId, JSON.stringify({ ...state, scopeCircleId }), artifacts],
       );
       return (result.rowCount ?? 0) > 0;
     }
 
     const result = await this.pool.query(
       `UPDATE "sprintStateScoped"
-       SET "data" = $2
-       WHERE "scopeCircleId" = $1 AND ("data"->>'updatedAt') = $3`,
-      [scopeCircleId, JSON.stringify({ ...state, scopeCircleId }), expectedUpdatedAt],
+       SET "data" = $2, "serverArtifacts" = $3
+       WHERE "scopeCircleId" = $1 AND ("data"->>'updatedAt') = $4`,
+      [scopeCircleId, JSON.stringify({ ...state, scopeCircleId }), artifacts, expectedUpdatedAt],
     );
     return (result.rowCount ?? 0) > 0;
   }
@@ -4479,6 +4569,11 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       focusModeConfig: row.focusModeConfig ? (typeof row.focusModeConfig === 'string' ? JSON.parse(row.focusModeConfig) : row.focusModeConfig) : undefined,
       travelerConfig: row.travelerConfig ? (typeof row.travelerConfig === 'string' ? JSON.parse(row.travelerConfig) : row.travelerConfig) : undefined,
       nonActionPeriodHours: row.nonActionPeriodHours ?? undefined,
+      drivingMetricsReports: row.drivingMetricsReports
+        ? (typeof row.drivingMetricsReports === 'string'
+            ? JSON.parse(row.drivingMetricsReports)
+            : row.drivingMetricsReports)
+        : [],
       archived: Boolean(row.archived),
       hasSeenProductTour: Boolean(row.hasSeenProductTour),
       productTourVersion: row.productTourVersion ?? 0,

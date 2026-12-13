@@ -5,6 +5,9 @@ import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyTemporalMirror } from '../../mcp-server/src/task-temporal.js';
 
+/** Minimal user row needed by sprint analytics (see `listUserWorkloads`). */
+export type UserWorkloadRow = Pick<UserSettingsEntity, 'userId' | 'workload' | 'archived'>;
+
 /**
  * How far back a restart warms the blind-poker scrub for votes that are no
  * longer open. Open rounds are always warmed because they can still receive
@@ -211,6 +214,12 @@ export interface DbClient {
   getUserSettings(userId: string): Promise<UserSettingsEntity | null>;
   updateUserSettings(userId: string, data: Partial<UserSettingsEntity>): Promise<UserSettingsEntity>;
   listUsers(): Promise<UserSettingsEntity[]>;
+  /**
+   * Narrow workload projection for sprint analytics. `listUsers` selects every
+   * column (including the base64 `logo` blob and unbounded JSON), which the
+   * sprint close only needs `userId`/`workload`/`archived` from.
+   */
+  listUserWorkloads(): Promise<UserWorkloadRow[]>;
   migrateUser(oldUserId: string, newUserId: string): Promise<void>;
   deleteUser(userId: string): Promise<void>;
   clearAllUsers?(): Promise<void>; // Optional for now to avoid breaking changes immediately, but we will implement it
@@ -253,7 +262,19 @@ export interface DbClient {
   getSprintState(scopeCircleId?: string): Promise<SprintStateEntity | null>;
   /** Load every scope's sprint state in one query (auto-close sweep). */
   getAllSprintStates(): Promise<SprintStateEntity[]>;
-  updateSprintState(state: SprintStateEntity, scopeCircleId?: string): Promise<void>;
+  /**
+   * Persist the sprint document. By default the server-owned `drivingMetrics`
+   * and `snapshot` artifacts are merged from the stored document so a client
+   * write cannot erase or forge them; pass `mergeServerArtifacts: false` only
+   * for a deliberate full-state import. The stored read happens inside the same
+   * atomic section as the write (Postgres row lock / SQLite `BEGIN IMMEDIATE`),
+   * so a concurrent close on another replica is never overwritten.
+   */
+  updateSprintState(
+    state: SprintStateEntity,
+    scopeCircleId?: string,
+    options?: { mergeServerArtifacts?: boolean },
+  ): Promise<void>;
   /**
    * Write only when the persisted `updatedAt` still matches the expected value
    * (`null` means "no stored updatedAt yet"). Returns false when another writer

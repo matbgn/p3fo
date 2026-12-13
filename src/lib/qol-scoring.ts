@@ -8,10 +8,9 @@
  * an aggregate to `metrics:read` holders while raw answers stay restricted.
  *
  * Free of React and DOM dependencies on purpose: this module is bundled into
- * the server build. Unlike the WHO-5 wellbeing aggregate (which keeps its
- * small-sample suppression in `sprint-types`), the QLI keeps the historical
- * dashboard behavior and reports a score even when a single respondent has
- * answered, because the dashboard compares the team index against a goal.
+ * the server build. Like the WHO-5 wellbeing aggregate, the QLI reports a score
+ * even when a single respondent has answered, because the dashboard compares
+ * the team index against a goal.
  */
 
 /** A single user's stored survey answers (question -> answer string). */
@@ -32,8 +31,7 @@ const INVALID = new Set(['noAnswer', 'No answer']);
 /**
  * Aggregate survey answers into the QLI. Returns `null` only when there are no
  * responses or no valid answers. The QLI deliberately aggregates even a single
- * respondent, matching the pre-RBAC dashboard; the WHO-5 wellbeing aggregate
- * keeps its separate small-sample suppression.
+ * respondent, matching the pre-RBAC dashboard and the WHO-5 aggregate.
  */
 export function computeQliAggregate(
   responses: Record<string, QolAnswers>,
@@ -62,4 +60,27 @@ export function computeQliAggregate(
     rawScore,
     score: Math.round(rawScore),
   };
+}
+
+/** Shape shared by the client persistence adapter and the server DB client. */
+export interface QliAggregateSource {
+  /**
+   * Optional server-computed aggregate. Adapters that only expose raw
+   * responses (older mocks, the server DB client) fall back to computing it.
+   */
+  getQolSurveyAggregate?(): Promise<QliAggregate | null>;
+  getAllQolSurveyResponses?(): Promise<Record<string, QolAnswers>>;
+}
+
+/**
+ * Resolve the QLI aggregate with the documented fallback. Every sprint-close
+ * path and the metrics card use this one rule so a recorded effectiveness can
+ * never depend on which code path happened to close the sprint.
+ */
+export async function resolveQliAggregate(
+  source: QliAggregateSource,
+): Promise<QliAggregate | null> {
+  if (source.getQolSurveyAggregate) return source.getQolSurveyAggregate();
+  if (!source.getAllQolSurveyResponses) return null;
+  return computeQliAggregate(await source.getAllQolSurveyResponses());
 }

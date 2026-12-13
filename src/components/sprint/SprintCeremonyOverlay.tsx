@@ -1,35 +1,38 @@
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, Check, Maximize2, Plus, Target, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, Check, History, Plus, Target, Trash2, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useSprints, toSprintTask } from '@/hooks/useSprints';
+import { SprintCurationPanel } from './SprintCurationPanel';
+import { BurndownChart } from './BurndownChart';
+import { SprintHistoryDialog } from './SprintHistoryDialog';
+import { SprintDrivingMetricsReportDialog } from './SprintDrivingMetricsReportDialog';
 import { usePersistence } from '@/hooks/usePersistence';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { useUsersContext } from '@/context/UsersContext';
+import { isScopeInActiveScope } from '@/lib/scope-state';
+import { captureSprintDrivingMetrics, who5CaptureFields } from '@/lib/driving-metrics';
+import { resolveQliAggregate } from '@/lib/qol-scoring';
 import type { SprintWellbeingStatus } from '@/lib/persistence-types';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { useSettingsContext } from '@/context/SettingsContext';
 import { AutoClosePanel } from './AutoClosePanel';
 import { sortTasks } from '@/utils/taskSorting';
-import { computeBurndownProjection } from '@/utils/burndownProjection';
 import {
-  SPRINT_CHECKLIST,
+  SPRINT_RETRO_FIELDS,
+  buildSprintCurationReport,
   reconcileChecklist,
   WHO5_OPTIONS,
   WHO5_QUESTIONS,
   SprintEntity,
   SprintImpediment,
   SprintOutcome,
+  SprintWellbeingAggregate,
   addDaysToDateOnly,
   buildBurndown,
   computeCapacity,
@@ -43,23 +46,6 @@ import {
 } from '@/lib/sprint-types';
 
 const STEPS = ['open', 'review', 'close', 'retro'] as const;
-
-function useElementWidth<T extends HTMLElement>() {
-  const ref = React.useRef<T | null>(null);
-  const [width, setWidth] = React.useState(0);
-
-  React.useLayoutEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const update = () => setWidth(element.getBoundingClientRect().width);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  return [ref, width] as const;
-}
 
 interface SprintCeremonyOverlayProps {
   initialStep?: number;
@@ -93,181 +79,30 @@ function KpiCard({
 function Burndown({
   sprint,
   tasks,
-  expanded = false,
-  showHeader = true,
 }: {
   sprint: SprintEntity;
   tasks: ReturnType<typeof toSprintTask>[];
-  expanded?: boolean;
-  showHeader?: boolean;
 }) {
-  const { t } = useTranslation();
   const { settings } = useSettingsContext();
-  const [chartRef, chartWidth] = useElementWidth<HTMLDivElement>();
-  const [open, setOpen] = React.useState(false);
   const timeZone = settings.timezone ?? 'Europe/Zurich';
   const points = React.useMemo(
     () => buildBurndown(sprint, tasks, timeZone),
     [sprint, tasks, timeZone],
   );
-  if (points.length === 0) return null;
-  const width = Math.max(chartWidth || 600, 260);
-  const height = expanded
-    ? Math.max(260, Math.min(440, Math.round(width * 0.62)))
-    : Math.max(200, Math.min(360, Math.round(width * 0.55)));
-  const labelSize = expanded ? (width > 480 ? 14 : 13) : width > 700 ? 14 : width > 480 ? 12 : 11;
-  const chartRight = width - 70;
-  const chartTop = labelSize + 8;
-  const chartBottom = height - 35;
-  const max = Math.max(sprint.capacity.targetPoints, 1);
-  const x = (index: number) => 44 + (index / Math.max(1, points.length - 1)) * (chartRight - 44);
-  const y = (value: number) => chartTop + (1 - value / max) * (chartBottom - chartTop);
-  const polyline = points.map((point, index) => `${x(index)},${y(point.remaining)}`).join(' ');
-  const ideal = points.map((point, index) => `${x(index)},${y(point.ideal)}`).join(' ');
-
-  // Projection from the current actual point to the end of the sprint, at the
-  // observed burn rate since the start. This is intentionally not a regression
-  // or a mean: it answers "if we keep this pace, where do we land?".
-  const projectionData = computeBurndownProjection(points, sprint, max);
-  const projection = projectionData
-    ? {
-        line: projectionData.values
-          .map((value, offset) => `${x(projectionData.startIndex + offset)},${y(value)}`)
-          .join(' '),
-        endValue: projectionData.endValue,
-      }
-    : null;
-
-  const projectionLabel = projection ? `≈ ${Math.round(projection.endValue)} pts` : '';
-  const projectionLabelY = projection
-    ? Math.min(height - 30, Math.max(18, y(projection.endValue) - 10))
-    : 0;
-  const projectionLabelWidth = projectionLabel.length * labelSize * 0.54 + 12;
-  const projectionLabelX = width - 12 - projectionLabelWidth;
-
-  const panel = (
-    <div className="min-w-0 rounded-lg bg-muted/40 p-3">
-      {showHeader && (
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
-          <span className="font-medium">{t('sprint.burndown.title', 'Impact burndown')}</span>
-          <div className="flex items-center gap-1">
-            <span className="text-[11px] text-muted-foreground sm:text-xs">
-              {sprint.startDate} → {sprint.endDate}
-            </span>
-            {!expanded && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="relative h-7 w-7 after:absolute after:-inset-2 after:content-['']"
-                aria-label={t('sprint.burndown.expand', 'Expand burndown')}
-                onClick={() => setOpen(true)}
-              >
-                <Maximize2 className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
-      <div ref={chartRef} className="w-full">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="w-full"
-          role="img"
-          aria-label={t('sprint.burndown.label', 'Sprint burndown chart')}
-        >
-        <line x1="44" y1={chartTop} x2="44" y2={chartBottom} stroke="hsl(var(--border))" />
-        <line x1="44" y1={chartBottom} x2={chartRight} y2={chartBottom} stroke="hsl(var(--border))" />
-        <polyline points={ideal} fill="none" stroke="hsl(var(--border))" strokeDasharray="5 5" strokeWidth="1.5" />
-        <polyline points={polyline} fill="none" stroke="hsl(var(--primary))" strokeWidth="2.5" strokeLinejoin="round" />
-        {projection && (
-          <>
-            <polyline
-              points={projection.line}
-              fill="none"
-              stroke="#f59e0b"
-              strokeWidth="2"
-              strokeDasharray="4 4"
-              strokeLinejoin="round"
-            />
-            <rect
-              x={projectionLabelX}
-              y={projectionLabelY - labelSize}
-              width={projectionLabelWidth}
-              height={labelSize + 6}
-              rx={3}
-              fill="hsl(var(--card))"
-              stroke="#f59e0b"
-              strokeOpacity={0.55}
-            />
-            <text
-              x={width - 16}
-              y={projectionLabelY + 1}
-              fontSize={labelSize}
-              fontWeight={600}
-              textAnchor="end"
-              fill="hsl(var(--foreground))"
-            >
-              {projectionLabel}
-            </text>
-          </>
-        )}
-        <text x="46" y={labelSize + 4} fontSize={labelSize} fill="hsl(var(--muted-foreground))">{max}</text>
-        <text x="38" y={height - 31} fontSize={labelSize} textAnchor="end" fill="hsl(var(--muted-foreground))">0</text>
-        <text x={width - 10} y={height - 22} fontSize={labelSize} textAnchor="end" fill="hsl(var(--muted-foreground))">
-          {points[points.length - 1].remaining} left
-        </text>
-      </svg>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-muted-foreground">
-        <span className="flex items-center gap-1.5">
-          <span className="h-0.5 w-4 rounded-full" style={{ background: 'hsl(var(--primary))' }} />
-          {t('sprint.burndown.actual', 'Actual')}
-        </span>
-        <span className="flex items-center gap-1.5">
-          <span className="h-0 w-4" style={{ borderTop: '1.5px dashed hsl(var(--border))' }} />
-          {t('sprint.burndown.ideal', 'Ideal')}
-        </span>
-        {projection && (
-          <span className="flex items-center gap-1.5">
-            <span className="h-0 w-4" style={{ borderTop: '1.5px dashed #f59e0b' }} />
-            {t('sprint.burndown.projected', 'Projected')}
-          </span>
-        )}
-      </div>
-      <div className="mt-1 text-[11px] text-muted-foreground">
-        {t('sprint.burndown.hint', 'All Impact Done tasks · target {{target}} pts', {
-          target: sprint.capacity.targetPoints,
-        })}
-      </div>
-    </div>
-  );
-
-  if (expanded) return panel;
-
-  return (
-    <>
-      {panel}
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-none overflow-auto p-4 sm:max-w-4xl sm:p-6">
-          <DialogHeader>
-            <DialogTitle>{t('sprint.burndown.title', 'Impact burndown')}</DialogTitle>
-            <DialogDescription>{sprint.name}</DialogDescription>
-          </DialogHeader>
-          <Burndown sprint={sprint} tasks={tasks} expanded showHeader={false} />
-        </DialogContent>
-      </Dialog>
-    </>
-  );
+  return <BurndownChart sprint={sprint} points={points} />;
 }
-
 
 export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = false }: SprintCeremonyOverlayProps) {
   const { t } = useTranslation();
   const { sprints, activeSprint, draftSprint, loading, createDraft, createNextDraft, updateSprint, setImpediments, setScope, closeSprint, startSprint, armAutoClose, disarmAutoClose } = useSprints();
   const { tasks: allTasks } = useAllTasks();
   const { settings } = useSettingsContext();
+  const { activeUsers } = useUsersContext();
   const persistence = usePersistence();
+  // The QLI aggregate is fetched lazily (see loadQliScore) so mounting the
+  // ceremony overlay does not duplicate the request already made by the
+  // QualityOfLifeIndexMetric card on the same Metrics page.
+  const [qliScore, setQliScore] = React.useState<number | null>(null);
   const { userId } = useCurrentUser();
 
   const firstSprintId = activeSprint?.id ?? draftSprint?.id ?? null;
@@ -289,8 +124,29 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     setSprintId(fallbackSprintId);
     setStep(fallbackSprintStatus === 'active' ? 1 : 0);
   }, [fallbackSprintId, fallbackSprintStatus, sprintId]);
-  const tasks = React.useMemo(() => allTasks.map(toSprintTask), [allTasks]);
+  // Sprints are stored per circle; the server evaluates them over exactly
+  // `scopeCircleId = scopeId`. Use the same list here so the live curation and
+  // driving metrics agree with the snapshot saved at close.
+  const scopedTasks = React.useMemo(
+    () => allTasks.filter((task) => isScopeInActiveScope(task.scopeCircleId)),
+    [allTasks],
+  );
+  const tasks = React.useMemo(() => scopedTasks.map(toSprintTask), [scopedTasks]);
   const tasksById = React.useMemo(() => indexTasks(tasks), [tasks]);
+  // The curation scan walks every scoped task several times but the panel is
+  // only shown on the retro step. Gate it on that step so an embedded overlay
+  // does not rescan on every task-store change while planning.
+  const curationReport = React.useMemo(
+    () =>
+      step === 3 && sprint
+        ? buildSprintCurationReport(
+            sprint,
+            tasks,
+            settings.timezone ?? 'Europe/Zurich',
+          )
+        : null,
+    [step, sprint, tasks, settings.timezone],
+  );
 
   const [outcomes, setOutcomes] = React.useState<Record<string, SprintOutcome>>({});
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
@@ -311,6 +167,12 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   const [impedimentLabel, setImpedimentLabel] = React.useState('');
   const [impedimentDays, setImpedimentDays] = React.useState(0.5);
   const [busy, setBusy] = React.useState(false);
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [reportOpen, setReportOpen] = React.useState(false);
+  const closedSprints = React.useMemo(
+    () => sprints.filter((candidate) => candidate.status === 'closed'),
+    [sprints],
+  );
 
   React.useEffect(() => {
     if (!sprint) return;
@@ -359,6 +221,82 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
 
   const aggregateWellbeing = wellbeing?.aggregate ?? sprint?.retro?.wellbeing ?? null;
 
+  // QLI is only needed by the live report, so fetch it on demand instead of on
+  // mount (the Metrics page already renders its own QLI card and would otherwise
+  // issue a duplicate aggregate request).
+  const loadQliScore = React.useCallback(async () => {
+    try {
+      const aggregate = await resolveQliAggregate(persistence);
+      const score = aggregate?.score ?? null;
+      setQliScore(score);
+      return score;
+    } catch (error) {
+      console.error('Error loading the QLI aggregate for live metrics:', error);
+      return null;
+    }
+  }, [persistence]);
+
+  // The live metrics are only needed for the report dialog, so compute them on
+  // demand instead of on every ceremony render.
+  const buildLiveMetrics = React.useCallback(
+    (effectiveness: number | null) => {
+      if (!sprint) return null;
+      return captureSprintDrivingMetrics({
+        tasks: scopedTasks,
+        users: activeUsers,
+        settings,
+        effectiveness,
+        ...who5CaptureFields(aggregateWellbeing),
+        capturedAt: new Date().toISOString(),
+      });
+    },
+    [sprint, scopedTasks, settings, activeUsers, aggregateWellbeing],
+  );
+
+  React.useEffect(() => {
+    if (reportOpen) void loadQliScore();
+  }, [reportOpen, loadQliScore]);
+
+  // Live numbers describe the current moment and are built from the selected
+  // sprint's task scope plus the WHO-5 aggregate loaded for it (the wellbeing
+  // effect keys on the selected sprint). Only build them when the selected
+  // sprint is the active one, otherwise the row labelled with `liveSprint`'s
+  // name/dates would pair a different sprint's WHO-5. For a closed or draft
+  // sprint the dialog falls back to the recorded history instead.
+  const currentDrivingMetrics = React.useMemo(
+    () => (reportOpen && sprint?.status === 'active' ? buildLiveMetrics(qliScore) : null),
+    [reportOpen, sprint?.status, buildLiveMetrics, qliScore],
+  );
+
+  // Live numbers describe the current moment, so attribute them to the active
+  // sprint. When the ceremony is showing a closed or draft sprint they must not
+  // be labelled with that sprint's name and dates.
+  const liveSprint = sprint?.status === 'active' ? sprint : activeSprint ?? null;
+
+  // Single persist path for the retro plus the late WHO-5 → driving-metrics
+  // sync. `submitWho5` (fresh aggregate from the submit response) and the
+  // "Save retro" / "Save & plan next" step (current aggregate) both call this,
+  // so the two payloads and the WHO-5 merge rule cannot drift.
+  const persistRetroWithAggregate = React.useCallback(
+    async (aggregate: SprintWellbeingAggregate | null): Promise<boolean> => {
+      if (!sprint) return false;
+      // The close-time driving-metrics record is immutable and server-owned: the
+      // persistence layer strips any client-supplied copy on save (and rejects a
+      // late edit to its WHO-5), so writing it here would be silently dropped in
+      // HTTP mode yet kept in browser mode. Late WHO-5 answers are instead
+      // carried by `retro.wellbeing`, which the snapshot/history views resolve as
+      // the fallback when the record captured no value.
+      return updateSprint(sprint.id, {
+        retro: {
+          ...retro,
+          checklist,
+          wellbeing: aggregate ?? sprint.retro?.wellbeing,
+        },
+      });
+    },
+    [sprint, updateSprint, retro, checklist],
+  );
+
   const submitWho5 = async () => {
     if (!sprint || !userId || who5.some((value) => value === null)) return;
     setWellbeingBusy(true);
@@ -366,14 +304,40 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
       const status = await persistence.submitSprintWellbeing(sprint.id, userId, who5 as number[]);
       setWellbeing(status);
       if (sprint.status === 'closed' && status.aggregate) {
-        await updateSprint(sprint.id, {
-          retro: { ...retro, checklist, wellbeing: status.aggregate },
-        });
+        await persistRetroWithAggregate(status.aggregate);
       }
     } catch (error) {
       console.error('Error submitting sprint well-being:', error);
     } finally {
       setWellbeingBusy(false);
+    }
+  };
+
+  // Shared by the "Save retro" button and the "Save & plan next" step so both
+  // write the same payload, including the WHO-5 sync into the recorded driving
+  // metrics. One persist path stops the primary advance from leaving the
+  // metrics stale relative to `retro.wellbeing`.
+  const persistRetro = React.useCallback(
+    () => persistRetroWithAggregate(aggregateWellbeing),
+    [persistRetroWithAggregate, aggregateWellbeing],
+  );
+
+  const saveRetro = async () => {
+    if (!sprint) return;
+    setBusy(true);
+    try {
+      // Only claim success when the write actually landed; `updateSprint`
+      // resolves `false` when persistence failed (it already surfaces its own
+      // error toast), so a success toast here would contradict that failure.
+      const saved = await persistRetro();
+      if (saved) {
+        toast.success(t('sprint.retro.saved', 'Retrospective saved'));
+      }
+    } catch (error) {
+      console.error('Error saving retrospective:', error);
+      toast.error(t('sprint.retro.saveError', 'Could not save the retrospective'));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -475,9 +439,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
         if (!closed) return;
         try {
           const status = await persistence.getSprintWellbeing(sprint.id, userId ?? '');
-          await updateSprint(sprint.id, {
-            retro: { ...retro, checklist, wellbeing: status.aggregate ?? sprint.retro?.wellbeing },
-          });
+          await persistRetroWithAggregate(status.aggregate);
         } catch (error) {
           console.error('Error saving sprint well-being snapshot:', error);
         }
@@ -490,13 +452,12 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     if (step === 3) {
       setBusy(true);
       try {
-        await updateSprint(sprint.id, {
-          retro: {
-            ...retro,
-            checklist,
-            wellbeing: aggregateWellbeing ?? sprint.retro?.wellbeing,
-          },
-        });
+        // Only advance and create the next draft when the retro actually
+        // persisted. `updateSprint` resolves false when the write failed (and
+        // already surfaces its own error toast); advancing anyway would discard
+        // the unsaved retrospective text.
+        const saved = await persistRetro();
+        if (!saved) return;
         let nextDraft = draftSprint;
         if (!nextDraft && sprint.status === 'closed') {
           nextDraft = await createNextDraft(sprint.id);
@@ -669,8 +630,6 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
 
   const canNext = Boolean(sprint) && !(step === 1 && sprint?.status === 'draft');
 
-  const checklistDone = Object.values(checklist).filter(Boolean).length;
-
   const previousStep = () => {
     if (step === 0) return 0;
     if (step === 3) return sprint?.status === 'active' ? 2 : 1;
@@ -686,17 +645,43 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="truncate text-lg font-semibold">{sprint?.name ?? t('sprint.newSprint', 'New sprint')}</h2>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <h2 className="truncate text-sm font-semibold sm:text-lg">{sprint?.name ?? t('sprint.newSprint', 'New sprint')}</h2>
           {sprint && (
             <span
-              className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${statusChipClass}`}
+              className={`hidden shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium sm:inline-block ${statusChipClass}`}
             >
               {statusLabel}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
+          {(sprint || closedSprints.length > 0) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1"
+              aria-label={t('sprint.report.button', 'Metrics report')}
+              onClick={() => setReportOpen(true)}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t('sprint.report.button', 'Metrics report')}</span>
+            </Button>
+          )}
+          {closedSprints.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1"
+              aria-label={t('sprint.history.button', 'History')}
+              onClick={() => setHistoryOpen(true)}
+            >
+              <History className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t('sprint.history.button', 'History')}</span>
+            </Button>
+          )}
           {sprint && (
             <span className="hidden rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary sm:inline">
               {sprint.metrics.committedPoints} / {targetPoints} {t('task.pts', 'pts')}
@@ -1058,14 +1043,8 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                     </p>
                   </div>
 
-                  {(
-                    [
-                      ['deviations', 'Points that led to schedule or goal deviations, and solutions found'],
-                      ['improvements', 'Ways to improve comfort and efficiency, tools and processes'],
-                      ['appreciated', 'Particularly appreciated situations'],
-                      ['todos', 'Follow-up actions (TODOs)'],
-                    ] as const
-                  ).map(([key, label]) => (
+                  {SPRINT_RETRO_FIELDS.filter(({ key }) => key !== 'gladSadMad').map(
+                    ({ key, label }) => (
                     <div key={key} className="mt-4 border-t pt-4">
                       <Label className="space-y-1 text-xs">
                         <span>{t(`sprint.retro.${key}`, label)}</span>
@@ -1083,37 +1062,16 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                 </div>
               </div>
 
-              <div className="min-w-0 self-start rounded-lg bg-muted/40 p-4">
-                <div className="mb-2 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold">{t('sprint.retro.checklist', 'Curation checklist')}</h3>
-                  <span className="text-xs text-muted-foreground">
-                    {checklistDone}/{SPRINT_CHECKLIST.length}
-                  </span>
-                </div>
-                <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-background/60" aria-hidden="true">
-                  <div
-                    className="h-full rounded-full bg-primary transition-[width] duration-200"
-                    style={{
-                      width: `${SPRINT_CHECKLIST.length > 0 ? (checklistDone / SPRINT_CHECKLIST.length) * 100 : 0}%`,
-                    }}
-                  />
-                </div>
-                <div className="max-h-[52vh] space-y-1 overflow-auto pr-1">
-                  {SPRINT_CHECKLIST.map((item) => (
-                    <label key={item.id} className="flex items-start gap-2 rounded-md px-1 py-1 text-xs hover:bg-background/60">
-                      <Checkbox
-                        checked={Boolean(checklist[item.id])}
-                        onCheckedChange={(checked) =>
-                          setChecklist((previous) => ({ ...previous, [item.id]: Boolean(checked) }))
-                        }
-                      />
-                      <span className={checklist[item.id] ? 'text-muted-foreground line-through' : ''}>
-                        {t(`sprint.checklist.${item.id}`, item.label)}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </div>
+              {curationReport && (
+                <SprintCurationPanel
+                  report={curationReport}
+                  checklist={checklist}
+                  onChecklistChange={(id, checked) =>
+                    setChecklist((previous) => ({ ...previous, [id]: checked }))
+                  }
+                  className="order-first self-start md:order-none"
+                />
+              )}
             </div>
           )}
 
@@ -1256,7 +1214,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                       <p className="text-[11px] text-muted-foreground">
                         {t(
                           'sprint.capacity.practiceHelp',
-                          'Practice % is the team total from the wiki table (for example MBO 80% theory → 60% practice). It is not summed from the paid workload field.',
+                          'Practice % is the percentage achievable in reality due to untraceable microtasks. It is usually lower than the theoretical / contract workload.',
                         )}
                       </p>
 
@@ -1408,6 +1366,11 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
             <ArrowLeft className="mr-1 h-3 w-3" />
             {t('sprint.back', 'Back')}
           </Button>
+          {step === 3 && sprint && (
+            <Button type="button" variant="outline" size="sm" onClick={() => void saveRetro()} disabled={busy}>
+              {t('sprint.retro.save', 'Save retro')}
+            </Button>
+          )}
           {sprint && (
             <Button type="button" size="sm" onClick={() => void next()} disabled={!canNext || busy}>
               {primaryLabel}
@@ -1416,6 +1379,22 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
           )}
         </div>
       </div>
+
+      <SprintHistoryDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        sprints={sprints}
+        tasks={tasks}
+        timeZone={settings.timezone ?? 'Europe/Zurich'}
+      />
+      <SprintDrivingMetricsReportDialog
+        open={reportOpen}
+        onOpenChange={setReportOpen}
+        sprints={sprints}
+        liveMetrics={currentDrivingMetrics}
+        liveSprintName={liveSprint?.name}
+        liveSprintDates={liveSprint ? `${liveSprint.startDate} → ${liveSprint.endDate}` : undefined}
+      />
     </div>
   );
 }
