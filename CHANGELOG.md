@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.0.0 (2026-12-13)
+
+### Features
+
+- **metrics:** add guarded sprint reopen (8567b11)
+- **metrics:** add sprint driving metrics snapshots (d69cb19)
+- **auth:** add OIDC auth and circle-scoped RBAC (973a182)
+
+### Bug Fixes
+
+- **common:** harden workspace reset and import (310ad07)
+- **sprints:** add per-user sprint retrospectives (added1e)
+- **metrics:** restore person-level forecast metrics (2b43650)
+
+### Breaking Changes
+
+- production refuses to boot without OIDC configuration or
+
+---
+
+## v0.47.0 (2026-12-10)
+
+### Features
+
+- **common:** add forecast and burndown spotlight charts (f476972)
+
+---
+
 ## v0.46.0 (2026-12-08)
 
 ### Features
@@ -108,27 +136,5 @@
 ### Bug Fixes
 
 - **prioritization:** gate Bradley-Terry stop rule + improve Zermelo convergence (fa51346)
-
----
-
-## v0.39.0 (2026-11-07)
-
-### Features
-
-- **planner:** add weekly planner with recurrence (3ca0a65)
-
----
-
-## v0.38.0 (2026-11-06)
-
-### Features
-
-- **MCP:** add task search, audit and bulk tools (345d9c5)
-
-### Bug Fixes
-
-- **justfile:** load IaC ansible.cfg for deploy commands (cba139b)
-- **common:** prevent narrow-screen page overflow (0dcc486)
-- **common:** keep rich text modal actions visible (d1a3dbe)
 
 ---
