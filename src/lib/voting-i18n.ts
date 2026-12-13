@@ -867,8 +867,8 @@ const en: VotingStrings = {
   pages: {
     consultations: "Consultations",
     decisions: "Decisions",
-    newConsultation: "Consultation",
-    newDecision: "Decision",
+    newConsultation: "New Consultation",
+    newDecision: "New Decision",
     noConsultationsYet: "No consultations yet",
     noDecisionsYet: "No decisions yet",
     createConsultationDescription: "Create consultations to gather input from your audience",
@@ -1803,8 +1803,8 @@ const de: VotingStrings = {
   pages: {
     consultations: "Konsultationen",
     decisions: "Entscheide",
-    newConsultation: "Konsultation",
-    newDecision: "Entscheid",
+    newConsultation: "Neue Konsultation",
+    newDecision: "Neuer Entscheid",
     noConsultationsYet: "Noch keine Konsultationen",
     noDecisionsYet: "Noch keine Entscheide",
     createConsultationDescription: "Erstellen Sie Konsultationen, um Input Ihres Publikums zu sammeln",

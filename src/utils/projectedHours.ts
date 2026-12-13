@@ -1,16 +1,110 @@
-import { CombinedSettings } from "@/context/SettingsContext";
-import { MonthlyBalanceData } from "@/lib/persistence-types";
-import { getWorkingDays, getPreferredWorkingDays, getPreferredWorkingDaysInRange } from "./workingdays";
-import { Task } from "@/hooks/useTasks";
+import type { MonthlyBalanceData } from "../lib/persistence-types.js";
+import { zonedTimeToUtc } from "../lib/zoned-time.js";
+import { getWorkingDays, getPreferredWorkingDays, getPreferredWorkingDaysInRange } from "./workingdays.js";
 import Holidays from 'date-holidays';
 
+/**
+ * Settings surface the projection maths needs. Declared locally (instead of
+ * importing ForecastSettings) so the module can also run on the server, where
+ * the React settings context is not available. ForecastSettings is structurally
+ * assignable to this.
+ */
+export interface ForecastSettings {
+    userWorkloadPercentage: number;
+    hoursToBeDoneByDay?: number;
+    country?: string;
+    region?: string;
+    preferredWorkingDays?: Record<number, number> | Record<string, number>;
+    /**
+     * IANA time zone used to bucket task timers into calendar months. Omitted
+     * keeps the ambient process-local behaviour (correct for the browser, where
+     * the process zone is the user's). The server sets it so `new Date(...)`
+     * month boundaries do not follow the (usually UTC) server container.
+     */
+    timeZone?: string;
+}
+
+/** Minimal task shape the projection maths reads (timer entries only). */
+export type TimedTask = { timer?: { startTime: number; endTime: number }[] | null };
+
+/**
+ * Oldest / newest month key that may influence the historical series length.
+ * Balance keys are client-writable through the settings API, so an implausible
+ * key such as `"999999-12"` must never extend the month loop into a
+ * million-iteration hang on the server. Three decades of history and two years
+ * of planned future months comfortably cover real data.
+ */
+const MAX_HISTORY_YEARS_BACK = 30;
+const MAX_FUTURE_YEARS_AHEAD = 2;
+
+interface MonthRange {
+    minYear: number;
+    minMonth: number;
+    maxYear: number;
+    maxMonth: number;
+}
+
+/**
+ * Earliest / latest *plausible* month present in `monthlyBalances`, seeded to
+ * the current month. Implausible keys (malformed, out of range, month > 12) are
+ * ignored so they cannot widen the iteration window that is derived from them.
+ */
+function getStoredMonthRange(
+    monthlyBalances: Record<string, MonthlyBalanceData>,
+    currentYear: number,
+    currentMonth: number,
+): MonthRange {
+    let minYear = currentYear;
+    let minMonth = currentMonth;
+    let maxYear = currentYear;
+    let maxMonth = currentMonth;
+
+    Object.keys(monthlyBalances).forEach((key) => {
+        const match = /^(\d{4})-(\d{2})$/.exec(key);
+        if (!match) return;
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        if (month < 1 || month > 12) return;
+        if (year < currentYear - MAX_HISTORY_YEARS_BACK || year > currentYear + MAX_FUTURE_YEARS_AHEAD) return;
+        if (year < minYear || (year === minYear && month < minMonth)) {
+            minYear = year;
+            minMonth = month;
+        }
+        if (year > maxYear || (year === maxYear && month > maxMonth)) {
+            maxYear = year;
+            maxMonth = month;
+        }
+    });
+
+    return { minYear, minMonth, maxYear, maxMonth };
+}
+
+/** Calendar-month bounds (epoch ms) for `year`/`month` in `timeZone` or the process zone. */
+function getMonthBounds(year: number, month: number, timeZone?: string): { start: number; end: number } {
+    if (timeZone) {
+        // Invalid/unreadable zones are handled inside `zonedTimeToUtc`, which
+        // returns the naive UTC guess instead of throwing, so there is nothing
+        // to catch here.
+        const nextMonthYear = month === 12 ? year + 1 : year;
+        const nextMonth = month === 12 ? 1 : month + 1;
+        return {
+            start: zonedTimeToUtc(year, month, 1, 0, 0, 0, timeZone),
+            end: zonedTimeToUtc(nextMonthYear, nextMonth, 1, 0, 0, 0, timeZone) - 1,
+        };
+    }
+    return {
+        start: new Date(year, month - 1, 1).getTime(),
+        end: new Date(year, month, 0, 23, 59, 59, 999).getTime(),
+    };
+}
+
 // Helper to calculate total time from tasks for a specific month
-function calculateHoursDoneFromTasks(tasks: Task[], year: number, month: number): number {
+function calculateHoursDoneFromTasks(tasks: TimedTask[], year: number, month: number, timeZone?: string): number {
     let totalMilliseconds = 0;
-    // Start of month: 1st day at 00:00:00
-    const startOfMonth = new Date(year, month - 1, 1).getTime();
-    // End of month: Last day at 23:59:59.999
-    const endOfMonth = new Date(year, month, 0, 23, 59, 59, 999).getTime();
+    // Start of month (first instant) and end of month (last instant) in the
+    // user's calendar, so a task right after local midnight on the 1st is not
+    // attributed to the previous month on a UTC server.
+    const { start: startOfMonth, end: endOfMonth } = getMonthBounds(year, month, timeZone);
 
     tasks.forEach(task => {
         if (task.timer && Array.isArray(task.timer)) {
@@ -74,7 +168,7 @@ export function getRemainingWorkingDays(year: number, month: number, country: st
 }
 
 // Helper to calculate total time from tasks for a specific date range
-function calculateHoursDoneInDateRange(tasks: Task[], startDate: Date, endDate: Date): number {
+function calculateHoursDoneInDateRange(tasks: TimedTask[], startDate: Date, endDate: Date): number {
     let totalMilliseconds = 0;
     const startRange = startDate.getTime();
     const endRange = endDate.getTime();
@@ -115,13 +209,16 @@ function calculateHoursDoneInDateRange(tasks: Task[], startDate: Date, endDate: 
  * @returns Average hours per preferred working day
  */
 function calculateHistoryPace(
-    tasks: Task[],
+    tasks: TimedTask[],
     daysBack: number = 50,
     preferredDays: Record<number, number> | undefined,
     country: string = 'CH',
-    region: string = 'BE'
+    region: string = 'BE',
+    // Callers computing for a specific user pass the reference instant so the
+    // 50-day pace window follows the user's clock, not the server's timezone.
+    referenceNow?: Date
 ): number {
-    const now = new Date();
+    const now = referenceNow ?? new Date();
     const startDate = new Date(now);
     startDate.setDate(now.getDate() - daysBack);
 
@@ -215,9 +312,11 @@ export interface ProjectedHoursResult {
 export function getProjectedHoursForActualMonth(
     year: number,
     month: number,
-    tasks: Task[],
-    settings: CombinedSettings,
-    vacationsTaken: number = 0
+    tasks: TimedTask[],
+    settings: ForecastSettings,
+    vacationsTaken: number = 0,
+    // Reference instant for "now"; when omitted the ambient local time is used.
+    referenceNow?: Date
 ): ProjectedHoursResult {
     const hoursToBeDoneByDayByContract = settings.hoursToBeDoneByDay ?? 8;
     const workloadInDecimal = settings.userWorkloadPercentage / 100;
@@ -232,10 +331,10 @@ export function getProjectedHoursForActualMonth(
     
     // Hours done is calculated from all tasks regardless of preferred days
     // Working outside preferred days is a "bonus"
-    const hoursDone = calculateHoursDoneFromTasks(tasks, year, month);
+    const hoursDone = calculateHoursDoneFromTasks(tasks, year, month, settings.timeZone);
 
     // Linear Projection Logic with Gliding Average
-    const now = new Date();
+    const now = referenceNow ?? new Date();
     const currentYear = now.getFullYear();
     const currentMonth = now.getMonth() + 1;
     const currentDay = now.getDate();
@@ -279,7 +378,8 @@ export function getProjectedHoursForActualMonth(
             50,
             preferredDays,
             settings.country,
-            settings.region
+            settings.region,
+            now
         );
 
         projectedTotal = calculateProjection({
@@ -382,19 +482,24 @@ function resolveStoredWorkload(
  * Identifier of the month immediately before the current one. That is the month
  * whose snapshot is created lazily when the month rolls over.
  */
-function getPreviousMonthDescId(year: number, month: number): string {
+export function getPreviousMonthDescId(year: number, month: number): string {
     const previous = new Date(year, month - 2, 1);
     return `${previous.getFullYear()}-${String(previous.getMonth() + 1).padStart(2, '0')}`;
 }
 
 export function getHistoricalHourlyBalances(
-    tasks: Task[],
-    settings: CombinedSettings,
+    tasks: TimedTask[],
+    settings: ForecastSettings,
     monthsForward: number = 6,
     monthlyBalances: Record<string, MonthlyBalanceData> = {},
-    userWorkload?: number
+    userWorkload?: number,
+    // Callers that already computed the current month's projection can pass it
+    // in so it is not recomputed here. Must use the same settings/tasks/month.
+    currentMonthProjection?: ProjectedHoursResult,
+    // Reference instant for "now"; when omitted the ambient local time is used.
+    referenceNow?: Date
 ): DataPoint[] {
-    const now = new Date();
+    const now = referenceNow ?? new Date();
     const currentYear = now.getFullYear();
     const currentMonth = now.getMonth() + 1;
     const previousMonthDescId = getPreviousMonthDescId(currentYear, currentMonth);
@@ -406,29 +511,14 @@ export function getHistoricalHourlyBalances(
     };
 
     // 1. Determine the start date for history
-    // Find the earliest month in monthlyBalances
-    let minYear = currentYear;
-    let minMonth = currentMonth;
-
-    Object.keys(monthlyBalances).forEach(key => {
-        const [y, m] = key.split('-').map(Number);
-        if (y < minYear || (y === minYear && m < minMonth)) {
-            minYear = y;
-            minMonth = m;
-        }
-    });
-
-    // Also determine the max future month in monthlyBalances for future records
-    let maxFutureYear = currentYear;
-    let maxFutureMonth = currentMonth;
-
-    Object.keys(monthlyBalances).forEach(key => {
-        const [y, m] = key.split('-').map(Number);
-        if (y > maxFutureYear || (y === maxFutureYear && m > maxFutureMonth)) {
-            maxFutureYear = y;
-            maxFutureMonth = m;
-        }
-    });
+    // Find the earliest plausible month in monthlyBalances. Keys are client
+    // writable, so this range is derived only from sane entries (see
+    // getStoredMonthRange) to keep the loop below bounded.
+    const { minYear, minMonth, maxYear: maxFutureYear, maxMonth: maxFutureMonth } = getStoredMonthRange(
+        monthlyBalances,
+        currentYear,
+        currentMonth,
+    );
 
     const data: DataPoint[] = [];
     let cumulativeBalance = 0;
@@ -456,14 +546,14 @@ export function getHistoricalHourlyBalances(
 
             if (isCurrentMonth) {
                 const vacationsTaken = monthlyBalances[descId]?.vacationsHourlyTaken || 0;
-                const projected = getProjectedHoursForActualMonth(year, month, tasks, effectiveSettings, vacationsTaken);
+                const projected = currentMonthProjection ?? getProjectedHoursForActualMonth(year, month, tasks, effectiveSettings, vacationsTaken, now);
                 hoursDone = projected.totalTimeExpandedInHours;
             } else if (isFuture) {
                 hoursDone = monthlyBalances[descId].hoursDone || 0;
             } else if (monthlyBalances[descId].hoursDone !== undefined && monthlyBalances[descId].hoursDone !== 0) {
                 hoursDone = monthlyBalances[descId].hoursDone;
             } else {
-                hoursDone = calculateHoursDoneFromTasks(tasks, year, month);
+                hoursDone = calculateHoursDoneFromTasks(tasks, year, month, effectiveSettings.timeZone);
             }
 
             const workingDaysForMonth = getWorkingDays(year, month, 1, undefined, effectiveSettings.country, effectiveSettings.region);
@@ -473,7 +563,7 @@ export function getHistoricalHourlyBalances(
             // No record in DB
             if (isCurrentMonth) {
                 workload = defaultWorkload;
-                const projected = getProjectedHoursForActualMonth(year, month, tasks, effectiveSettings);
+                const projected = currentMonthProjection ?? getProjectedHoursForActualMonth(year, month, tasks, effectiveSettings, 0, now);
                 hoursDone = projected.totalTimeExpandedInHours;
             } else if (isFuture) {
                 workload = defaultWorkload;
@@ -483,10 +573,10 @@ export function getHistoricalHourlyBalances(
                 // rollover. It has no stored record yet, so use the user's configured
                 // workload instead of losing it to a 0% fallback.
                 workload = defaultWorkload;
-                hoursDone = calculateHoursDoneFromTasks(tasks, year, month);
+                hoursDone = calculateHoursDoneFromTasks(tasks, year, month, effectiveSettings.timeZone);
             } else {
                 workload = 0;
-                hoursDone = calculateHoursDoneFromTasks(tasks, year, month);
+                hoursDone = calculateHoursDoneFromTasks(tasks, year, month, effectiveSettings.timeZone);
             }
 
             const workingDaysForMonth = getWorkingDays(year, month, 1, undefined, effectiveSettings.country, effectiveSettings.region);
@@ -581,7 +671,7 @@ export type VacationsDataPoint = {
 };
 
 export function getVacationsBalances(
-    settings: CombinedSettings,
+    settings: ForecastSettings,
     monthsBack: number = 18, // Ignored now, dynamic based on data
     monthsForward: number = 6,
     monthlyBalances: Record<string, MonthlyBalanceData> = {},
@@ -599,28 +689,13 @@ export function getVacationsBalances(
     };
 
     // 1. Determine the start date for history
-    let minYear = currentYear;
-    let minMonth = currentMonth;
-
-    Object.keys(monthlyBalances).forEach(key => {
-        const [y, m] = key.split('-').map(Number);
-        if (y < minYear || (y === minYear && m < minMonth)) {
-            minYear = y;
-            minMonth = m;
-        }
-    });
-
-    // Also determine the max future month in monthlyBalances for future records
-    let maxFutureYear = currentYear;
-    let maxFutureMonth = currentMonth;
-
-    Object.keys(monthlyBalances).forEach(key => {
-        const [y, m] = key.split('-').map(Number);
-        if (y > maxFutureYear || (y === maxFutureYear && m > maxFutureMonth)) {
-            maxFutureYear = y;
-            maxFutureMonth = m;
-        }
-    });
+    // Only plausible keys influence the range so a client-written key such as
+    // "999999-12" cannot turn this into an unbounded loop.
+    const { minYear, minMonth, maxYear: maxFutureYear, maxMonth: maxFutureMonth } = getStoredMonthRange(
+        monthlyBalances,
+        currentYear,
+        currentMonth,
+    );
 
     const data: VacationsDataPoint[] = [];
     let cumulativeBalance = 0;

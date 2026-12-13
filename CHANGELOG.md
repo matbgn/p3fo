@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.0 (2026-12-13)
+
+### Features
+
+- **metrics:** add guarded sprint reopen (8567b11)
+- **metrics:** add sprint driving metrics snapshots (d69cb19)
+- **auth:** add OIDC auth and circle-scoped RBAC (973a182)
+
+### Bug Fixes
+
+- **common:** harden workspace reset and import (310ad07)
+- **sprints:** add per-user sprint retrospectives (added1e)
+- **metrics:** restore person-level forecast metrics (2b43650)
+
+### Breaking Changes
+
+- production refuses to boot without OIDC configuration or
+
+---
+
 ## v0.47.0 (2026-12-10)
 
 ### Features

@@ -14,14 +14,16 @@ import {
   yFrameworks,
   yAppSettings,
   isCollaborationEnabled,
-  doc,
+  transactResource,
 } from '@/lib/collaboration';
 import { useReminderStore } from '@/hooks/useReminders';
 import { tasksToEntities, convertEntitiesToTasks } from '@/lib/task-conversions';
 import type { Task } from '@/hooks/useTasks';
 import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonomy';
 import { migrateOfflineVotes } from '@/lib/board-migrations';
+import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
+import type { ManualDrivingMetricsReport, SprintRetroContributionExport } from '@/lib/sprint-types';
 
 export { CURRENT_SCHEMA_VERSION };
 
@@ -64,6 +66,7 @@ export interface ImportedUserSettings {
   preferredWorkingDays?: number[];
   trigram?: string;
   nonActionPeriodHours?: number;
+  drivingMetricsReports?: ManualDrivingMetricsReport[];
   archived?: boolean;
   hasSeenProductTour?: boolean;
   productTourVersion?: number;
@@ -79,7 +82,7 @@ interface SyncFertilizationArgs {
 async function syncFertilizationToYjs({ board }: SyncFertilizationArgs) {
   if (!isCollaborationEnabled()) return;
   const migratedCards = migrateOfflineVotes(board.cards);
-  doc.transact(() => {
+  transactResource('fertilization', () => {
     yFertilizationState.set('moderatorId', board.moderatorId ?? null);
     yFertilizationState.set('isSessionActive', board.isSessionActive ?? false);
     yFertilizationState.set('timer', board.timer ?? null);
@@ -105,7 +108,7 @@ interface SyncDreamArgs {
 async function syncDreamToYjs({ board }: SyncDreamArgs) {
   if (!isCollaborationEnabled()) return;
   const migratedCards = migrateOfflineVotes(board.cards);
-  doc.transact(() => {
+  transactResource('dream', () => {
     yDreamState.set('moderatorId', board.moderatorId ?? null);
     yDreamState.set('isSessionActive', board.isSessionActive ?? false);
     yDreamState.set('timer', board.timer ?? null);
@@ -141,12 +144,39 @@ async function syncDreamToYjs({ board }: SyncDreamArgs) {
  *   and converted via `tasksToEntities`. The ACME builder emits TaskEntity[]
  *   so it passes `true`.
  */
+/**
+ * Whether an imported row's scope is the one whose live room this client has
+ * open. Single-room resources (boards, frameworks) are bound to the active
+ * scope, so importing another scope's rows into them would create a live/REST
+ * divergence; those mirrors are skipped and REST stays authoritative.
+ */
+function isActiveScope(scopeCircleId: string | null | undefined): boolean {
+  return normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(getActiveScopeId());
+}
+
 export async function applyImportedData(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   importedData: any,
   opts: { tasksAsEntities?: boolean } = {},
 ): Promise<void> {
   const adapter = await getPersistenceAdapter();
+
+  // ---- Circles ----
+  // Apply the hierarchy first so a restore can establish the workspace root
+  // before any scoped data is written. Importing it last left the reset/startup
+  // bootstrap root and the backup's root side by side, and tasks/boards/sprints
+  // were written against the wrong one.
+  if (importedData.circles && Array.isArray(importedData.circles)) {
+    await adapter.importCircles(importedData.circles);
+    if (isCollaborationEnabled()) {
+      transactResource('circles', () => {
+        yCircles.clear();
+        importedData.circles.forEach((circle: { id: string; [key: string]: unknown }) => {
+          yCircles.set(circle.id, circle);
+        });
+      });
+    }
+  }
 
   // ---- Tasks ----
   if (Array.isArray(importedData.tasks)) {
@@ -160,7 +190,7 @@ export async function applyImportedData(
       const tasksForYjs = opts.tasksAsEntities
         ? convertEntitiesToTasks(entities)
         : (importedData.tasks as Task[]);
-      doc.transact(() => {
+      transactResource('tasks', () => {
         yTasks.clear();
         tasksForYjs.forEach((task: Task) => yTasks.set(task.id, task));
       });
@@ -197,6 +227,13 @@ export async function applyImportedData(
         preferredWorkingDays: settings.preferredWorkingDays,
         trigram: settings.trigram,
         nonActionPeriodHours: settings.nonActionPeriodHours,
+        // Carry manually entered driving-metrics reports when the backup has
+        // them, so a restore into an empty workspace does not silently drop the
+        // field (it is omitted from a pre-feature backup and must not wipe an
+        // existing user's reports).
+        ...(settings.drivingMetricsReports !== undefined
+          ? { drivingMetricsReports: settings.drivingMetricsReports }
+          : {}),
         // Only carry the archive state when the backup actually has it, so a
         // pre-archive backup does not reactivate or archive existing users.
         ...(settings.archived !== undefined ? { archived: settings.archived } : {}),
@@ -272,7 +309,7 @@ export async function applyImportedData(
     };
     await adapter.updateAppSettings(appSettings);
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      transactResource('workspace', () => {
         for (const [key, value] of Object.entries(appSettings)) {
           if (value !== undefined) {
             yAppSettings.set(key, JSON.stringify(value));
@@ -287,8 +324,16 @@ export async function applyImportedData(
   if (fertilizationBoard) {
     const migratedCards = migrateOfflineVotes(fertilizationBoard.cards);
     const migratedBoard = { ...fertilizationBoard, cards: migratedCards };
-    await adapter.updateFertilizationBoardState(migratedBoard);
-    await syncFertilizationToYjs({ board: fertilizationBoard });
+    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
+    await adapter.updateFertilizationBoardState(migratedBoard, boardScope);
+    // The live board room is bound to the active scope. Mirroring a board from
+    // another scope would write it into the active scope's room while REST
+    // stores it under the file's scope, leaving the two views divergent. Only
+    // mirror when the scopes agree; otherwise REST stays authoritative and the
+    // target scope reloads its board on navigation.
+    if (isActiveScope(boardScope)) {
+      await syncFertilizationToYjs({ board: fertilizationBoard });
+    }
   }
 
   // ---- Dream board ----
@@ -296,8 +341,11 @@ export async function applyImportedData(
     const board = importedData.dreamBoard;
     const migratedCards = migrateOfflineVotes(board.cards);
     const migratedBoard = { ...board, cards: migratedCards };
-    await adapter.updateDreamBoardState(migratedBoard);
-    await syncDreamToYjs({ board });
+    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
+    await adapter.updateDreamBoardState(migratedBoard, boardScope);
+    if (isActiveScope(boardScope)) {
+      await syncDreamToYjs({ board });
+    }
   }
 
   // ---- Board snapshot history (optional; absent keys are left untouched) ----
@@ -325,7 +373,7 @@ export async function applyImportedData(
 
   // ---- Salary board ----
   if (importedData.salaryBoard) {
-    await adapter.updateSalaryBoardState(importedData.salaryBoard);
+    await adapter.updateSalaryBoardState(importedData.salaryBoard, importedData.salaryBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root');
   }
 
   // ---- QoL survey responses ----
@@ -336,26 +384,19 @@ export async function applyImportedData(
     }
   }
 
-  // ---- Circles ----
-  if (importedData.circles && Array.isArray(importedData.circles)) {
-    await adapter.importCircles(importedData.circles);
-    if (isCollaborationEnabled()) {
-      doc.transact(() => {
-        yCircles.clear();
-        importedData.circles.forEach((circle: { id: string; [key: string]: unknown }) => {
-          yCircles.set(circle.id, circle);
-        });
-      });
-    }
-  }
-
   // ---- Frameworks ----
   if (importedData.frameworks && Array.isArray(importedData.frameworks)) {
     await adapter.importFrameworks(importedData.frameworks);
     if (isCollaborationEnabled()) {
-      doc.transact(() => {
+      // The frameworks room is bound to the active scope. Mirror only rows that
+      // belong to it; writing other scopes' frameworks here would leak them into
+      // the active scope's live map while REST stored them under their own scope.
+      const activeFrameworks = importedData.frameworks.filter(
+        (framework: { scopeCircleId?: string | null }) => isActiveScope(framework.scopeCircleId),
+      );
+      transactResource('frameworks', () => {
         yFrameworks.clear();
-        importedData.frameworks.forEach((framework: { id: string; [key: string]: unknown }) => {
+        activeFrameworks.forEach((framework: { id: string; [key: string]: unknown }) => {
           yFrameworks.set(framework.id, framework);
         });
       });
@@ -427,6 +468,21 @@ export async function applyImportedData(
   // ---- Sprint ceremony (restore replaces server state) ----
   if (importedData.sprintState) {
     await adapter.updateSprintState(importedData.sprintState, { force: true });
+  }
+
+  // ---- Per-user retrospective contributions (separate store) ----
+  // Replaces the scope's contributions so a restore cannot mix the backup with
+  // rows left over from the pre-restore workspace. Older backups omit the field
+  // and are left untouched, since they predate per-person contributions.
+  if (Array.isArray(importedData.sprintRetroContributions)) {
+    const scopeId =
+      (importedData.sprintState as { scopeCircleId?: string | null } | undefined)?.scopeCircleId
+      ?? importedData.boardScopeId
+      ?? getActiveScopeId();
+    await adapter.importSprintRetroContributions(
+      importedData.sprintRetroContributions as SprintRetroContributionExport[],
+      scopeId,
+    );
   }
 
   // ---- Restore active user identity ----

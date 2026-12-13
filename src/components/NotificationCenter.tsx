@@ -161,24 +161,12 @@ function ReminderItem({ reminder, onJump }: { reminder: Reminder; onJump?: () =>
   );
 }
 
-export function NotificationCenter() {
+export function NotificationCenter({ inline = false, onNavigate }: { inline?: boolean; onNavigate?: () => void }) {
   const { t } = useTranslation();
   const { reminders, unreadCount, clearAllReminders } = useReminderStore();
   const [popoverOpen, setPopoverOpen] = React.useState(false);
 
-  return (
-    <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-      <PopoverTrigger asChild>
-        <Button variant="ghost" size="icon" className="relative" data-tour="notifications">
-          <Bell className="h-5 w-5" />
-          {unreadCount > 0 && (
-            <span className="absolute top-1 right-1 h-4 w-4 rounded-full bg-red-500 flex items-center justify-center text-xs text-white">
-              {unreadCount}
-            </span>
-          )}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-96 p-0">
+  const notificationContent = (
         <div className="flex flex-col">
           <div className="flex items-center justify-between p-4">
             <h4 className="text-sm font-semibold">{t("notifications.title")}</h4>
@@ -204,6 +192,26 @@ export function NotificationCenter() {
             )}
           </div>
         </div>
+  );
+
+  if (inline) {
+    return notificationContent;
+  }
+
+  return (
+    <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="ghost" size="icon" className="relative h-11 w-11 sm:h-10 sm:w-10" data-tour="notifications">
+          <Bell className="h-5 w-5" />
+          {unreadCount > 0 && (
+            <span className="absolute top-1 right-1 h-4 w-4 rounded-full bg-red-600 flex items-center justify-center text-xs text-white">
+              {unreadCount}
+            </span>
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-[calc(100vw-2rem)] max-w-[24rem] p-0">
+        {notificationContent}
       </PopoverContent>
     </Popover>
   );

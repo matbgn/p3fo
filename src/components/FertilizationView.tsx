@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useUserSettings } from '@/hooks/useUserSettings';
+import { useScope } from '@/hooks/useScope';
 import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag, CardGroup } from '@/lib/persistence-types';
 import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
@@ -46,7 +47,7 @@ import { CardView } from './planView/CardView';
 import { CardGroupView } from './planView/CardGroupView';
 
 // Imports for collaboration
-import { doc, isCollaborationEnabled, initializeCollaboration, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
+import { isCollaborationEnabled, initializeCollaboration, transactResource, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 import { useBoardTimer } from '@/hooks/useBoardTimer';
@@ -86,6 +87,7 @@ interface FertilizationViewProps {
 export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, onPromoteToKanban }) => {
     const { t } = useTranslation();
     const persistence = usePersistence();
+    const { scopeId } = useScope();
     const { userId: currentUserId, userSettings } = useUserSettings();
     const { createTask, createTasksBatch } = useTasks();
     const { users } = useUsersContext();
@@ -322,7 +324,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const syncBoardToYjs = useCallback((state: FertilizationBoardEntity) => {
         if (!isCollaborationEnabled()) return;
 
-        doc.transact(() => {
+        transactResource('fertilization', () => {
             // Sync State
             yFertilizationState.set('moderatorId', state.moderatorId);
             yFertilizationState.set('isSessionActive', state.isSessionActive);
@@ -427,7 +429,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         const loadBoard = async () => {
             try {
                 // ALWAYS try to load from local persistence first (Offline-First)
-                let savedState = await persistence.getFertilizationBoardState();
+                let savedState = await persistence.getFertilizationBoardState(scopeId);
                 if (!savedState) {
                     savedState = {
                         moderatorId: null,
@@ -443,7 +445,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         showOfflineVotesPanel: false,
                         groups: [],
                     };
-                    await persistence.updateFertilizationBoardState(savedState);
+                    await persistence.updateFertilizationBoardState(savedState, scopeId);
                 }
                 setBoardState(savedState);
 
@@ -487,7 +489,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         };
                         setBoardState(newState);
                         // Sync back to local persistence
-                        await persistence.updateFertilizationBoardState(newState);
+                        await persistence.updateFertilizationBoardState(newState, scopeId);
                     } else {
                         // If Yjs is empty, sync from local to Yjs
                         syncBoardToYjs(savedState);
@@ -501,7 +503,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             }
         };
         loadBoard();
-    }, [persistence, syncBoardToYjs]);
+    }, [persistence, syncBoardToYjs, scopeId]);
 
     // Sync cursor visibility to CursorOverlay
     useEffect(() => {
@@ -520,8 +522,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const saveBoard = useCallback(async (newState: FertilizationBoardEntity) => {
         setBoardState(newState);
         syncBoardToYjs(newState);
-        await persistence.updateFertilizationBoardState(newState);
-    }, [persistence, syncBoardToYjs]);
+        await persistence.updateFertilizationBoardState(newState, scopeId);
+    }, [persistence, syncBoardToYjs, scopeId]);
 
     const startSession = async () => {
         if (!boardState) return;
@@ -1330,6 +1332,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             onOpenChange={setRestartDialogOpen}
                             boardType="fertilization"
                             currentBoard={boardState}
+                            scopeCircleId={scopeId}
                             currentUserId={currentUserId}
                             currentUserLabel={currentUserLabel}
                             onRestart={restartSession}

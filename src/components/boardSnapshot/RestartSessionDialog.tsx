@@ -29,6 +29,8 @@ interface RestartSessionDialogProps {
   onOpenChange: (open: boolean) => void;
   boardType: BoardSnapshotType;
   currentBoard: DreamBoardEntity | FertilizationBoardEntity;
+  /** Active scope the board (and its history) belongs to. */
+  scopeCircleId?: string | null;
   currentUserId: string;
   currentUserLabel: string | null;
   onRestart: () => Promise<void>;
@@ -44,6 +46,7 @@ export const RestartSessionDialog: React.FC<RestartSessionDialogProps> = ({
   onOpenChange,
   boardType,
   currentBoard,
+  scopeCircleId,
   currentUserId,
   currentUserLabel,
   onRestart,
@@ -72,6 +75,7 @@ export const RestartSessionDialog: React.FC<RestartSessionDialogProps> = ({
           const adapter = await getPersistenceAdapter();
           await adapter.createBoardSnapshot({
             boardType,
+            scopeCircleId: scopeCircleId ?? undefined,
             title: defaultSnapshotTitle(
               'before-restart',
               new Date(),

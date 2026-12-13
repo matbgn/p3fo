@@ -2,58 +2,61 @@ import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import TimetableChart from "./TimetableChart";
 import TimetableRawTable from "./TimetableRawTable";
-import { getHistoricalHourlyBalances, DataPoint } from "@/utils/projectedHours";
+import type { DataPoint } from "@/utils/projectedHours";
 import { getWorkingDays } from "@/utils/workingdays";
-import { useAllTasks } from "@/hooks/useAllTasks";
 import { useSettingsContext } from "@/context/SettingsContext";
 import { useUsersContext } from "@/context/UsersContext";
 import { useUserSettings } from "@/hooks/useUserSettings";
+import { useMonthlyBalances } from "@/hooks/useMonthlyBalances";
+import { useIndividualMetrics } from "@/hooks/useIndividualMetrics";
+import { IndividualMetricsBoundary } from "@/components/IndividualMetricsBoundary";
 import { Button } from "@/components/ui/button";
 import { MonthlyBalanceData } from "@/lib/persistence-types";
 
 interface HourlyBalanceProps {
     userId: string;
+    /**
+     * Whether the metrics view is the active top-level view. The view is kept
+     * alive when hidden, so it must not keep refetching the server projection
+     * while the user is elsewhere in the app.
+     */
+    active?: boolean;
 }
 
-const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
+const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId, active = true }) => {
     const { t } = useTranslation();
-    const { tasks } = useAllTasks();
     const { settings } = useSettingsContext();
     const { users, updateUser } = useUsersContext();
     const { userSettings, userId: currentUserId } = useUserSettings();
     const [monthsBack, setMonthsBack] = useState(6);
 
-    const filteredTasks =
-        userId === "unassigned"
-            ? tasks.filter((task) => !task.userId)
-            : userId
-                ? tasks.filter(
-                    (task) =>
-                        task.userId === userId ||
-                        (users.find((u) => u.userId === userId)?.username &&
-                            task.userId === users.find((u) => u.userId === userId)?.username)
-                )
-                : tasks;
-
     const selectedUser = users.find((u) => u.userId === userId);
-    const monthlyBalances = React.useMemo(() => selectedUser?.monthlyBalances || {}, [selectedUser]);
+    // `null` when we cannot prove we hold the full map (see useMonthlyBalances);
+    // the mutating handlers below refuse instead of wiping other stored months.
+    const monthlyBalances = useMonthlyBalances(userId);
 
-    // Use selected user's workload if available, otherwise fallback to settings (which is current user's or default)
-    // We need to pass this to getHistoricalHourlyBalances
-    const userWorkload = selectedUser?.workload ?? settings.userWorkloadPercentage;
-    const effectiveSettings = {
-        ...settings,
-        userWorkloadPercentage: userWorkload,
-        preferredWorkingDays: (selectedUser?.preferredWorkingDays as Record<string, number>) ?? settings.preferredWorkingDays
-    };
+    // Person-level data: the adapter aggregates this user's tasks across every
+    // scope the caller can read, instead of the active view's subtree.
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth() + 1;
+    const metrics = useIndividualMetrics({
+        userId,
+        year: currentYear,
+        month: currentMonth,
+        monthsForward: 6,
+        enabled: active,
+    });
+    const data = metrics.status === 'ready' ? metrics.data : null;
+    const dataPoints = React.useMemo(() => data?.historical ?? [], [data]);
 
-    const data = getHistoricalHourlyBalances(filteredTasks, effectiveSettings, 6, monthlyBalances, userWorkload);
+    // Use selected user's workload if available, otherwise fallback to settings.
+    const userWorkload = data?.workload ?? selectedUser?.workload ?? settings.userWorkloadPercentage;
 
     // Filter data: separate projected from actual, and exclude future months (they belong in Vacations view only)
-    const now = new Date();
-    const currentDescId = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const historyDataUpToCurrentMonth = data.filter(d => !d.projected && d.descId <= currentDescId);
-    const projectedData = data.filter(d => d.projected);
+    const currentDescId = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+    const historyDataUpToCurrentMonth = dataPoints.filter(d => !d.projected && d.descId <= currentDescId);
+    const projectedData = dataPoints.filter(d => d.projected);
     const chartHistoryData = historyDataUpToCurrentMonth.slice(-monthsBack);
     const chartData = chartHistoryData;
 
@@ -69,10 +72,16 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
 
     // Auto-persist previous month if missing (Lazy Persistence)
     useEffect(() => {
-        if (!userId || userId === "unassigned" || !selectedUser) return;
+        // `monthlyBalances` is `null` when we cannot prove we hold the full map;
+        // skipping the write prevents replacing the column with a partial one.
+        if (!userId || userId === "unassigned" || !selectedUser || !monthlyBalances) return;
+        // Only persist from metrics that belong to this user. When the selected
+        // user changes, the hook's previous result is still in state for one
+        // render; writing then would store the previous user's hours in this
+        // user's balance.
+        if (!data || data.userId !== userId) return;
 
-        const now = new Date();
-        const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        const prevDate = new Date(currentYear, currentMonth - 2, 1);
         const prevYear = prevDate.getFullYear();
         const prevMonth = prevDate.getMonth() + 1;
         const prevDescId = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
@@ -91,18 +100,8 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
         // Create the previous month snapshot, or repair one that lost its workload
         // during a month rollover.
         if (!previousBalance || needsRepair) {
-            // Calculate it using the projection logic (which handles past months correctly)
-            // We need to pass the correct settings and tasks
-            // Use effective settings (user workload)
-            const effectiveSettings = {
-                ...settings,
-                userWorkloadPercentage: userWorkload
-            };
+            const projected = dataPoints.find(d => d.descId === prevDescId);
 
-            const projected = getHistoricalHourlyBalances(filteredTasks, effectiveSettings, 0, monthlyBalances, userWorkload)
-                .find(d => d.descId === prevDescId);
-
-            // If we found the data point (which we should as getHistoricalHourlyBalances generates it)
             if (projected) {
                 const newBalance: MonthlyBalanceData = {
                     workload: projected.workload,
@@ -122,10 +121,10 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
                 updateUser(userId, { monthlyBalances: updatedMonthlyBalances });
             }
         }
-    }, [userId, selectedUser, monthlyBalances, filteredTasks, settings, userWorkload, updateUser]);
+    }, [userId, selectedUser, monthlyBalances, data, dataPoints, userWorkload, updateUser, currentYear, currentMonth]);
 
     const handleUpdate = async (descId: string, field: keyof DataPoint, value: number) => {
-        if (!userId || userId === "unassigned") {
+        if (!userId || userId === "unassigned" || !monthlyBalances) {
             return;
         }
 
@@ -146,10 +145,10 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
         if (field === 'workload' || field === 'hoursDone') {
             const [year, month] = descId.split('-').map(Number);
             // Hours due is based on ALL working days (Mon-Fri), NOT preferred days
-            const workingDays = getWorkingDays(year, month, 1, undefined, effectiveSettings.country, effectiveSettings.region);
+            const workingDays = getWorkingDays(year, month, 1, undefined, settings.country, settings.region);
             const workload = field === 'workload' ? value : updatedBalance.workload;
             const hoursDone = field === 'hoursDone' ? value : updatedBalance.hoursDone;
-            const hoursDue = workingDays * (effectiveSettings.hoursToBeDoneByDay ?? 8) * (workload / 100);
+            const hoursDue = workingDays * (settings.hoursToBeDoneByDay ?? 8) * (workload / 100);
             updatedBalance.hourlyBalance = hoursDone - hoursDue;
         }
 
@@ -170,7 +169,7 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
     };
 
     const handleDelete = async (descId: string) => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !monthlyBalances) return;
 
         const updatedMonthlyBalances = { ...monthlyBalances };
         delete updatedMonthlyBalances[descId];
@@ -179,7 +178,7 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
     };
 
     const handleAddPastRecord = async () => {
-        if (!userId || userId === "unassigned") return;
+        if (!userId || userId === "unassigned" || !monthlyBalances) return;
 
         // Find the oldest month in historyData
         const oldestEntry = historyDataUpToCurrentMonth[0];
@@ -193,10 +192,9 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
             targetMonth = date.getMonth() + 1;
         } else {
             // Should not happen as we always have current month, but fallback to now - 1 month
-            const now = new Date();
-            const date = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-            targetYear = date.getFullYear();
-            targetMonth = date.getMonth() + 1;
+            const previousDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+            targetYear = previousDate.getFullYear();
+            targetMonth = previousDate.getMonth() + 1;
         }
 
         const descId = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
@@ -217,45 +215,49 @@ const HourlyBalance: React.FC<HourlyBalanceProps> = ({ userId }) => {
     };
 
     return (
-        <div className="flex flex-col gap-4 h-full">
-            <div className="flex flex-col lg:flex-row gap-6 h-full items-start">
-                <div className="w-full lg:w-1/3 lg:min-w-[300px] flex flex-col order-2 lg:order-1">
-                    {/* Table: newest month at top, oldest at bottom */}
-                    <div className="flex-1 overflow-auto">
-                        <TimetableRawTable
-                            data={[...tableData].reverse()}
-                            onUpdate={handleUpdate}
-                            onDelete={handleDelete}
-                            isRowDeletable={(index) => index === tableData.length - 1 && !hasMoreHistory}
-                        />
-                    </div>
-                    <div className="mt-4 flex flex-col gap-2 justify-center items-center">
-                        {!hasMoreHistory && (
-                            <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={handleAddPastRecord}
-                            >
-                                {t("metrics.hourlyBalance.addPastRecord")}
-                            </Button>
-                        )}
-                        {hasMoreHistory && (
-                            <Button variant="outline" size="sm" onClick={() => setMonthsBack(prev => prev + 6)}>
-                                {t("metrics.hourlyBalance.loadPrevious")}
-                            </Button>
-                        )}
+        <IndividualMetricsBoundary state={metrics}>
+            {() => (
+                <div className="flex flex-col gap-4 h-full">
+                    <div className="flex flex-col lg:flex-row gap-6 h-full items-start">
+                        <div className="w-full lg:w-1/3 lg:min-w-[300px] flex flex-col order-2 lg:order-1">
+                            {/* Table: newest month at top, oldest at bottom */}
+                            <div className="flex-1 overflow-auto">
+                                <TimetableRawTable
+                                    data={[...tableData].reverse()}
+                                    onUpdate={handleUpdate}
+                                    onDelete={handleDelete}
+                                    isRowDeletable={(index) => index === tableData.length - 1 && !hasMoreHistory}
+                                />
+                            </div>
+                            <div className="mt-4 flex flex-col gap-2 justify-center items-center">
+                                {!hasMoreHistory && (
+                                    <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={handleAddPastRecord}
+                                    >
+                                        {t("metrics.hourlyBalance.addPastRecord")}
+                                    </Button>
+                                )}
+                                {hasMoreHistory && (
+                                    <Button variant="outline" size="sm" onClick={() => setMonthsBack(prev => prev + 6)}>
+                                        {t("metrics.hourlyBalance.loadPrevious")}
+                                    </Button>
+                                )}
+                            </div>
+                        </div>
+                        <div className="w-full lg:flex-1 h-[400px] lg:h-[600px] flex flex-col order-1 lg:order-2">
+                            {/* Chart: oldest month on left, newest on right */}
+                            <TimetableChart
+                                data={chartData}
+                                limitUpper={settings.hourlyBalanceLimitUpper}
+                                limitLower={settings.hourlyBalanceLimitLower}
+                            />
+                        </div>
                     </div>
                 </div>
-                <div className="w-full lg:flex-1 h-[400px] lg:h-[600px] flex flex-col order-1 lg:order-2">
-                    {/* Chart: oldest month on left, newest on right */}
-                    <TimetableChart
-                        data={chartData}
-                        limitUpper={settings.hourlyBalanceLimitUpper}
-                        limitLower={settings.hourlyBalanceLimitLower}
-                    />
-                </div>
-            </div>
-        </div>
+            )}
+        </IndividualMetricsBoundary>
     );
 };
 

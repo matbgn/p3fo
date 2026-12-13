@@ -32,7 +32,7 @@ import type { TaskColor } from '@/lib/planner/colors';
  * default color name. Everything is stored at the workspace level so all
  * collaborators share the same vocabulary.
  */
-export const WorkspaceLabelsSettings: React.FC = () => {
+export const WorkspaceLabelsSettings: React.FC<{ hideHeader?: boolean }> = ({ hideHeader = false }) => {
   const { t } = useTranslation();
   const { settings, updateSettings } = useSettingsContext();
   const categories = settings.categories ?? [...DEFAULT_CATEGORIES];
@@ -156,10 +156,12 @@ export const WorkspaceLabelsSettings: React.FC = () => {
 
   return (
     <section className="space-y-3">
-      <div>
-        <h3 className="text-base font-semibold">{t('settings.labels.title')}</h3>
-        <p className="text-sm text-muted-foreground">{t('settings.labels.description')}</p>
-      </div>
+      {!hideHeader && (
+        <div>
+          <h3 className="text-base font-semibold">{t('settings.labels.title')}</h3>
+          <p className="text-sm text-muted-foreground">{t('settings.labels.description')}</p>
+        </div>
+      )}
 
       <ul className="divide-y rounded-lg border" data-test="workspace-label-list">
         {categories.map((name, index) => {

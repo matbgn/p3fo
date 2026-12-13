@@ -1,6 +1,7 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { MetricStatusCard } from "@/components/MetricStatusCard";
+import { metricToneForFailure } from "@/lib/metric-tone";
 import { useTaskMetrics } from "@/hooks/useTaskMetrics";
 import { useSettingsContext } from "@/context/SettingsContext";
 import { calculateFailureRate } from "@/lib/metrics";
@@ -16,32 +17,19 @@ const FailureRateMetric: React.FC = () => {
   const failureRate = calculateFailureRate(tasks, weeksComputation);
 
   const formattedFailureRate = failureRate.toFixed(2);
-
-  const getCardClass = () => {
-    if (failureRate <= failureRateGoal) {
-      return "bg-green-100 border-l-4 border-green-500";
-    }
-    const difference = ((failureRate - failureRateGoal) / failureRateGoal) * 100;
-    if (difference <= 100) {
-      return "bg-orange-100 border-l-4 border-orange-500";
-    }
-    return "bg-red-100 border-l-4 border-red-500";
-  };
+  const tone = metricToneForFailure(failureRate, failureRateGoal);
 
   return (
-    <Card className={`h-42 ${getCardClass()}`}>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm font-medium">{t('metrics.card.failureRateTitle')}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="text-2xl font-bold">
-          {formattedFailureRate}%
-        </div>
-        <CardDescription className="text-xs mt-1">
-          {t('metrics.card.failureRateDescription', { goal: failureRateGoal.toFixed(2), weeks: weeksComputation })}
-        </CardDescription>
-      </CardContent>
-    </Card>
+    <MetricStatusCard
+      title={t('metrics.card.failureRateTitle')}
+      value={`${formattedFailureRate}%`}
+      description={t('metrics.card.failureRateDescription', {
+        goal: failureRateGoal.toFixed(2),
+        weeks: weeksComputation,
+      })}
+      tone={tone}
+      statusLabel={t(`metrics.card.status.${tone}`)}
+    />
   );
 };
 

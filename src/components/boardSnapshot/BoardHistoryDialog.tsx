@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { useToast } from '@/hooks/use-toast';
 import { getPersistenceAdapter } from '@/lib/persistence-factory';
+import { useScope } from '@/hooks/useScope';
 import type {
   BoardSnapshot,
   BoardSnapshotSummary,
@@ -90,6 +91,7 @@ const BoardHistoryDialog: React.FC<BoardHistoryDialogProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const { toast } = useToast();
+  const { scopeId } = useScope();
 
   const [snapshots, setSnapshots] = useState<BoardSnapshotSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -121,7 +123,7 @@ const BoardHistoryDialog: React.FC<BoardHistoryDialogProps> = ({
     setLoadError(null);
     try {
       const adapter = await getPersistenceAdapter();
-      const list = await adapter.listBoardSnapshots(boardType);
+      const list = await adapter.listBoardSnapshots(boardType, scopeId);
       setSnapshots(list);
       setSelected(prev => {
         if (prev && !list.some(snapshot => snapshot.id === prev.id)) {
@@ -134,7 +136,7 @@ const BoardHistoryDialog: React.FC<BoardHistoryDialogProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [boardType]);
+  }, [boardType, scopeId]);
 
   useEffect(() => {
     if (open) {
@@ -201,6 +203,7 @@ const BoardHistoryDialog: React.FC<BoardHistoryDialogProps> = ({
       const adapter = await getPersistenceAdapter();
       const created = await adapter.createBoardSnapshot({
         boardType,
+        scopeCircleId: scopeId,
         title,
         createdBy: currentUserId,
         createdByLabel: currentUserLabel,
@@ -311,6 +314,7 @@ const BoardHistoryDialog: React.FC<BoardHistoryDialogProps> = ({
         try {
           await adapter.createBoardSnapshot({
             boardType,
+            scopeCircleId: scopeId,
             title: defaultSnapshotTitle(
               'before-restore',
               new Date(),

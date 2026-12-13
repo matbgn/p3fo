@@ -837,7 +837,7 @@ const VotingPage: React.FC = () => {
           className="bg-red-600 hover:bg-red-700"
         >
           <Plus className="w-4 h-4 mr-2" />
-          {tt("voting.newPrefix")} {activeTab === "consultations" ? t.pages.newConsultation : t.pages.newDecision}
+          {activeTab === "consultations" ? t.pages.newConsultation : t.pages.newDecision}
         </Button>
       </div>
 

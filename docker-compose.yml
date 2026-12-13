@@ -9,11 +9,28 @@ services:
       - "5173:5173"
     environment:
       - NODE_ENV=production
+      # No default: leave P3FO_AUTH_MODE unset unless the operator sets it so the
+      # production fail-closed guard applies. Set `oidc` (with the P3FO_OIDC_*
+      # variables) to require login, or explicitly `none` for a trusted local
+      # deployment. Defaulting to `none` here would start an unauthenticated
+      # production container and override OIDC auto-detection.
+      - P3FO_AUTH_MODE=${P3FO_AUTH_MODE}
       - PORT=5173
       - VITE_BASE_URL=${VITE_BASE_URL:-/}
       - P3FO_DB_CLIENT=${P3FO_DB_CLIENT:-sqlite}
       - P3FO_DB_SQLITE_FILE=${P3FO_DB_SQLITE_FILE:-/home/nonroot/data/p3fo.db}
       - P3FO_DB_URL=${P3FO_DB_URL}
+      # Forward the OIDC/session config so the production fail-closed guard is
+      # satisfiable: without these the container can only start with
+      # P3FO_AUTH_MODE=none. Set them on the host (or via an env_file) to log in.
+      - P3FO_PUBLIC_ORIGIN=${P3FO_PUBLIC_ORIGIN}
+      - P3FO_SESSION_SECRET=${P3FO_SESSION_SECRET}
+      - P3FO_OIDC_ISSUER=${P3FO_OIDC_ISSUER}
+      - P3FO_OIDC_CLIENT_ID=${P3FO_OIDC_CLIENT_ID}
+      - P3FO_OIDC_CLIENT_SECRET=${P3FO_OIDC_CLIENT_SECRET}
+      - P3FO_OIDC_REDIRECT_URI=${P3FO_OIDC_REDIRECT_URI}
+      - P3FO_OIDC_SCOPES=${P3FO_OIDC_SCOPES}
+      - P3FO_ALLOW_FIRST_LOGIN_OWNER=${P3FO_ALLOW_FIRST_LOGIN_OWNER}
     volumes:
       - p3fo_data:/home/nonroot/data
     healthcheck:

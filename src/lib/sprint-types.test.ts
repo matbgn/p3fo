@@ -1,20 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MIN_WELLBEING_RESPONDENTS,
+  RETRO_CONTRIBUTION_MAX_LENGTH,
   SPRINT_CHECKLIST,
   aggregateWellbeing,
   applyClose,
+  applyReopen,
   buildBurndown,
   buildNextDraft,
   buildScopeSnapshot,
+  buildSprintCurationReport,
+  buildSprintRetroStatus,
   buildWellbeingAggregate,
   computeCapacity,
   computeSprintMetrics,
   createEmptyMetrics,
+  groupRetroContributions,
+  normalizeRetroContribution,
   planAutoClose,
   reconcileChecklist,
+  reopenBlockedReason,
   resolveAutoCloseDueAt,
+  resolveScopeOutcome,
+  scopeSprintTargetUpdates,
   type SprintEntity,
+  type SprintRetroContribution,
+  type SprintStateEntity,
   type SprintTaskLike,
 } from './sprint-types';
 import { sweepSprintState } from './sprint-autoclose';
@@ -49,6 +59,7 @@ function task(overrides: Partial<SprintTaskLike> & { id: string }): SprintTaskLi
     impact: false,
     category: 'Development',
     children: [],
+    priority: 5,
     ...overrides,
   };
 }
@@ -253,23 +264,17 @@ describe('auto-close', () => {
     expect(aggregate.score).toBe(50);
   });
 
-  it('suppresses wellbeing aggregates below three respondents', () => {
-    expect(MIN_WELLBEING_RESPONDENTS).toBe(3);
-    expect(
-      buildWellbeingAggregate([
-        [5, 5, 5, 5, 5],
-        [0, 0, 0, 0, 0],
-      ]),
-    ).toBeNull();
-    const aggregate = buildWellbeingAggregate([
-      [5, 5, 5, 5, 5],
-      [0, 0, 0, 0, 0],
-      [1, 1, 1, 1, 1],
-    ]);
+  it('aggregates a single respondent so a solo team gets a WHO-5 score', () => {
+    const aggregate = buildWellbeingAggregate([[5, 4, 3, 2, 1]]);
     expect(aggregate).not.toBeNull();
-    expect(aggregate?.count).toBe(3);
-    expect(aggregate?.meanRaw).toBe(10);
-    expect(aggregate?.score).toBe(40);
+    expect(aggregate?.count).toBe(1);
+    expect(aggregate?.meanRaw).toBe(15);
+    expect(aggregate?.score).toBe(60);
+  });
+
+  it('returns null when nobody answered', () => {
+    expect(buildWellbeingAggregate([])).toBeNull();
+    expect(buildWellbeingAggregate([[]])).toBeNull();
   });
 
   it('closes with outcomes and computes velocity against the frozen target', () => {
@@ -454,29 +459,328 @@ describe('auto-close sweep', () => {
   });
 });
 
+describe('sprint snapshot', () => {
+  it('captures burndown and automatic curation at close', () => {
+    const now = Date.parse('2026-10-31T00:00:00Z');
+    const tasks = [
+      task({
+        id: 'parent',
+        triageStatus: 'Done',
+        difficulty: 5,
+        impact: true,
+        completedAt: Date.parse('2026-10-20T10:00:00Z'),
+        updatedAt: Date.parse('2026-10-20T10:00:00Z'),
+      }),
+      task({ id: 'child', triageStatus: 'Ready', difficulty: 2, parentId: 'parent' }),
+      task({ id: 'blocked', triageStatus: 'Blocked', difficulty: 3 }),
+      task({ id: 'stale', triageStatus: 'Ready', difficulty: 1, updatedAt: now - 40 * DAY }),
+      task({ id: 'backlog', triageStatus: 'Backlog', difficulty: 2 }),
+      task({ id: 'big', triageStatus: 'Ready', difficulty: 13 }),
+      task({ id: 'outside', triageStatus: 'Ready', difficulty: 2, sprintTarget: true }),
+      task({ id: 'noprio', triageStatus: 'Ready', difficulty: 2, priority: 0 }),
+      task({ id: 'nopoints', triageStatus: 'Ready', difficulty: 0 }),
+    ];
+    const entity = sprint({ scope: buildScopeSnapshot(['parent', 'child'], tasks) });
+    const closed = applyClose(
+      entity,
+      tasks,
+      { child: 'carried' },
+      42,
+      'manual',
+      new Date(now).toISOString(),
+    );
+
+    expect(closed.snapshot).toBeDefined();
+    expect(closed.snapshot?.burndown.length).toBeGreaterThan(0);
+    const checks = closed.snapshot?.curation.checks ?? [];
+    const count = (id: string) => checks.find((check) => check.id === id)?.count;
+    expect(count('doneOpenSubtasks')).toBe(1);
+    expect(count('blocked')).toBe(1);
+    expect(count('stale')).toBe(1);
+    expect(count('backlog')).toBe(1);
+    expect(count('overEightPoints')).toBe(1);
+    expect(count('outsideSprintTargets')).toBe(1);
+    expect(count('missingPriority')).toBe(1);
+    expect(count('missingPoints')).toBe(1);
+    expect(closed.snapshot?.curation.doneInSprint).toBe(1);
+    expect(closed.snapshot?.curation.donePointsInSprint).toBe(5);
+  });
+
+  it('keeps the live report independent from snapshot storage', () => {
+    const tasks = [task({ id: 'a', triageStatus: 'Ready', difficulty: 3 })];
+    const entity = sprint({ scope: buildScopeSnapshot(['a'], tasks) });
+    const report = buildSprintCurationReport(entity, tasks);
+    expect(report.checks).toHaveLength(8);
+    expect(report.doneInWindow).toBe(0);
+  });
+
+  it('sizes parents by rolled-up points and does not flag them as missing points', () => {
+    const tasks = [
+      // Parent with no own estimate: its points derive from the children.
+      task({ id: 'epic' }),
+      task({ id: 'leaf-a', difficulty: 5, parentId: 'epic' }),
+      task({ id: 'leaf-b', difficulty: 5, parentId: 'epic' }),
+    ];
+    const report = buildSprintCurationReport(sprint(), tasks);
+    const checks = new Map(report.checks.map((check) => [check.id, check]));
+
+    expect(checks.get('overEightPoints')?.samples.map((sample) => sample.id)).toEqual(['epic']);
+    expect(checks.get('missingPoints')?.count).toBe(0);
+  });
+
+  it('counts only Done tasks as completed in the window', () => {
+    const tasks = [
+      task({
+        id: 'done',
+        triageStatus: 'Done',
+        completedAt: inRange,
+        terminationDate: inRange,
+      }),
+      // An open card mirrors its due date into terminationDate; it was not
+      // completed and must not inflate doneInWindow.
+      task({ id: 'open-due', triageStatus: 'Ready', terminationDate: inRange }),
+    ];
+    const entity = sprint({ scope: buildScopeSnapshot(['done', 'open-due'], tasks) });
+    const report = buildSprintCurationReport(entity, tasks);
+    expect(report.doneInWindow).toBe(1);
+  });
+});
+
+describe('scope outcome to sprintTarget flag', () => {
+  it('shares the legacy outcome resolver so labels and flags cannot disagree', () => {
+    const legacyCarried = {
+      taskId: 'a',
+      title: 'A',
+      points: 3,
+      userId: null,
+      statusAtCommit: 'Ready',
+    };
+    const legacyDone = {
+      taskId: 'b',
+      title: 'B',
+      points: 2,
+      userId: null,
+      statusAtCommit: 'Done',
+    };
+    expect(resolveScopeOutcome(legacyCarried)).toBe('carried');
+    expect(resolveScopeOutcome(legacyDone)).toBe('done');
+    expect(scopeSprintTargetUpdates([legacyCarried, legacyDone])).toEqual([
+      { id: 'a', sprintTarget: true },
+      { id: 'b', sprintTarget: false },
+    ]);
+  });
+});
+
 describe('sprint checklist migration', () => {
-  it('maps an unambiguous legacy key to the renamed item', () => {
+  it('maps an explicitly renamed legacy key to the current item', () => {
     const currentIds = SPRINT_CHECKLIST.map((item) => item.id);
     const checklist: Record<string, boolean> = Object.fromEntries(
       currentIds
         .filter((id) => id !== 'curation.externalIssues')
         .map((id) => [id, true]),
     );
-    checklist['curation.legacy'] = true;
+    checklist['curation.zammad'] = true;
 
     const migrated = reconcileChecklist(checklist);
 
     expect(migrated['curation.externalIssues']).toBe(true);
-    expect(migrated['curation.legacy']).toBeUndefined();
-    for (const id of currentIds.filter((id) => id !== 'curation.externalIssues')) {
+    expect(migrated['curation.zammad']).toBeUndefined();
+    for (const id of currentIds) {
       expect(migrated[id]).toBe(true);
     }
   });
 
-  it('does not guess when legacy and missing counts differ', () => {
-    const migrated = reconcileChecklist({ 'curation.legacy': true });
+  it('does not remap a removed id onto a surviving item', () => {
+    // Under the old positional reconciliation a single checked removed id was
+    // moved onto the one missing current curation item. That silently transferred
+    // a checked state to an unrelated check.
+    const currentIds = SPRINT_CHECKLIST.map((item) => item.id);
+    const checklist: Record<string, boolean> = Object.fromEntries(
+      currentIds
+        .filter((id) => id !== 'curation.externalIssues')
+        .map((id) => [id, true]),
+    );
+    checklist['curation.stale'] = true;
+
+    const migrated = reconcileChecklist(checklist);
 
     expect(migrated['curation.externalIssues']).toBeUndefined();
-    expect(migrated['curation.legacy']).toBe(true);
+  });
+});
+
+describe('sprint reopen', () => {
+  const tasks = [
+    task({ id: 'a', triageStatus: 'Done', difficulty: 5, terminationDate: inRange }),
+    task({ id: 'b', triageStatus: 'Ready', difficulty: 3 }),
+  ];
+
+  function closedSprint(overrides: Partial<SprintEntity> = {}): SprintEntity {
+    const scope = buildScopeSnapshot(['a', 'b'], tasks);
+    return applyClose(
+      sprint({ scope, ...overrides }),
+      tasks,
+      { b: 'carried' },
+      0,
+      'manual',
+      '2026-11-01T00:00:00Z',
+    );
+  }
+
+  function state(sprints: SprintEntity[], activeSprintId: string | null = null): SprintStateEntity {
+    return {
+      scopeCircleId: 'root',
+      sprints,
+      activeSprintId,
+      draftSprintId: null,
+      updatedAt: '2026-11-01T00:00:00Z',
+    };
+  }
+
+  it('clears close artifacts and derived outcomes so the next close recaptures', () => {
+    const closed = closedSprint({
+      drivingMetrics: {
+        capturedAt: '2026-11-01T00:00:00Z',
+        speed: 1,
+        speedGoal: 3,
+        quality: 0,
+        qualityGoal: 5,
+        effectiveness: 70,
+        effectivenessGoal: 60,
+        impact: 10,
+        impactGoal: 20,
+        who5: null,
+        who5Count: 0,
+        source: 'close',
+      },
+      autoClose: {
+        enabled: true,
+        graceHours: 24,
+        dueAt: 0,
+        policy: 'preselected',
+        createNextDraft: true,
+        notify: true,
+        armedBy: 'user-1',
+        armedAt: '2026-10-03T00:00:00Z',
+        status: 'skipped',
+      },
+    });
+
+    const reopened = applyReopen(closed, tasks, 0, '2026-11-02T00:00:00Z');
+
+    expect(reopened.status).toBe('active');
+    expect(reopened.closedAt).toBeUndefined();
+    expect(reopened.closedBy).toBeUndefined();
+    expect(reopened.drivingMetrics).toBeUndefined();
+    expect(reopened.snapshot).toBeUndefined();
+    expect(
+      reopened.scope.every((item) => item.outcome === undefined && item.pointsAtClose === undefined),
+    ).toBe(true);
+    expect(reopened.autoClose?.status).toBe('skipped');
+    expect(reopened.metrics).toBeDefined();
+  });
+
+  it('allows reopening the latest closed sprint, including past a newer draft', () => {
+    const closed = closedSprint();
+    const draft = sprint({ id: 'draft-1', status: 'draft', startDate: '2026-11-01', endDate: '2026-11-28' });
+    expect(reopenBlockedReason(state([closed, draft]), closed)).toBeNull();
+  });
+
+  it('refuses to reopen a sprint a later sprint has replaced', () => {
+    const closed = closedSprint();
+    const later = sprint({ id: 'later-1', status: 'closed', startDate: '2026-12-01', endDate: '2026-12-28' });
+    expect(reopenBlockedReason(state([closed, later]), closed)).toMatch(/later sprint/i);
+  });
+
+  it('refuses non-closed sprints and reopening while another sprint is active', () => {
+    const closed = closedSprint();
+    expect(reopenBlockedReason(state([closed], 'another'), closed)).toMatch(/active/i);
+    const draft = sprint({ id: 'draft-2', status: 'draft' });
+    expect(reopenBlockedReason(state([draft]), draft)).toMatch(/closed/i);
+  });
+});
+
+describe('sprint retro contributions', () => {
+  it('normalizes and bounds each field', () => {
+    const normalized = normalizeRetroContribution({
+      gladSadMad: '  glad  ',
+      deviations: 42,
+      improvements: 'x'.repeat(RETRO_CONTRIBUTION_MAX_LENGTH + 10),
+    });
+    expect(normalized.gladSadMad).toBe('glad');
+    expect(normalized.deviations).toBe('');
+    expect(normalized.improvements).toHaveLength(RETRO_CONTRIBUTION_MAX_LENGTH);
+    expect(normalized.appreciated).toBe('');
+    expect(normalized.todos).toBe('');
+  });
+
+  it('groups non-empty entries by prompt sorted by trigram', () => {
+    const contributions: SprintRetroContribution[] = [
+      {
+        sprintId: 's',
+        userId: 'u2',
+        trigram: 'ZZZ',
+        username: 'Zoe',
+        gladSadMad: 'second',
+        deviations: '',
+        improvements: '',
+        appreciated: '',
+        todos: '',
+        updatedAt: 't',
+      },
+      {
+        sprintId: 's',
+        userId: 'u1',
+        trigram: 'AAA',
+        username: 'Ann',
+        gladSadMad: 'first',
+        deviations: 'deviation',
+        improvements: '',
+        appreciated: '',
+        todos: 'todo',
+        updatedAt: 't',
+      },
+    ];
+    const grouped = groupRetroContributions(contributions);
+
+    const glad = grouped.find((group) => group.key === 'gladSadMad');
+    expect(glad?.entries.map((entry) => entry.trigram)).toEqual(['AAA', 'ZZZ']);
+    expect(glad?.entries.map((entry) => entry.text)).toEqual(['first', 'second']);
+
+    const deviations = grouped.find((group) => group.key === 'deviations');
+    expect(deviations?.entries).toHaveLength(1);
+    expect(deviations?.entries[0]).toMatchObject({ userId: 'u1', text: 'deviation' });
+
+    expect(grouped.find((group) => group.key === 'improvements')?.entries).toHaveLength(0);
+  });
+
+  it('reveals only the caller’s draft until the sprint is closed', () => {
+    const records = [
+      { userId: 'u1', fields: { gladSadMad: 'mine' }, updatedAt: 't1' },
+      { userId: 'u2', fields: { gladSadMad: 'theirs' }, updatedAt: 't2' },
+    ];
+    const authors = new Map([
+      ['u1', { trigram: 'AAA', username: 'Ann' }],
+      ['u2', { trigram: 'BBB', username: 'Bob' }],
+    ]);
+
+    const active = buildSprintRetroStatus({
+      sprintId: 's',
+      status: 'active',
+      viewerId: 'u1',
+      records,
+      authors,
+    });
+    expect(active.mine).toMatchObject({ userId: 'u1', trigram: 'AAA', gladSadMad: 'mine' });
+    expect(active.contributions).toEqual([]);
+
+    const closed = buildSprintRetroStatus({
+      sprintId: 's',
+      status: 'closed',
+      viewerId: 'u1',
+      records,
+      authors,
+    });
+    expect(closed.contributions.map((entry) => entry.userId)).toEqual(['u1', 'u2']);
+    expect(closed.contributions[1]).toMatchObject({ trigram: 'BBB', gladSadMad: 'theirs' });
   });
 });

@@ -12,6 +12,7 @@ import {
   parseDateOnly,
   planAutoClose,
   previousClosedTargetPoints,
+  scopeSprintTargetUpdates,
   toDateOnly,
 } from './sprint-types.js';
 
@@ -139,8 +140,8 @@ export function sweepSprintState(
       drafts.push(draft);
     }
 
-    closed.scope.forEach((item) => {
-      taskFlagUpdates[item.taskId] = item.outcome === 'carried';
+    scopeSprintTargetUpdates(closed.scope).forEach((update) => {
+      taskFlagUpdates[update.id] = update.sprintTarget;
     });
     if (draft) {
       draft.scope.forEach((item) => {

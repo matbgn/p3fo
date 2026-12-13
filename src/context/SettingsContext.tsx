@@ -7,7 +7,7 @@ import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG, PomodoroConfig, Foc
 import { DEFAULT_TRAVELER_CONFIG, TravelerConfig } from '@/lib/traveler-types';
 import { DEFAULT_CATEGORIES, type ColorLabels } from '@/lib/workspace-taxonomy';
 import { normalizePreferredDays } from '@/utils/scheduler-utils';
-import { yAppSettings, isCollaborationEnabled, doc } from '@/lib/collaboration';
+import { yAppSettings, isCollaborationEnabled, transactResource } from '@/lib/collaboration';
 import { eventBus } from '@/lib/events';
 import { setWipLimit } from '@/lib/wip-limit';
 
@@ -520,7 +520,7 @@ export const SettingsProvider: React.FC<{ children: ReactNode }> = ({ children }
                 eventBus.publish('appSettingsChanged');
 
                 if (isCollaborationEnabled()) {
-                    doc.transact(() => {
+                    transactResource('workspace', () => {
                         for (const [key, value] of Object.entries(appUpdates)) {
                             yAppSettings.set(key, JSON.stringify(value));
                         }

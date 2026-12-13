@@ -15,6 +15,7 @@ import {
   SprintStateEntity,
   SprintTaskLike,
   addDaysToDateOnly,
+  attachDrivingMetricsToNewlyClosed,
   buildNextDraft,
   buildScopeSnapshot,
   buildSprintTasks,
@@ -27,13 +28,19 @@ import {
   nextWorkingDay,
   previousClosedTargetPoints,
   resolveAutoCloseDueAt,
+  resolveScopeOutcome,
   sprintNameFor,
   toDateOnly,
+  toSprintTask as projectSprintTask,
 } from '@/lib/sprint-types';
 import { sweepSprintState } from '@/lib/sprint-autoclose';
+import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from '@/lib/driving-metrics';
+import { toMetricTasks } from '@/lib/metrics';
+import { getActiveScopeId, isScopeInActiveScope, isScopeReady } from '@/lib/scope-state';
+import { useScope } from '@/hooks/useScope';
 import { getPreferredWorkingDaysInRange } from '@/utils/workingdays';
 
-let sprintState: SprintStateEntity = createEmptySprintState();
+let sprintState: SprintStateEntity = createEmptySprintState(getActiveScopeId());
 let hydrated = false;
 let persistTail: Promise<unknown> = Promise.resolve();
 let pendingPersists = 0;
@@ -65,6 +72,7 @@ const getSnapshot = () => sprintState;
  * task change the way `useSprints()` would.
  */
 async function sweepSprintStateNow(timeZone: string) {
+  if (!isScopeReady()) return null;
   const adapter = await getPersistenceAdapter();
   // Do not replace optimistic state while an edit is still being persisted.
   if (pendingPersists > 0) return null;
@@ -72,9 +80,9 @@ async function sweepSprintStateNow(timeZone: string) {
     // The server scheduler is authoritative in HTTP mode; refresh instead of
     // running a second sweep that could overwrite newer server state.
     try {
-      const stored = await adapter.getSprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
       if (!hydrated) {
-        sprintState = stored ?? createEmptySprintState();
+        sprintState = stored ?? createEmptySprintState(getActiveScopeId());
         confirmedUpdatedAt = sprintState.updatedAt;
         hydrated = true;
         emit();
@@ -97,8 +105,8 @@ async function sweepSprintStateNow(timeZone: string) {
   // the persisted document here before running the catch-up sweep.
   if (!hydrated) {
     try {
-      const stored = await adapter.getSprintState();
-      sprintState = stored ?? createEmptySprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
+      sprintState = stored ?? createEmptySprintState(getActiveScopeId());
       confirmedUpdatedAt = sprintState.updatedAt;
       hydrated = true;
       emit();
@@ -108,7 +116,9 @@ async function sweepSprintStateNow(timeZone: string) {
     }
   }
 
-  const taskList = buildSprintTasks(await adapter.listTasks());
+  const entities = await adapter.listTasks();
+  const scopedEntities = entities.filter((task) => isScopeInActiveScope(task.scopeCircleId));
+  const taskList = buildSprintTasks(scopedEntities);
   if (taskList.length === 0) return null;
   const result = sweepSprintState(sprintState, taskList, Date.now(), timeZone);
   if (!result.changed) return result;
@@ -122,9 +132,45 @@ async function sweepSprintStateNow(timeZone: string) {
       (update) => Boolean(taskById.get(update.id)?.sprintTarget) !== update.sprintTarget,
     );
     if (changed.length > 0) await adapter.bulkUpdateSprintTargets(changed);
-    await adapter.updateSprintState(result.state);
-    sprintState = result.state;
-    confirmedUpdatedAt = result.state.updatedAt;
+
+    let nextState = result.state;
+    // Shared analytics reads, resolved lazily so a sweep that closes nothing
+    // does no extra queries. The shared helper only calls back for sprints that
+    // actually transitioned to closed.
+    const buildCaptureContext = async () => {
+      const { appSettings, users, qli } = await resolveClientCloseAnalytics(adapter);
+      return { appSettings, users, qli, metricTasks: toMetricTasks(scopedEntities) };
+    };
+    let captureContext: ReturnType<typeof buildCaptureContext> | null = null;
+    const getCaptureContext = () => {
+      if (!captureContext) captureContext = buildCaptureContext();
+      return captureContext;
+    };
+    // Capture failures must not abort persisting the close itself.
+    try {
+      nextState = await attachDrivingMetricsToNewlyClosed(
+        result.state,
+        result.closedSprintIds,
+        async (sprint) => {
+          const { appSettings, users, qli, metricTasks } = await getCaptureContext();
+          const who5 = await adapter.getSprintWellbeing(sprint.id, '');
+          return captureSprintDrivingMetrics({
+            tasks: metricTasks,
+            users,
+            settings: appSettings,
+            effectiveness: qli?.score ?? null,
+            ...who5CaptureFields(who5.aggregate),
+            capturedAt: sprint.updatedAt,
+          });
+        },
+      );
+    } catch (error) {
+      console.error('Error capturing sprint driving metrics:', error);
+    }
+
+    await adapter.updateSprintState({ ...nextState, scopeCircleId: getActiveScopeId() });
+    sprintState = nextState;
+    confirmedUpdatedAt = nextState.updatedAt;
     emit();
     await loadTasks();
     result.notifications.forEach((message) => toast.info(message));
@@ -136,22 +182,11 @@ async function sweepSprintStateNow(timeZone: string) {
 }
 
 export function toSprintTask(task: Task): SprintTaskLike {
-  return {
-    id: task.id,
-    title: task.title,
-    triageStatus: task.triageStatus,
-    impact: task.impact,
-    category: task.category,
-    difficulty: task.difficulty,
-    sprintTarget: task.sprintTarget,
-    terminationDate: task.terminationDate ?? null,
-    completedAt: task.completedAt ?? null,
-    userId: task.userId ?? null,
-    parentId: task.parentId ?? null,
-    children: task.children,
-    // Match buildSprintTasks: unset priority is the default 0, not "last".
-    priority: task.priority ?? 0,
-  };
+  // Delegate to the shared projection so a field added to SprintTaskLike cannot
+  // reach the server/browser close path while the live ceremony silently keeps
+  // the old shape. `children` comes from the client store here because a single
+  // task does not carry the whole parent/child list.
+  return projectSprintTask(task, task.children ?? []);
 }
 
 export function useSprints() {
@@ -159,30 +194,45 @@ export function useSprints() {
   const { reloadTasks } = useTasks();
   const { tasks: allTasks, isFullList } = useAllTasks();
   const { settings } = useSettingsContext();
+  const { scopeId, ready: scopeReady } = useScope();
   const { userId } = useCurrentUser();
   const [loading, setLoading] = React.useState(!hydrated);
 
-  const tasks = React.useMemo(() => allTasks.map(toSprintTask), [allTasks]);
+  const tasks = React.useMemo(
+    () => allTasks
+      .filter((task) => isScopeInActiveScope(task.scopeCircleId))
+      .map(toSprintTask),
+    [allTasks],
+  );
   const tasksRef = React.useRef(tasks);
   tasksRef.current = tasks;
   const isFullListRef = React.useRef(isFullList);
   isFullListRef.current = isFullList;
 
-  const persist = React.useCallback(async (next: SprintStateEntity) => {
+  const persist = React.useCallback(async (next: SprintStateEntity): Promise<boolean> => {
     sprintState = next;
     emit();
 
     // Captured now: if a conflict refresh happens before this write runs, the
     // body below belongs to the pre-refresh document and must be dropped.
     const epoch = persistEpoch;
+    // Callers (e.g. the retro save) must be able to tell a failed write from a
+    // successful one; this helper swallows the error to keep the optimistic UI,
+    // so report the outcome explicitly instead of resolving as success.
+    let saved = true;
     const run = async () => {
-      if (epoch !== persistEpoch) return;
+      if (epoch !== persistEpoch) {
+        // A concurrent refresh superseded this write; it was not persisted.
+        saved = false;
+        return;
+      }
       const baseUpdatedAt = confirmedUpdatedAt;
       try {
         const adapter = await getPersistenceAdapter();
-        await adapter.updateSprintState(next, { baseUpdatedAt });
+        await adapter.updateSprintState({ ...next, scopeCircleId: getActiveScopeId() }, { baseUpdatedAt });
         confirmedUpdatedAt = next.updatedAt;
       } catch (error) {
+        saved = false;
         console.error('Error persisting sprint state:', error);
         toast.error('Could not save the sprint state');
         const message = error instanceof Error ? error.message : '';
@@ -191,7 +241,7 @@ export function useSprints() {
           // of leaving this client stuck on a stale document.
           try {
             const adapter = await getPersistenceAdapter();
-            const stored = await adapter.getSprintState();
+            const stored = await adapter.getSprintState(getActiveScopeId());
             if (stored) {
               sprintState = stored;
               confirmedUpdatedAt = stored.updatedAt;
@@ -215,13 +265,18 @@ export function useSprints() {
     } finally {
       pendingPersists -= 1;
     }
+    return saved;
   }, []);
 
   const load = React.useCallback(async () => {
+    if (!isScopeReady()) {
+      setLoading(false);
+      return;
+    }
     try {
       const adapter = await getPersistenceAdapter();
-      const stored = await adapter.getSprintState();
-      sprintState = stored ?? createEmptySprintState();
+      const stored = await adapter.getSprintState(getActiveScopeId());
+      sprintState = stored ?? createEmptySprintState(getActiveScopeId());
       confirmedUpdatedAt = sprintState.updatedAt;
       hydrated = true;
       emit();
@@ -233,8 +288,9 @@ export function useSprints() {
   }, []);
 
   React.useEffect(() => {
+    if (!scopeReady || !scopeId || !isScopeReady()) return;
     if (!hydrated) void load();
-  }, [load]);
+  }, [load, scopeId, scopeReady]);
 
   const buildCapacity = React.useCallback(
     (input: {
@@ -250,7 +306,7 @@ export function useSprints() {
       const workingDays = getPreferredWorkingDaysInRange(start, end, undefined).totalDays;
       return computeCapacity({
         theoreticalPoints: input.theoreticalPoints ?? 70,
-        // The wiki's practice % is a team-level planning input. It is not the
+        // The practice % is a team-level planning input. It is not the
         // paid workload field and must not be summed across workspace users.
         practicePct: input.practicePct ?? DEFAULT_PRACTICE_PCT,
         eftCount: input.eftCount ?? 1,
@@ -266,7 +322,7 @@ export function useSprints() {
     // reports when it holds the complete workspace list instead.
     if (isFullListRef.current) return tasksRef.current;
     const adapter = await getPersistenceAdapter();
-    return buildSprintTasks(await adapter.listTasks());
+    return buildSprintTasks((await adapter.listTasks()).filter((task) => isScopeInActiveScope(task.scopeCircleId)));
   }, []);
 
   const computeNextDraftCapacity = React.useCallback(
@@ -286,9 +342,9 @@ export function useSprints() {
   );
 
   const updateSprint = React.useCallback(
-    async (id: string, patch: Partial<SprintEntity>) => {
+    async (id: string, patch: Partial<SprintEntity>): Promise<boolean> => {
       const sprint = sprintState.sprints.find((candidate) => candidate.id === id);
-      if (!sprint) return;
+      if (!sprint) return false;
       const now = new Date().toISOString();
       let nextSprint: SprintEntity = { ...sprint, ...patch, updatedAt: now };
       if (patch.startDate || patch.endDate) {
@@ -337,7 +393,7 @@ export function useSprints() {
         sprints: sprintState.sprints.map((candidate) => (candidate.id === id ? nextSprint : candidate)),
         updatedAt: now,
       };
-      await persist(next);
+      return persist(next);
     },
     [buildCapacity, computeNextDraftCapacity, getTaskSnapshot, persist, settings.timezone],
   );
@@ -421,7 +477,7 @@ export function useSprints() {
       if (!sprint || sprint.status !== 'closed') return null;
       const taskList = await getTaskSnapshot();
       const carriedTaskIds = sprint.scope
-        .filter((item) => item.outcome === 'carried')
+        .filter((item) => resolveScopeOutcome(item) === 'carried')
         .map((item) => item.taskId);
       const draft = buildNextDraft(
         sprint,
@@ -457,6 +513,7 @@ export function useSprints() {
           id,
           outcomes,
           settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
         );
         sprintState = next;
         confirmedUpdatedAt = next.updatedAt;
@@ -472,7 +529,7 @@ export function useSprints() {
           // instead of leaving the client stuck on a stale sprint.
           try {
             const adapter = await getPersistenceAdapter();
-            const stored = await adapter.getSprintState();
+            const stored = await adapter.getSprintState(getActiveScopeId());
             if (stored) {
               sprintState = stored;
               emit();
@@ -497,7 +554,12 @@ export function useSprints() {
       }
       try {
         const adapter = await getPersistenceAdapter();
-        const next = await adapter.startSprint(id, undefined, settings.timezone ?? 'Europe/Zurich');
+        const next = await adapter.startSprint(
+          id,
+          undefined,
+          settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
+        );
         sprintState = next;
         confirmedUpdatedAt = next.updatedAt;
         emit();
@@ -505,6 +567,46 @@ export function useSprints() {
       } catch (error) {
         console.error('Error starting sprint:', error);
         toast.error(error instanceof Error ? error.message : 'Could not start the sprint');
+      }
+    },
+    [reloadTasks, settings.timezone],
+  );
+
+  const reopenSprint = React.useCallback(
+    async (id: string): Promise<boolean> => {
+      const sprint = sprintState.sprints.find((candidate) => candidate.id === id);
+      if (!sprint || sprint.status !== 'closed') return false;
+      try {
+        const adapter = await getPersistenceAdapter();
+        const next = await adapter.reopenSprint(
+          id,
+          settings.timezone ?? 'Europe/Zurich',
+          getActiveScopeId(),
+        );
+        sprintState = next;
+        confirmedUpdatedAt = next.updatedAt;
+        emit();
+        await reloadTasks();
+        return true;
+      } catch (error) {
+        console.error('Error reopening sprint:', error);
+        toast.error(error instanceof Error ? error.message : 'Could not reopen the sprint');
+        const message = error instanceof Error ? error.message : '';
+        if (message.includes('409')) {
+          // A concurrent writer changed the state; converge on the persisted
+          // version instead of leaving the client on a stale sprint.
+          try {
+            const adapter = await getPersistenceAdapter();
+            const stored = await adapter.getSprintState(getActiveScopeId());
+            if (stored) {
+              sprintState = stored;
+              emit();
+            }
+          } catch (refreshError) {
+            console.error('Error refreshing sprint state after reopen conflict:', refreshError);
+          }
+        }
+        return false;
       }
     },
     [reloadTasks, settings.timezone],
@@ -598,6 +700,7 @@ export function useSprints() {
     setScope,
     closeSprint,
     startSprint,
+    reopenSprint,
     armAutoClose,
     disarmAutoClose,
     sweepNow,

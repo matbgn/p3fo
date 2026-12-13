@@ -4,6 +4,7 @@ import { getRandomUsername } from '@/lib/username-generator';
 import { eventBus } from '@/lib/events';
 import { yUserSettings, isCollaborationEnabled } from '@/lib/collaboration';
 import { MonthlyBalanceData, UserSettingsEntity } from '@/lib/persistence-types';
+import type { ManualDrivingMetricsReport } from '@/lib/sprint-types';
 import { UserContext } from './UserContextDefinition';
 
 /** Map a persisted UserSettingsEntity (from UserContext) into the UI shape.
@@ -13,6 +14,7 @@ const entityToUserSettings = (settings: UserSettingsEntity): UserSettings => ({
     logo: settings.logo,
     hasCompletedOnboarding: settings.hasCompletedOnboarding,
     monthlyBalances: settings.monthlyBalances || {},
+    drivingMetricsReports: settings.drivingMetricsReports,
     cardCompactness: settings.cardCompactness ?? 0,
     workload: settings.workload,
     splitTime: settings.splitTime,
@@ -30,6 +32,7 @@ export interface UserSettings {
     logo: string; // base64 encoded image or URL
     hasCompletedOnboarding: boolean;
     monthlyBalances: Record<string, MonthlyBalanceData>;
+    drivingMetricsReports?: ManualDrivingMetricsReport[];
     cardCompactness: number;
     // Per-user workload
     workload?: number;
@@ -49,6 +52,7 @@ const defaultUserSettings: UserSettings = {
     logo: '',
     hasCompletedOnboarding: false,
     monthlyBalances: {},
+    drivingMetricsReports: [],
     cardCompactness: 0,
     trigram: undefined,
     hasSeenProductTour: false,

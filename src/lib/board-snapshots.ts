@@ -341,6 +341,7 @@ export function snapshotRowToSummary(row: Record<string, unknown>): BoardSnapsho
     cardCount: Number(row.cardCount),
     groupCount: Number(row.groupCount),
     sizeBytes: Number(row.sizeBytes),
+    scopeCircleId: typeof row.scopeCircleId === 'string' ? row.scopeCircleId : 'root',
   };
 }
 

@@ -4,6 +4,7 @@ import { useSprints, toSprintTask } from '@/hooks/useSprints';
 import { useAllTasks } from '@/hooks/useAllTasks';
 import { useSettingsContext } from '@/context/SettingsContext';
 import { buildBurndown } from '@/lib/sprint-types';
+import { isScopeInActiveScope } from '@/lib/scope-state';
 import { computeBurndownProjection } from '@/utils/burndownProjection';
 
 interface SprintBurndownSparklineProps {
@@ -32,10 +33,16 @@ export const SprintBurndownSparkline: React.FC<SprintBurndownSparklineProps> = (
   const { settings } = useSettingsContext();
   const timeZone = settings.timezone ?? 'Europe/Zurich';
 
-  const points = useMemo(
-    () => (activeSprint ? buildBurndown(activeSprint, tasks.map(toSprintTask), timeZone) : []),
-    [activeSprint, tasks, timeZone],
-  );
+  const points = useMemo(() => {
+    if (!activeSprint) return [];
+    // Match the ceremony overlay's task set exactly. Reading every task here
+    // made the sparkline disagree with the full burndown whenever rows lived in
+    // another scope or under the legacy 'root' sentinel before migration.
+    const scopedTasks = tasks
+      .filter((task) => isScopeInActiveScope(task.scopeCircleId))
+      .map(toSprintTask);
+    return buildBurndown(activeSprint, scopedTasks, timeZone);
+  }, [activeSprint, tasks, timeZone]);
 
   if (loading || !activeSprint || points.length < 2) return null;
 
@@ -45,7 +52,9 @@ export const SprintBurndownSparkline: React.FC<SprintBurndownSparklineProps> = (
 
   const chartLeft = 3;
   const chartRight = width - 3;
-  const lineEndX = chartLeft + (chartRight - chartLeft) * 0.6;
+  // Compact cards (lg–xl) give the projected-points pill a wider right gutter
+  // so it never crowds the projected line; full-size cards keep the split.
+  const lineEndX = chartLeft + (chartRight - chartLeft) * (width >= 132 ? 0.6 : 0.55);
 
   const zoomStart = Math.max(0, points.length - ZOOM_WINDOW);
   const windowPoints = points.slice(zoomStart);

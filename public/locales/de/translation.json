@@ -22,7 +22,86 @@
       "planner": "Tagesplaner"
     },
     "retry": "Erneut versuchen",
-    "reload": "Neu laden"
+    "reload": "Neu laden",
+    "dismiss": "Schließen"
+  },
+  "access": {
+    "title": "Zugriffsverwaltung",
+    "activeScope": "Aktiver Kreis",
+    "circleNavigator": "Kreis-Navigator",
+    "circleMapLabel": "Kreishierarchie",
+    "help": "Rollen kombinieren Lese-, Schreib- und Verwaltungsrechte mit expliziten Verweigerungsregeln. Weisen Sie Rollen Benutzern zu und verwalten Sie diese Zuweisungen in der Benutzerverwaltung unten.",
+    "readOnly": "Sie können Rollen einsehen, aber nur ein Eigentümer kann sie ändern. Zuweisungen werden in der Benutzerverwaltung verwaltet.",
+    "rolesTitle": "Rollen",
+    "newRole": "Neue Rolle",
+    "newRolePrompt": "Name der neuen Rolle",
+    "roleDraftHint": "Prüfen Sie die Berechtigungen und speichern Sie dann die neue Rolle.",
+    "roleSaved": "Rolle gespeichert.",
+    "roleDeleted": "Rolle gelöscht.",
+    "deleteRoleConfirm": "Diese Rolle und ihre Zuweisungen löschen?",
+    "roleName": "Name",
+    "roleDescription": "Beschreibung",
+    "systemRole": "System",
+    "systemRoleReadOnly": "Systemrollen sind unveränderlich. Duplizieren Sie diese Rolle, um sie anzupassen.",
+    "roleSummary": "{{read}} Lesen · {{write}} Schreiben · {{manage}} Verwalten",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lesen",
+      "write": "Schreiben",
+      "manage": "Verwalten",
+      "forbidden": "Verweigern"
+    },
+    "scopeLevel": {
+      "circle": "Kreis",
+      "root": "Arbeitsbereich",
+      "self": "Persönlich"
+    },
+    "workspaceScope": "Arbeitsbereich",
+    "user": "Benutzer",
+    "role": "Rolle",
+    "scope": "Geltungsbereich",
+    "effect": {
+      "allow": "Zulassen",
+      "deny": "Verweigern"
+    },
+    "includeDescendants": "Unterkreise",
+    "addGrant": "Hinzufügen",
+    "editGrant": "Bearbeiten",
+    "grantSaved": "Zuweisung gespeichert.",
+    "grantAdded": "Zuweisung hinzugefügt.",
+    "grantDeleted": "Zuweisung gelöscht.",
+    "deleteGrantConfirm": "Diese Zuweisung löschen?",
+    "resources": {
+      "tasks": "Aufgaben",
+      "boardsDream": "Traum-Board",
+      "boardsFertilization": "Düngungs-Board",
+      "boardsSnapshots": "Board-Snapshots",
+      "votes": "Abstimmungen",
+      "frameworks": "Frameworks",
+      "salary": "Gehalt",
+      "circles": "Kreise",
+      "roles": "Rollen",
+      "sprints": "Sprints",
+      "metrics": "Kennzahlen",
+      "timetable": "Stundenplan",
+      "resources": "Ressourcen",
+      "workspaceSettings": "Arbeitsbereich-Einstellungen",
+      "users": "Benutzer",
+      "access": "Zugriffsverwaltung",
+      "dataImport": "Datenimport",
+      "dataExport": "Datenexport",
+      "dataClear": "Alle Daten löschen",
+      "mcp": "MCP-Integration",
+      "selfSettings": "Eigene Einstellungen",
+      "selfFilters": "Eigene Filter",
+      "selfQol": "Eigene Lebensqualitätsumfrage",
+      "selfReminders": "Eigene Erinnerungen",
+      "selfTemplates": "Eigene Vorlagen",
+      "selfTimer": "Eigener Timer",
+      "selfPomodoro": "Eigenes Pomodoro",
+      "selfTraveler": "Eigener Traveler"
+    },
+    "effectLabel": "Auswirkung"
   },
   "errors": {
     "staleChunk": "Diese Ansicht konnte nicht geladen werden, möglicherweise weil eine neue Version bereitgestellt wurde. Laden Sie neu, um die neueste Version zu erhalten."
@@ -120,7 +199,7 @@
       "title": "Datenverwaltung",
       "help": "Exportieren, importieren oder löschen Sie alle Aufgaben- und Timerdaten der Anwendung.",
       "clearAllButton": "Alle Daten löschen",
-      "clearAllConfirm": "Sind Sie sicher, dass Sie ALLE Anwendungsdaten löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden und entfernt alle Aufgaben, Einstellungen, Benutzer und Boards."
+      "clearAllConfirm": "Sind Sie sicher, dass Sie ALLE Anwendungsdaten löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden und entfernt alle Aufgaben, Boards, Arbeitsbereichseinstellungen und andere Benutzer. Ihr Konto und Profil bleiben erhalten."
     },
     "module": {
       "celebration": {
@@ -240,6 +319,7 @@
     "collaborativeTitle": "Kollaborative Kennzahlen",
     "individualTitle": "Individuelle Kennzahlen",
     "subview": {
+      "label": "Kennzahlenansicht",
       "collaborative": "Kollaborativ",
       "individual": "Individuell"
     },
@@ -258,6 +338,7 @@
     "resetStatsDescription": "Dadurch wird Ihr gesamter Fokus-Sitzungsverlauf dauerhaft gelöscht, einschliesslich Heatmap und Statistiken. Diese Aktion kann nicht rückgängig gemacht werden.",
     "deleteAllSessionsButton": "Alle Sitzungen löschen",
     "tab": {
+      "label": "Detailregisterkarten der Kennzahlen",
       "forecast": "Prognose",
       "hourlyBalance": "Stundensaldo",
       "vacations": "Ferien",
@@ -277,7 +358,12 @@
       "qliError": "Fehler",
       "qliNoData": "Keine Daten",
       "qliNoDataDescription": "Keine LQI-Daten verfügbar",
-      "qliDescription": "Ziel: {{goal}}%"
+      "qliDescription": "Ziel: {{goal}}%",
+      "status": {
+        "success": "Ziel erreicht",
+        "warning": "Knapp am Ziel",
+        "danger": "Ziel verfehlt"
+      }
     },
     "forecast": {
       "user": "Benutzer",
@@ -556,7 +642,7 @@
     "workloadUpdateFailed": "Pensum konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "loading": "Benutzer werden geladen...",
     "title": "Benutzerverwaltung",
-    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Archivieren Sie Benutzer, um sie aus neuen Zuweisungen auszublenden und ihren Verlauf zu behalten, oder löschen Sie Benutzer ohne zugewiesene Aufgaben.",
+    "help": "Verwalten Sie Benutzer, die im Anwendungskontext gespeichert sind. Archivieren Sie Benutzer, um sie aus neuen Zuweisungen auszublenden und ihren Verlauf zu behalten, oder löschen Sie Benutzer ohne zugewiesene Aufgaben. Weisen Sie Rollen und Geltungsbereiche direkt in dieser Tabelle zu.",
     "colUser": "Benutzer",
     "colTrigram": "Trigramm",
     "colWorkload": "Pensum",
@@ -574,7 +660,17 @@
     "restoreConfirm": "Benutzer \"{{name}}\" in aktiven Listen wiederherstellen?",
     "archiveFailed": "Benutzer konnte nicht archiviert werden. Bitte versuchen Sie es erneut.",
     "restoreFailed": "Benutzer konnte nicht wiederhergestellt werden. Bitte versuchen Sie es erneut.",
-    "archived": "Archiviert"
+    "archived": "Archiviert",
+    "colAccess": "Zugriff",
+    "multiGrantHelp": "Ein Benutzer kann mehrere Zuweisungen haben; z. B. im Wurzelkreis zulassen und in einem bestimmten Kreis verweigern.",
+    "noAccess": "Kein Zugriff",
+    "removeAccess": "Zugriff entfernen",
+    "addAccessTitle": "Zugriff hinzufügen",
+    "editAccessTitle": "Zugriff bearbeiten: {{role}} — {{scope}}",
+    "editAccessWarning": "Sie bearbeiten diese bestehende Zuweisung. Um einen weiteren Zugriff hinzuzufügen, brechen Sie ab und verwenden Sie „Hinzufügen“.",
+    "cancelEdit": "Bearbeitung abbrechen",
+    "orphanGrantsTitle": "Zuweisungen für unbekannte Benutzer",
+    "orphanGrantsHelp": "Diese Zuweisungen verweisen auf Benutzer, die nicht mehr existieren. Prüfen und entfernen Sie sie, damit keine veralteten Zugriffe zurückbleiben."
   },
   "template": {
     "defaultStep": "Neuer Schritt",
@@ -680,7 +776,8 @@
     "switch": "Wechseln",
     "removeLogo": "Logo entfernen",
     "remoteCursors": "Entfernte Cursor",
-    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt."
+    "remoteCursorsHint": "Zeigt die Cursor anderer Benutzer auf diesem Gerät. Die Zusammenarbeit bleibt unberührt.",
+    "signOut": "Abmelden"
   },
   "salary": {
     "loading": "Laden…",
@@ -968,7 +1065,6 @@
     "placeholders": {
       "refineNextRound": "Vorschlagstext für die nächste Runde bearbeiten..."
     },
-    "newPrefix": "Neu",
     "finalizedPrefix": "Abgeschlossen",
     "draftResults": "Vorläufige Ergebnisse",
     "draftIncludedHint": "Enthält {{count}} laufende Auswahl(en). Beim Abschluss zählen nur abgegebene Stimmen.",
@@ -2180,6 +2276,8 @@
     "newSprint": "Neuer Sprint",
     "noSprint": "Noch kein Sprint",
     "noSprintHelp": "Erstelle einen Entwurf, wähle den Umfang und starte ihn.",
+    "stepsLabel": "Schritte der Sprint-Zeremonie",
+    "loading": "Sprint wird geladen…",
     "createDraft": "Entwurf erstellen",
     "scope": "Umfang",
     "scopeEmpty": "Noch kein Umfang gewählt.",
@@ -2191,6 +2289,11 @@
       "close": "Abschluss",
       "retro": "Retro",
       "open": "Start"
+    },
+    "status": {
+      "draft": "Entwurf",
+      "active": "Aktiv",
+      "closed": "Geschlossen"
     },
     "kpi": {
       "committed": "Zugesagt",
@@ -2213,15 +2316,19 @@
       "theoretical": "Theoretische Punkte",
       "practice": "Praxis %",
       "practiceHint": "Team-Planungseingabe",
+      "corrected": "Korrigiert",
       "target": "Ziel",
       "workingDays": "Arbeitstage",
       "costPerDay": "Kosten pro Hindernistag",
       "impediments": "Hindernisse in Tagen",
       "impedimentLabel": "Bezeichnung",
+      "addImpediment": "Hindernis hinzufügen",
+      "removeImpediment": "{{label}} entfernen",
       "people": "Personen % (EFT-Vertrag)",
       "practiceHelp": "Der Praxisprozentsatz ist der real erreichbare Prozentsatz aufgrund nicht nachvollziehbarer Mikroaufgaben. Er liegt normalerweise unter der theoretischen / vertraglichen Arbeitslast."
     },
     "outcome": {
+      "done": "Erledigt",
       "carried": "Übertragen",
       "backlog": "Backlog",
       "dropped": "Verwerfen"
@@ -2237,7 +2344,8 @@
       "bullet3": "Übertragene Ziele behalten sprintTarget; die übrigen werden entfernt.",
       "bullet4": "Die Velocity wird aus erledigten High-Impact-Aufgaben berechnet, Admin ausgeschlossen.",
       "close": "Sprint abschließen",
-      "openGoals": "Offene Ziele"
+      "openGoals": "Offene Ziele",
+      "outcomeFor": "Ergebnis für {{title}}"
     },
     "retro": {
       "title": "Retrospektive",
@@ -2245,7 +2353,6 @@
       "failed": "Nicht gut",
       "impediments": "Hindernisse",
       "decisions": "Entscheidungen",
-      "checklist": "Kurations-Checkliste",
       "gladSadMad": "Glad–Sad–Mad & Interaktionen zwischen Menschen",
       "gladSadMadHint": "Unterstützung durch Kollegen, Autonomie bei der Arbeit, Arbeitslast.",
       "deviations": "Punkte, die zu Termin- oder Zielabweichungen geführt haben, und Lösungen",
@@ -2258,7 +2365,16 @@
       "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
       "who5None": "Noch keine Antworten",
       "who5Privacy": "Eine Antwort pro Person und Sprint. Nur das Team-Aggregat ist sichtbar; individuelle Antworten werden nie angezeigt.",
-      "who5Title": "WHO-5-Wohlbefindensindex"
+      "who5Title": "WHO-5-Wohlbefindensindex",
+      "save": "Retro speichern",
+      "saved": "Retrospektive gespeichert",
+      "saveError": "Retrospektive konnte nicht gespeichert werden",
+      "saveNext": "Speichern & weiter planen",
+      "you": "Du",
+      "yourContribution": "Dein Beitrag",
+      "contributionReveal": "Deinem Trigramm zugeordnet. Alle Beiträge erscheinen im Abschlussbericht, sobald der Sprint geschlossen ist.",
+      "improvementsHelpTitle": "Dimensionen der Lebensqualität",
+      "improvementsHelpHint": "Überlege, wo Komfort oder Effizienz verloren gehen:"
     },
     "open": {
       "closeFirst": "Schließe den aktiven Sprint, bevor du den nächsten öffnest.",
@@ -2305,6 +2421,12 @@
         "carry-all": "Jedes offene Ziel kommt in den nächsten Entwurf.",
         "backlog-all": "Jedes offene Ziel geht zurück ins Backlog."
       },
+      "policyLabel": {
+        "preselected": "Vorbereitete Ergebnisse",
+        "storyboard": "Storyboard-Reihenfolge",
+        "carry-all": "Alles übertragen",
+        "backlog-all": "Alles ins Backlog"
+      },
       "createDraft": "Nächsten Entwurf erstellen",
       "notify": "Team benachrichtigen",
       "preview": "Vorschau",
@@ -2321,12 +2443,15 @@
     },
     "burndown": {
       "title": "Impact-Burndown",
+      "label": "Sprint-Burndown-Diagramm",
+      "expand": "Burndown vergrössern",
       "hint": "Alle erledigten Impact-Aufgaben · Ziel {{target}} Pkt.",
       "actual": "Ist",
       "ideal": "Ideal",
       "projected": "Prognose"
     },
     "who5": {
+      "answerLabel": "Antwort für: {{question}}",
       "q1": "Ich habe mich freudig und guter Dinge gefühlt",
       "q2": "Ich habe mich ruhig und entspannt gefühlt",
       "q3": "Ich habe mich aktiv und voller Energie gefühlt",
@@ -2340,6 +2465,176 @@
         "4": "Meistens",
         "5": "Die ganze Zeit"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Sprintziel-Bereitschaft"
+      },
+      "curation": {
+        "retro": "Retro-Follow-ups ins Kanban oder Backlog übernehmen",
+        "externalIssues": "Externe Tickets mit Kartenbedarf importieren",
+        "prs": "Blockierte Pull Requests bereinigen",
+        "celebration": "Erledigte Sprintziele zu Celebration hinzufügen"
+      },
+      "goal": {
+        "connect": "Mit Strategien und Prioritäten verbinden",
+        "prioritization": "Storyboard-Priorisierung aktualisieren",
+        "points": "Storyboard-Punkte und Labels aktualisieren",
+        "set": "Sprintziele aus Storyboard und Unternehmensprioritäten setzen",
+        "resources": "Ressourcen bis zur nächsten Planung prüfen",
+        "backlog": "Karten aus dem nicht zugewiesenen Backlog ergänzen"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Datenqualität",
+        "help": "Berechnet aus dem Aufgabenstatus, live und in Snapshots.",
+        "clear": "Alles klar",
+        "issues": "{{count}} zu prüfen",
+        "doneInSprint": "In diesem Sprint erledigt",
+        "doneInWindow": "{{count}} im Sprintfenster erledigt"
+      },
+      "manual": {
+        "title": "Curation-Checkliste",
+        "help": "Allgemeine Prüfungen, die weiterhin eine Person brauchen."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Erledigte Karten mit offenen Unteraufgaben",
+          "hint": "Restliche Unteraufgaben schliessen oder verschieben, bevor archiviert wird."
+        },
+        "blocked": {
+          "label": "Blockierte Karten",
+          "hint": "Entblocken, aufteilen oder ins Backlog verschieben."
+        },
+        "stale": {
+          "label": "Karten ohne Update seit 30 Tagen",
+          "hint": "Karten neu planen oder schliessen, die nicht mehr vorankommen."
+        },
+        "backlog": {
+          "label": "Backlog-Karten",
+          "hint": "Backlog vor der nächsten Planung bereinigen oder verschieben."
+        },
+        "overEightPoints": {
+          "label": "Karten mit mehr als 8 Punkten",
+          "hint": "In Ergebnisse aufteilen, die in einen Sprint passen."
+        },
+        "outsideSprintTargets": {
+          "label": "Sprintziele ausserhalb dieses Sprints",
+          "hint": "Veraltete Sprint-Labels aus dem Storyboard entfernen."
+        },
+        "missingPriority": {
+          "label": "Karten ohne Priorität",
+          "hint": "Storyboard-Priorisierung ausführen."
+        },
+        "missingPoints": {
+          "label": "Karten ohne Punkte",
+          "hint": "Punkte und Labels vor der Planung setzen."
+        }
+      }
+    },
+    "reopen": {
+      "button": "Sprint wieder öffnen",
+      "title": "Diesen Sprint wieder öffnen?",
+      "description": "Dies löscht die erfassten Steuerungsmetriken und den Abschluss-Snapshot und setzt den Sprint wieder auf aktiv, sodass du ihn erneut abschließen kannst. Nutze dies, wenn ein Abschluss falsche Werte erfasst hat (z. B. WHO-5).",
+      "confirm": "Sprint wieder öffnen",
+      "success": "Sprint wieder geöffnet. Schließe ihn erneut ab, um die Metriken neu zu erfassen."
+    },
+    "history": {
+      "title": "Sprint-Verlauf",
+      "description": "Schreibgeschützte Snapshots abgeschlossener Sprints: Burndown, Kennzahlen, Ergebnisse, Retro und Team-Wohlbefinden.",
+      "button": "Verlauf",
+      "empty": "Noch kein abgeschlossener Sprint.",
+      "emptyHelp": "Schliesse einen Sprint, um Burndown und Retrospektive zu erfassen.",
+      "back": "Zurück zum Verlauf",
+      "closedAt": "Geschlossen am {{date}}",
+      "capturedAt": "Erfasst am {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Rekonstruiert",
+      "velocity": "Velocity",
+      "error": "Fehler",
+      "lastTheoretical": "Letzte theoretische",
+      "workingDays": "Arbeitstage",
+      "impedimentDays": "Hindernistage",
+      "capacity": "Sprint-Kapazitätsmatrix",
+      "practice": "Praxis",
+      "burndown": "Burndown bei Abschluss",
+      "scope": "Sprintziel und Ergebnisse",
+      "contributions": "Team-Beiträge",
+      "noContributions": "Es wurden keine Team-Beiträge erfasst.",
+      "contributionsError": "Team-Beiträge konnten nicht geladen werden. Bitte später erneut versuchen.",
+      "legacyNotes": "Gemeinsame Notizen aus der Zeit vor den persönlichen Beiträgen.",
+      "unknownAuthor": "???",
+      "curation": "Curation-Snapshot",
+      "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
+      "who5None": "Kein Team-Aggregat erfasst.",
+      "who5Short": "WHO-5",
+      "readOnly": "Schreibgeschützte historische Ansicht. Das Wiederherstellen eines geschlossenen Sprints wird nicht unterstützt.",
+      "noScope": "Kein Umfang festgelegt.",
+      "emptyEntry": "Kein Eintrag.",
+      "drivingMetrics": "Driving-Metrics-Eintrag",
+      "drivingMetricsNotCaptured": "Für diesen Sprint wurde kein Driving-Metrics-Eintrag erfasst.",
+      "drivingMetricsNotCapturedShort": "Driving Metrics nicht erfasst"
+    },
+    "driving": {
+      "speed": "Geschwindigkeit (High Impact / EFT / Woche)",
+      "speedPrs": "Geschwindigkeit (Gesamt-PRs)",
+      "speedShort": "Tempo",
+      "speedGoal": "Ziel ≥ {{goal}}",
+      "speedHint": "{{count}} erledigte High-Impact-Aufgaben",
+      "quality": "Qualität (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Ziel ≤ {{goal}}%",
+      "effectiveness": "Wirksamkeit (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Ziel ≥ {{goal}}%",
+      "effectivenessHint": "Team-Lebensqualitätsindex",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Ziel ≥ {{goal}}%",
+      "impactHint": "Zeit für neue Fähigkeiten",
+      "who5": "Team-WHO-5-Durchschnitt",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} Team-Antworten",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Driving-Metrics-Bericht",
+      "description": "Aktueller Monat im Vergleich zum letzten erfassten Driving-Metrics-Bericht.",
+      "button": "Metrics-Bericht",
+      "current": "Aktuell (live)",
+      "latest": "Zuletzt erfasst",
+      "live": "Live",
+      "previous": "Vorheriger Bericht",
+      "noPrevious": "Noch kein vorheriger Driving-Metrics-Bericht.",
+      "noRecords": "Noch keine Driving-Metrics-Berichte erfasst.",
+      "noRecordsHelp": "Schliesse einen Sprint oder füge einen vergangenen Bericht hinzu, um Monate zu vergleichen.",
+      "recorded": "Erfasste Berichte",
+      "fromPage": "Importierter Bericht",
+      "fromApp": "P3Fo-Abschluss",
+      "personal": "Persönlich",
+      "vsPrev": "vs. vorher {{value}}",
+      "previousValue": "Vorher {{value}}",
+      "capturedAt": "Erfasst am {{date}}",
+      "basisNote": "Deltas vergleichen Berichte derselben Quelle; WHO-5 ist immer vergleichbar.",
+      "addPast": "Vergangenen Bericht hinzufügen",
+      "editPast": "Vergangenen Bericht bearbeiten",
+      "date": "Berichtsdatum",
+      "label": "Bezeichnung",
+      "labelPlaceholder": "z. B. November 2026",
+      "manualHint": "Historische Messwerte eingeben.",
+      "save": "Bericht speichern",
+      "saved": "Driving-Metrics-Bericht gespeichert",
+      "saveError": "Bericht konnte nicht gespeichert werden",
+      "delete": "Bericht löschen",
+      "confirmDelete": "Diesen Driving-Metrics-Bericht löschen?",
+      "deleted": "Driving-Metrics-Bericht gelöscht",
+      "deleteError": "Bericht konnte nicht gelöscht werden",
+      "invalid": "Datum und gültige Zahlen eingeben."
     }
   },
   "planner": {
@@ -2445,5 +2740,11 @@
         "description": "Öffnen Sie die Einstellungen, um Profil, Module, Daten und Integrationen anzupassen. Dort können Sie diese Tour auch erneut starten."
       }
     }
+  },
+  "header": {
+    "options": "Kopfzeilenoptionen",
+    "language": "Sprache",
+    "cardDensity": "Kartendichte",
+    "focusMode": "Fokusmodus"
   }
 }

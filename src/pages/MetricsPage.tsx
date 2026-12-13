@@ -14,9 +14,9 @@ import ConsistencyHeatmap from "@/components/ConsistencyHeatmap";
 import { ScoreCurve } from "@/components/ScoreCurve";
 import { useConsistencyScore } from "@/hooks/useConsistencyScore";
 import { ALL_LEGEND_KEYS, type LegendKey } from "@/components/ConsistencyLegend";
-import { useAllTasks } from "@/hooks/useAllTasks";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { usePomodoroStats } from "@/hooks/usePomodoroStats";
+import { useAllTasks } from "@/hooks/useAllTasks";
 
 import { useUsersContext } from "@/context/UsersContext";
 import { useUserSettings } from "@/hooks/useUserSettings";
@@ -41,6 +41,11 @@ const PomodoroStatsTab: React.FC<{ userId: string; weekStartDay: 0 | 1 }> = ({ u
   const { t } = useTranslation();
   const { sessions, stats, isLoading, reload } = usePomodoroStats(userId);
   const { data: consistencyData, isLoading: consistencyLoading } = useConsistencyScore(userId, { sessions });
+  // The chart's "task started" (blue) series aggregates timer entries across
+  // all of the user's tasks, not just the tasks referenced by focus sessions,
+  // so it needs the full task list. `useAllTasks` shares one cached read per
+  // tasksChanged batch, so this is a single (or already-loaded) request rather
+  // than a per-session `getTaskById` fan-out.
   const { tasks } = useAllTasks();
   const [legendVisible, setLegendVisible] = React.useState<Set<LegendKey>>(ALL_LEGEND_KEYS);
 
@@ -206,15 +211,23 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
   );
 
   const subviewToggle = (
-    <div className="flex flex-wrap items-center gap-2">
+    <div
+      className="flex flex-wrap items-center gap-2"
+      role="group"
+      aria-label={t('metrics.subview.label', 'Metrics view')}
+    >
       <Button
+        type="button"
         variant={activeSubView === 'collaborative' ? 'default' : 'outline'}
+        aria-pressed={activeSubView === 'collaborative'}
         onClick={() => setActiveSubView('collaborative')}
       >
         {t('metrics.subview.collaborative', 'Collaborative')}
       </Button>
       <Button
+        type="button"
         variant={activeSubView === 'individual' ? 'default' : 'outline'}
+        aria-pressed={activeSubView === 'individual'}
         onClick={() => setActiveSubView('individual')}
       >
         {t('metrics.subview.individual', 'Individual')}
@@ -251,8 +264,8 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
         {activeSubView === 'collaborative' ? (
         <>
       {/* Top pane for collaborative metrics cards */}
-      <section className="rounded-lg p-2">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+      <section aria-label={t('metrics.collaborativeTitle')}>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {/* High Impact Task Achievement Frequency Metric */}
           <HighImpactTaskMetric />
 
@@ -273,34 +286,44 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
       <section className="flex-1 border rounded-lg p-4 sm:p-6">
         <div className="flex flex-col h-full">
           {/* Subtab navigation */}
-          <div className="flex border-b mb-4">
+          <div className="flex border-b mb-4" role="group" aria-label={t('metrics.tab.label', 'Metric detail tabs')}>
             <button
-              className={`px-4 py-2 font-medium ${activeTab === "forecast" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              aria-pressed={activeTab === "forecast"}
+              className={`rounded-t-md px-4 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${activeTab === "forecast" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
               onClick={() => setActiveTab("forecast")}
             >
               {t('metrics.tab.forecast')}
             </button>
             <button
-              className={`px-4 py-2 font-medium ${activeTab === "hourly-balance" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              aria-pressed={activeTab === "hourly-balance"}
+              className={`rounded-t-md px-4 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${activeTab === "hourly-balance" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
               onClick={() => setActiveTab("hourly-balance")}
             >
               {t('metrics.tab.hourlyBalance')}
             </button>
 
             <button
-              className={`px-4 py-2 font-medium ${activeTab === "vacations" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              aria-pressed={activeTab === "vacations"}
+              className={`rounded-t-md px-4 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${activeTab === "vacations" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
               onClick={() => setActiveTab("vacations")}
             >
               {t('metrics.tab.vacations')}
             </button>
             <button
-              className={`px-4 py-2 font-medium ${activeTab === "individual-qol" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              aria-pressed={activeTab === "individual-qol"}
+              className={`rounded-t-md px-4 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${activeTab === "individual-qol" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
               onClick={() => setActiveTab("individual-qol")}
             >
               {t('metrics.tab.individualQol')}
             </button>
             <button
-              className={`px-4 py-2 font-medium ${activeTab === "pomodoro" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              aria-pressed={activeTab === "pomodoro"}
+              className={`rounded-t-md px-4 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${activeTab === "pomodoro" ? "border-b-2 border-primary text-primary" : "text-muted-foreground hover:text-foreground"}`}
               onClick={() => setActiveTab("pomodoro")}
             >
               {t('metrics.tab.focusSessions')}
@@ -310,9 +333,9 @@ const MetricsPageInner: React.FC<{ activeView?: string }> = ({ activeView }) => 
           {/* Graphics area */}
           <div className="flex-1 bg-muted/10 rounded-lg p-4 overflow-auto">
             {activeTab === "forecast" ? (
-              <Forecast userId={selectedUserId} />
+              <Forecast userId={selectedUserId} active={activeView === 'metrics'} />
             ) : activeTab === "hourly-balance" ? (
-              <HourlyBalance userId={selectedUserId} />
+                <HourlyBalance userId={selectedUserId} active={activeView === 'metrics'} />
             ) : activeTab === "vacations" ? (
               <VacationsBalance userId={selectedUserId} />
             ) : activeTab === "individual-qol" ? (

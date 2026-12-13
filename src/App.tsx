@@ -10,6 +10,8 @@ import { NotificationManager } from "./components/NotificationManager";
 import { UserSection } from "./components/UserSection";
 import { PersistenceProvider } from "@/lib/PersistenceProvider";
 import { UserProvider } from "@/context/UserContext";
+import { AccessProvider } from "@/context/AccessContext";
+import { ScopeProvider } from "@/context/ScopeContext";
 import { UserSettingsProvider } from "@/context/UserSettingsContext";
 import { UsersProvider } from "@/context/UsersContext";
 import { SettingsProvider } from "@/context/SettingsContext";
@@ -53,24 +55,14 @@ const App = () => {
   const checkAndTriggerReminders = useReminderStore(state => state.checkAndTriggerReminders);
 
   useEffect(() => {
-    import('@/lib/collaboration').then(({ yTasks, yUserSettings, yFertilizationState, yFertilizationCards, yFertilizationColumns, yDreamState, yDreamCards, yDreamColumns, yCircles, ySystemState, doc }) => {
+    import('@/lib/collaboration').then(({ ySystemState, clearCollaborationDocuments }) => {
       const observer = () => {
         const command = ySystemState.get('command') as { type: string, timestamp: number } | undefined;
         if (command && command.type === 'CLEAR_ALL') {
           const startupTime = window._appStartupTime || 0;
           if (command.timestamp > startupTime) {
             console.log('Received global CLEAR_ALL command. Wiping data...');
-            doc.transact(() => {
-              yTasks.clear();
-              yUserSettings.clear();
-              yFertilizationState.clear();
-              yFertilizationCards.clear();
-              yFertilizationColumns.clear();
-              yDreamState.clear();
-              yDreamCards.clear();
-              yDreamColumns.clear();
-              yCircles.clear();
-            });
+            clearCollaborationDocuments();
             localStorage.clear();
             localStorage.setItem(DEFAULT_TASKS_INITIALIZED_KEY, 'true');
             sessionStorage.clear();
@@ -104,7 +96,9 @@ const App = () => {
         <TooltipProvider>
           <PersistenceProvider>
             <UserProvider>
-              <UserSettingsProvider>
+              <AccessProvider>
+                <ScopeProvider>
+                <UserSettingsProvider>
                   <UsersProvider>
                     <SettingsProvider>
                       <PomodoroProvider>
@@ -145,7 +139,9 @@ const App = () => {
                       </PomodoroProvider>
                     </SettingsProvider>
                   </UsersProvider>
-              </UserSettingsProvider>
+                </UserSettingsProvider>
+                </ScopeProvider>
+              </AccessProvider>
             </UserProvider>
           </PersistenceProvider>
         </TooltipProvider>

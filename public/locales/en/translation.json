@@ -22,7 +22,86 @@
       "planner": "Day planner"
     },
     "retry": "Retry",
-    "reload": "Reload"
+    "reload": "Reload",
+    "dismiss": "Dismiss"
+  },
+  "access": {
+    "title": "Access control",
+    "activeScope": "Active circle",
+    "circleNavigator": "Circle navigator",
+    "circleMapLabel": "Circle hierarchy",
+    "help": "Roles combine read, write and manage permissions with explicit deny rules. Assign roles to users, then manage those grants in User Management below.",
+    "readOnly": "You can review roles, but only an owner can change them. Access grants are managed in User Management.",
+    "rolesTitle": "Roles",
+    "newRole": "New role",
+    "newRolePrompt": "New role name",
+    "roleDraftHint": "Review the permissions, then save the new role.",
+    "roleSaved": "Role saved.",
+    "roleDeleted": "Role deleted.",
+    "deleteRoleConfirm": "Delete this role and its grants?",
+    "roleName": "Name",
+    "roleDescription": "Description",
+    "systemRole": "system",
+    "systemRoleReadOnly": "System roles are immutable. Clone this role to customize it.",
+    "roleSummary": "{{read}} read · {{write}} write · {{manage}} manage",
+    "resource": "Resource",
+    "level": {
+      "read": "Read",
+      "write": "Write",
+      "manage": "Manage",
+      "forbidden": "Deny"
+    },
+    "scopeLevel": {
+      "circle": "Circle",
+      "root": "Workspace",
+      "self": "Personal"
+    },
+    "workspaceScope": "Workspace",
+    "user": "User",
+    "role": "Role",
+    "scope": "Scope",
+    "effect": {
+      "allow": "Allow",
+      "deny": "Deny"
+    },
+    "includeDescendants": "Sub-circles",
+    "addGrant": "Add",
+    "editGrant": "Edit",
+    "grantSaved": "Access grant saved.",
+    "grantAdded": "Access grant added.",
+    "grantDeleted": "Access grant deleted.",
+    "deleteGrantConfirm": "Delete this access grant?",
+    "resources": {
+      "tasks": "Tasks",
+      "boardsDream": "Dream board",
+      "boardsFertilization": "Fertilization board",
+      "boardsSnapshots": "Board snapshots",
+      "votes": "Votes",
+      "frameworks": "Frameworks",
+      "salary": "Salary",
+      "circles": "Circles",
+      "roles": "Roles",
+      "sprints": "Sprints",
+      "metrics": "Metrics",
+      "timetable": "Timetable",
+      "resources": "Resources",
+      "workspaceSettings": "Workspace settings",
+      "users": "Users",
+      "access": "Access control",
+      "dataImport": "Data import",
+      "dataExport": "Data export",
+      "dataClear": "Clear all data",
+      "mcp": "MCP integration",
+      "selfSettings": "Own settings",
+      "selfFilters": "Own filters",
+      "selfQol": "Own QoL survey",
+      "selfReminders": "Own reminders",
+      "selfTemplates": "Own templates",
+      "selfTimer": "Own timer",
+      "selfPomodoro": "Own pomodoro",
+      "selfTraveler": "Own traveler"
+    },
+    "effectLabel": "Effect"
   },
   "errors": {
     "staleChunk": "This view could not be loaded, possibly because a new version was deployed. Reload to get the latest version."
@@ -120,7 +199,7 @@
       "title": "Data Management",
       "help": "Export, import, or clear all tasks and timer data from the application.",
       "clearAllButton": "Clear All Data",
-      "clearAllConfirm": "Are you sure you want to delete ALL application data? This action cannot be undone and will remove all tasks, settings, users, and boards."
+      "clearAllConfirm": "Are you sure you want to delete ALL application data? This action cannot be undone and will remove all tasks, boards, workspace settings and other users. Your account and profile are kept."
     },
     "module": {
       "celebration": {
@@ -240,6 +319,7 @@
     "collaborativeTitle": "Collaborative Metrics",
     "individualTitle": "Individual Metrics",
     "subview": {
+      "label": "Metrics view",
       "collaborative": "Collaborative",
       "individual": "Individual"
     },
@@ -258,6 +338,7 @@
     "resetStatsDescription": "This will permanently delete all your focus session history, including the heatmap and statistics. This action cannot be undone.",
     "deleteAllSessionsButton": "Delete All Sessions",
     "tab": {
+      "label": "Metric detail tabs",
       "forecast": "Forecast",
       "hourlyBalance": "Hourly Balance",
       "vacations": "Vacations",
@@ -277,7 +358,12 @@
       "qliError": "Error",
       "qliNoData": "No data",
       "qliNoDataDescription": "No QLI data available",
-      "qliDescription": "Goal: {{goal}}%"
+      "qliDescription": "Goal: {{goal}}%",
+      "status": {
+        "success": "On target",
+        "warning": "Near target",
+        "danger": "Off target"
+      }
     },
     "forecast": {
       "user": "User",
@@ -556,7 +642,7 @@
     "workloadUpdateFailed": "Failed to update workload. Please try again.",
     "loading": "Loading users...",
     "title": "User Management",
-    "help": "Manage users stored in the application context. Archive users to hide them from new assignments while keeping their history, or delete users that have no assigned tasks.",
+    "help": "Manage users stored in the application context. Archive users to hide them from new assignments while keeping their history, or delete users that have no assigned tasks. Assign roles and scopes directly from this table.",
     "colUser": "User",
     "colTrigram": "Trigram",
     "colWorkload": "Workload",
@@ -574,7 +660,17 @@
     "restoreConfirm": "Restore user \"{{name}}\" to active user lists?",
     "archiveFailed": "Failed to archive user. Please try again.",
     "restoreFailed": "Failed to restore user. Please try again.",
-    "archived": "Archived"
+    "archived": "Archived",
+    "colAccess": "Access",
+    "multiGrantHelp": "A user can hold several grants; for example, allow at the root circle and deny on a single circle.",
+    "noAccess": "No access",
+    "removeAccess": "Remove access",
+    "addAccessTitle": "Add an access",
+    "editAccessTitle": "Edit access: {{role}} — {{scope}}",
+    "editAccessWarning": "You are editing this existing grant. To add another access for this user, cancel and use Add.",
+    "cancelEdit": "Cancel edit",
+    "orphanGrantsTitle": "Grants for unknown users",
+    "orphanGrantsHelp": "These grants reference users that no longer exist. Review and remove them so stale access is not left behind."
   },
   "template": {
     "defaultStep": "New step",
@@ -661,6 +757,7 @@
     }
   },
   "userSection": {
+    "signOut": "Sign out",
     "noTrigram": "???",
     "clickToEdit": "Click to edit your profile",
     "trigram": "Trigram:",
@@ -968,7 +1065,6 @@
     "placeholders": {
       "refineNextRound": "Modify the proposal text for the next round..."
     },
-    "newPrefix": "New",
     "finalizedPrefix": "Finalized",
     "draftResults": "Draft results",
     "draftIncludedHint": "Includes {{count}} in-progress selection(s). Only submitted votes count when the vote closes.",
@@ -2180,6 +2276,8 @@
     "newSprint": "New sprint",
     "noSprint": "No sprint yet",
     "noSprintHelp": "Create a draft, pick the scope, then start it.",
+    "stepsLabel": "Sprint ceremony steps",
+    "loading": "Loading sprint…",
     "createDraft": "Create draft",
     "scope": "Scope",
     "scopeEmpty": "No scope selected yet.",
@@ -2191,6 +2289,11 @@
       "close": "Close",
       "retro": "Retro",
       "open": "Open"
+    },
+    "status": {
+      "draft": "Draft",
+      "active": "Active",
+      "closed": "Closed"
     },
     "kpi": {
       "committed": "Committed",
@@ -2213,15 +2316,19 @@
       "theoretical": "Theoretical points",
       "practice": "Practice %",
       "practiceHint": "team planning input",
+      "corrected": "Corrected",
       "target": "Target",
       "workingDays": "Working days",
       "costPerDay": "Cost per impediment day",
       "impediments": "Impediments in days",
       "impedimentLabel": "Label",
+      "addImpediment": "Add impediment",
+      "removeImpediment": "Remove {{label}}",
       "people": "People % (EFT Contract)",
       "practiceHelp": "Practice % is the pourcentage achievable in reality due to untraceable microtasks. It's usually lower than theory / contract workload."
     },
     "outcome": {
+      "done": "Done",
       "carried": "Carry",
       "backlog": "Backlog",
       "dropped": "Drop"
@@ -2237,7 +2344,8 @@
       "bullet3": "Carried items keep sprintTarget; the rest are cleared.",
       "bullet4": "Velocity is computed from High Impact Done tasks, Admin excluded.",
       "close": "Close sprint",
-      "openGoals": "Open goals"
+      "openGoals": "Open goals",
+      "outcomeFor": "Outcome for {{title}}"
     },
     "retro": {
       "title": "Retrospective",
@@ -2245,7 +2353,6 @@
       "failed": "Didn't",
       "impediments": "Impediments",
       "decisions": "Decisions",
-      "checklist": "Curation checklist",
       "gladSadMad": "Glad–Sad–Mad & interactions between people",
       "gladSadMadHint": "Support from colleagues, autonomy at work, workload.",
       "deviations": "Points that led to schedule or goal deviations, and solutions found",
@@ -2258,7 +2365,16 @@
       "who5Aggregate": "{{count}} responses · team aggregate only",
       "who5None": "No responses yet",
       "who5Privacy": "One response per person per sprint. Only the team aggregate is visible; individual answers are never shown.",
-      "who5Title": "WHO-5 well-being index"
+      "who5Title": "WHO-5 well-being index",
+      "save": "Save retro",
+      "saved": "Retrospective saved",
+      "saveError": "Could not save the retrospective",
+      "saveNext": "Save & plan next",
+      "you": "You",
+      "yourContribution": "Your contribution",
+      "contributionReveal": "Attributed to your trigram. Everyone’s notes appear in the closing report once the sprint is closed.",
+      "improvementsHelpTitle": "Quality-of-life dimensions",
+      "improvementsHelpHint": "Consider where comfort or efficiency is lost:"
     },
     "open": {
       "closeFirst": "Close the active sprint before opening the next one.",
@@ -2305,6 +2421,12 @@
         "carry-all": "Every open goal goes to the next draft.",
         "backlog-all": "Every open goal goes back to the backlog."
       },
+      "policyLabel": {
+        "preselected": "Prepared outcomes",
+        "storyboard": "Storyboard order",
+        "carry-all": "Carry everything",
+        "backlog-all": "Backlog everything"
+      },
       "createDraft": "Create the next draft",
       "notify": "Notify the team",
       "preview": "Preview",
@@ -2321,12 +2443,15 @@
     },
     "burndown": {
       "title": "Impact burndown",
+      "label": "Sprint burndown chart",
+      "expand": "Expand burndown",
       "hint": "All Impact Done tasks · target {{target}} pts",
       "actual": "Actual",
       "ideal": "Ideal",
       "projected": "Projected"
     },
     "who5": {
+      "answerLabel": "Answer for: {{question}}",
       "q1": "I have felt cheerful and in good spirits",
       "q2": "I have felt calm and relaxed",
       "q3": "I have felt active and vigorous",
@@ -2340,6 +2465,176 @@
         "4": "Most of the time",
         "5": "All of the time"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Sprint goal readiness"
+      },
+      "curation": {
+        "retro": "Introduce retro follow-ups in the kanban or backlog",
+        "externalIssues": "Import external issues that need tracking cards",
+        "prs": "Cure stuck pull requests",
+        "celebration": "Add done sprint goals to Celebration"
+      },
+      "goal": {
+        "connect": "Connect to Strategies and Priorities",
+        "prioritization": "Update Storyboard prioritization",
+        "points": "Update Storyboard points and labels",
+        "set": "Set Sprint Goals from Storyboard and company priorities",
+        "resources": "Check Resources until the next planning",
+        "backlog": "Add cards from unassigned Backlog if needed"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Data health",
+        "help": "Computed from task state, live and in snapshots.",
+        "clear": "All clear",
+        "issues": "{{count}} to review",
+        "doneInSprint": "Done in this sprint",
+        "doneInWindow": "{{count}} completed in the sprint window"
+      },
+      "manual": {
+        "title": "Curation checklist",
+        "help": "General checks that still need a person."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Done cards with open sub-tasks",
+          "hint": "Close or move the remaining sub-tasks before archiving."
+        },
+        "blocked": {
+          "label": "Blocked cards",
+          "hint": "Unblock, split, or move them to the backlog."
+        },
+        "stale": {
+          "label": "Cards without updates for 30 days",
+          "hint": "Re-plan or close cards that no longer move."
+        },
+        "backlog": {
+          "label": "Backlog cards",
+          "hint": "Cure or postpone the backlog before the next planning."
+        },
+        "overEightPoints": {
+          "label": "Cards over 8 points",
+          "hint": "Split them into outcomes that fit one sprint."
+        },
+        "outsideSprintTargets": {
+          "label": "Sprint targets outside this sprint",
+          "hint": "Clear stale sprint labels from the Storyboard."
+        },
+        "missingPriority": {
+          "label": "Cards without priority",
+          "hint": "Run the Storyboard prioritization."
+        },
+        "missingPoints": {
+          "label": "Cards without points",
+          "hint": "Set points and labels before planning."
+        }
+      }
+    },
+    "reopen": {
+      "button": "Reopen sprint",
+      "title": "Reopen this sprint?",
+      "description": "This clears the recorded driving metrics and close snapshot, and restores the sprint as active so you can close it again. Use it when a close captured the wrong values (for example WHO-5).",
+      "confirm": "Reopen sprint",
+      "success": "Sprint reopened. Close it again to recapture metrics."
+    },
+    "history": {
+      "title": "Sprint history",
+      "description": "Read-only snapshots of closed sprints: burndown, key numbers, outcomes, retro and team well-being.",
+      "button": "History",
+      "empty": "No closed sprint yet.",
+      "emptyHelp": "Close a sprint to capture its burndown and retrospective.",
+      "back": "Back to history",
+      "closedAt": "Closed {{date}}",
+      "capturedAt": "Captured {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Reconstructed",
+      "velocity": "Velocity",
+      "error": "Error",
+      "lastTheoretical": "Last theoretical",
+      "workingDays": "Working days",
+      "impedimentDays": "Impediment days",
+      "capacity": "Sprint capacity matrix",
+      "practice": "Practice",
+      "burndown": "Burndown at close",
+      "scope": "Sprint goal and outcomes",
+      "contributions": "Team contributions",
+      "noContributions": "No team contributions were recorded.",
+      "contributionsError": "Could not load team contributions. Please try again later.",
+      "legacyNotes": "Shared notes recorded before per-person contributions.",
+      "unknownAuthor": "???",
+      "curation": "Curation snapshot",
+      "who5Aggregate": "{{count}} responses · team aggregate only",
+      "who5None": "No team aggregate recorded.",
+      "who5Short": "WHO-5",
+      "readOnly": "Read-only historical view. Restoring a closed sprint is not supported.",
+      "noScope": "No scope was committed.",
+      "emptyEntry": "No entry.",
+      "drivingMetrics": "Driving metrics record",
+      "drivingMetricsNotCaptured": "No driving-metrics record was captured for this sprint.",
+      "drivingMetricsNotCapturedShort": "Driving metrics not captured"
+    },
+    "driving": {
+      "speed": "Speed (high impact / EFT / week)",
+      "speedPrs": "Speed (Total PRs)",
+      "speedShort": "Speed",
+      "speedGoal": "Goal ≥ {{goal}}",
+      "speedHint": "{{count}} completed high-impact tasks",
+      "quality": "Quality (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Goal ≤ {{goal}}%",
+      "effectiveness": "Effectiveness (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Goal ≥ {{goal}}%",
+      "effectivenessHint": "Team Quality of Life Index",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Goal ≥ {{goal}}%",
+      "impactHint": "Time on new capabilities",
+      "who5": "Team WHO-5 avg",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} team responses",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Driving metrics report",
+      "description": "Current month against the last recorded driving-metrics report.",
+      "button": "Metrics report",
+      "current": "Current (live)",
+      "latest": "Latest recorded",
+      "live": "Live",
+      "previous": "Previous report",
+      "noPrevious": "No previous driving-metrics report yet.",
+      "noRecords": "No driving-metrics records yet.",
+      "noRecordsHelp": "Close a sprint or add a past report to start comparing months.",
+      "recorded": "Recorded reports",
+      "fromPage": "Imported report",
+      "fromApp": "P3Fo close",
+      "personal": "Personal",
+      "vsPrev": "vs prev {{value}}",
+      "previousValue": "Previous {{value}}",
+      "capturedAt": "Captured {{date}}",
+      "basisNote": "Deltas compare reports from the same source; WHO-5 is always comparable.",
+      "addPast": "Add past report",
+      "editPast": "Edit past report",
+      "date": "Report date",
+      "label": "Label",
+      "labelPlaceholder": "e.g. November 2026",
+      "manualHint": "Enter the historical metric values.",
+      "save": "Save report",
+      "saved": "Driving-metrics report saved",
+      "saveError": "Could not save the report",
+      "delete": "Delete report",
+      "confirmDelete": "Delete this driving-metrics report?",
+      "deleted": "Driving-metrics report deleted",
+      "deleteError": "Could not delete the report",
+      "invalid": "Enter a date and valid numbers."
     }
   },
   "planner": {
@@ -2445,5 +2740,11 @@
         "description": "Open Settings to tune your profile, modules, data and integrations. You can also replay this tour there."
       }
     }
+  },
+  "header": {
+    "options": "Header options",
+    "language": "Language",
+    "cardDensity": "Card density",
+    "focusMode": "Focus mode"
   }
 }

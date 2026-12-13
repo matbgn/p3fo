@@ -159,9 +159,30 @@ describe('BrowserJsonPersistence board snapshots', () => {
     expect(list[0].createdAt).toBe(now);
     expect(list[0].sizeBytes).toBeGreaterThan(1);
 
+    // Replacement is scoped to the scopes present in the payload (matching the
+    // server adapter), so an empty payload has no scope to touch and must not
+    // delete history written by a backup that omitted those scopes.
     await persistence.importBoardSnapshots('dream', []);
-    expect(await persistence.listBoardSnapshots('dream')).toHaveLength(0);
+    expect(await persistence.listBoardSnapshots('dream')).toHaveLength(1);
     expect(await persistence.listBoardSnapshots('fertilization')).toHaveLength(0);
+  });
+
+  it('keeps other scopes when importing a single scope', async () => {
+    const persistence = new BrowserJsonPersistence();
+    await persistence.importBoardSnapshots('dream', [
+      { ...input('Root'), id: 'root-1', scopeCircleId: 'root', createdAt: '2026-01-01T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+    ]);
+    await persistence.importBoardSnapshots('dream', [
+      { ...input('Child'), id: 'child-1', scopeCircleId: 'circle-a', createdAt: '2026-01-02T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+    ]);
+
+    // Replacing the root scope must delete only the root scope's history.
+    await persistence.importBoardSnapshots('dream', [
+      { ...input('Root 2'), id: 'root-2', scopeCircleId: 'root', createdAt: '2026-01-03T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+    ]);
+
+    expect((await persistence.listBoardSnapshots('dream', 'root')).map(s => s.id)).toEqual(['root-2']);
+    expect((await persistence.listBoardSnapshots('dream', 'circle-a')).map(s => s.id)).toEqual(['child-1']);
   });
 
   it('rejects an oversized imported snapshot without deleting existing history', async () => {

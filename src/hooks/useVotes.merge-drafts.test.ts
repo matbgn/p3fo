@@ -1,14 +1,15 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('@/lib/collaboration', () => ({
-  yVoteProposals: {},
-  yVoteResponses: {},
+  yVoteProposals: { observe: vi.fn(), unobserve: vi.fn() },
+  yVoteResponses: { observe: vi.fn(), unobserve: vi.fn() },
   yVoteLoops: {},
   yVoteDraftRevisions: {},
   yVotePresenceRevisions: {},
   yVoteRankingState: {},
   initializeCollaboration: vi.fn(),
   isCollaborationEnabled: () => false,
+  onCollaborationReady: vi.fn(),
   doc: {},
 }));
 

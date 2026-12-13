@@ -10,6 +10,7 @@
 
 import type { Task, TriageStatus, Category } from '@/hooks/useTasks';
 import type { TaskEntity } from './persistence-types';
+import { resolveEntityCompletedAt } from './metrics';
 import { parseStoredRecurrence, resolveSeriesAnchorDate } from './recurrence/engine';
 import { isTaskColor } from './planner/colors';
 import { normalizeDueTimestamp, resolveTaskDueFields } from './planner/dates';
@@ -53,16 +54,13 @@ export const convertEntitiesToTasks = (entities: TaskEntity[]): Task[] => {
             terminationDate: entity.terminationDate ? new Date(entity.terminationDate).getTime() : undefined,
             dueDate,
             dueTime,
-            completedAt: entity.completedAt
-                ? new Date(entity.completedAt).getTime()
-                : entity.triageStatus === 'Done' && entity.terminationDate
-                    ? new Date(entity.terminationDate).getTime()
-                    : undefined,
+            completedAt: resolveEntityCompletedAt(entity),
             comment: entity.comment || undefined,
             durationInMinutes: entity.durationInMinutes || undefined,
             priority: entity.priority || 0,
             userId: entity.userId || undefined,
             roleId: entity.roleId || undefined,
+            scopeCircleId: entity.scopeCircleId ?? 'root',
             updatedAt: entity.updatedAt ? new Date(entity.updatedAt).getTime() : undefined,
             linkedVoteIds: entity.linkedVoteIds || undefined,
             blockedSince: entity.blockedSince ? new Date(entity.blockedSince).getTime() : undefined,
@@ -135,6 +133,7 @@ export const taskToEntity = (task: Task): TaskEntity => {
         userId: task.userId || null,
         parentId: task.parentId || null,
         roleId: task.roleId || null,
+        scopeCircleId: task.scopeCircleId ?? 'root',
         children: task.children || [],
         updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
         linkedVoteIds: task.linkedVoteIds || undefined,

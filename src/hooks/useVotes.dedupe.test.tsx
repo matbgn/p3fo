@@ -12,11 +12,12 @@ vi.mock('@/lib/persistence-factory', () => ({
 }));
 
 vi.mock('@/lib/collaboration', () => ({
-  yVoteProposals: {},
-  yVoteResponses: {},
+  yVoteProposals: { observe: vi.fn(), unobserve: vi.fn() },
+  yVoteResponses: { observe: vi.fn(), unobserve: vi.fn() },
   yVoteLoops: {},
   initializeCollaboration: vi.fn(),
   isCollaborationEnabled: () => false,
+  onCollaborationReady: vi.fn(),
   doc: {},
 }));
 

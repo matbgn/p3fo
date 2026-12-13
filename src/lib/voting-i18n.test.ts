@@ -125,4 +125,18 @@ describe('voting i18n', () => {
       expect(strings.schedulingEditor[key]).toBeTruthy();
     }
   });
+
+  it('uses a complete new-vote label without a doubled adjective', () => {
+    expect(getVotingStrings('en').pages.newConsultation).toBe('New Consultation');
+    expect(getVotingStrings('en').pages.newDecision).toBe('New Decision');
+    expect(getVotingStrings('fr').pages.newConsultation).toBe('Nouvelle consultation');
+    expect(getVotingStrings('fr').pages.newDecision).toBe('Nouvelle décision');
+    expect(getVotingStrings('de').pages.newConsultation).toBe('Neue Konsultation');
+    expect(getVotingStrings('de').pages.newDecision).toBe('Neuer Entscheid');
+    for (const locale of LOCALES) {
+      const { pages } = getVotingStrings(locale);
+      expect(pages.newConsultation).not.toMatch(/^(Nouveau|Neu|New)\s+(Nouvelle|Neue|Neuer|New)\b/i);
+      expect(pages.newDecision).not.toMatch(/^(Nouveau|Neu|New)\s+(Nouvelle|Neue|Neuer|New)\b/i);
+    }
+  });
 });

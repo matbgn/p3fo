@@ -67,3 +67,6 @@ bench/results/
 # Python
 __pycache__/
 *.pyc
+
+.claude
+.impeccable

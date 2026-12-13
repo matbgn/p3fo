@@ -22,7 +22,86 @@
       "planner": "Planificateur de jour"
     },
     "retry": "Réessayer",
-    "reload": "Recharger"
+    "reload": "Recharger",
+    "dismiss": "Fermer"
+  },
+  "access": {
+    "title": "Contrôle d'accès",
+    "activeScope": "Cercle actif",
+    "circleNavigator": "Navigateur de cercles",
+    "circleMapLabel": "Hiérarchie des cercles",
+    "help": "Les rôles combinent les droits de lecture, d'écriture et de gestion avec des règles de refus explicites. Attribuez les rôles aux utilisateur·rices, puis gérez ces attributions dans la Gestion des utilisateur·rices ci-dessous.",
+    "readOnly": "Vous pouvez consulter les rôles, mais seul un propriétaire peut les modifier. Les attributions se gèrent dans la Gestion des utilisateur·rices.",
+    "rolesTitle": "Rôles",
+    "newRole": "Nouveau rôle",
+    "newRolePrompt": "Nom du nouveau rôle",
+    "roleDraftHint": "Vérifiez les autorisations, puis enregistrez le nouveau rôle.",
+    "roleSaved": "Rôle enregistré.",
+    "roleDeleted": "Rôle supprimé.",
+    "deleteRoleConfirm": "Supprimer ce rôle et ses attributions ?",
+    "roleName": "Nom",
+    "roleDescription": "Description",
+    "systemRole": "système",
+    "systemRoleReadOnly": "Les rôles système sont immuables. Clonez ce rôle pour le personnaliser.",
+    "roleSummary": "{{read}} lecture · {{write}} écriture · {{manage}} gestion",
+    "resource": "Ressource",
+    "level": {
+      "read": "Lire",
+      "write": "Écrire",
+      "manage": "Gérer",
+      "forbidden": "Refuser"
+    },
+    "scopeLevel": {
+      "circle": "Cercle",
+      "root": "Espace de travail",
+      "self": "Personnel"
+    },
+    "workspaceScope": "Espace de travail",
+    "user": "Utilisateur",
+    "role": "Rôle",
+    "scope": "Portée",
+    "effect": {
+      "allow": "Autoriser",
+      "deny": "Refuser"
+    },
+    "includeDescendants": "Sous-cercles",
+    "addGrant": "Ajouter",
+    "editGrant": "Éditer",
+    "grantSaved": "Attribution enregistrée.",
+    "grantAdded": "Attribution ajoutée.",
+    "grantDeleted": "Attribution supprimée.",
+    "deleteGrantConfirm": "Supprimer cette attribution d'accès ?",
+    "resources": {
+      "tasks": "Tâches",
+      "boardsDream": "Tableau de rêve",
+      "boardsFertilization": "Tableau de fertilisation",
+      "boardsSnapshots": "Instantanés des tableaux",
+      "votes": "Votes",
+      "frameworks": "Cadres",
+      "salary": "Salaire",
+      "circles": "Cercles",
+      "roles": "Rôles",
+      "sprints": "Sprints",
+      "metrics": "Métriques",
+      "timetable": "Tableau des heures",
+      "resources": "Ressources",
+      "workspaceSettings": "Paramètres de l'espace de travail",
+      "users": "Utilisateurs",
+      "access": "Contrôle d'accès",
+      "dataImport": "Importation de données",
+      "dataExport": "Exportation de données",
+      "dataClear": "Effacer toutes les données",
+      "mcp": "Intégration MCP",
+      "selfSettings": "Mes paramètres",
+      "selfFilters": "Mes filtres",
+      "selfQol": "Mon sondage qualité de vie",
+      "selfReminders": "Mes rappels",
+      "selfTemplates": "Mes modèles",
+      "selfTimer": "Mon minuteur",
+      "selfPomodoro": "Mon pomodoro",
+      "selfTraveler": "Mon minuteur Voyageur"
+    },
+    "effectLabel": "Effet"
   },
   "errors": {
     "staleChunk": "Cette vue n'a pas pu être chargée, probablement parce qu'une nouvelle version a été déployée. Rechargez pour obtenir la dernière version."
@@ -120,7 +199,7 @@
       "title": "Gestion des données",
       "help": "Exportez, importez ou effacez toutes les tâches et données de minuterie de l'application.",
       "clearAllButton": "Effacer toutes les données",
-      "clearAllConfirm": "Êtes-vous sûr de vouloir supprimer TOUTES les données de l'application ? Cette action est irréversible et supprimera toutes les tâches, paramètres, utilisateur·rices et tableaux."
+      "clearAllConfirm": "Êtes-vous sûr de vouloir supprimer TOUTES les données de l'application ? Cette action est irréversible et supprimera toutes les tâches, tableaux, paramètres de l'espace de travail et les autres utilisateur·rices. Votre compte et votre profil sont conservés."
     },
     "module": {
       "celebration": {
@@ -240,6 +319,7 @@
     "collaborativeTitle": "Métriques collaboratives",
     "individualTitle": "Métriques individuelles",
     "subview": {
+      "label": "Vue des métriques",
       "collaborative": "Collaboratif",
       "individual": "Individuel"
     },
@@ -258,6 +338,7 @@
     "resetStatsDescription": "Cela supprimera définitivement tout votre historique de sessions de focus, y compris la carte thermique et les statistiques. Cette action est irréversible.",
     "deleteAllSessionsButton": "Supprimer toutes les sessions",
     "tab": {
+      "label": "Onglets de détail des métriques",
       "forecast": "Prévision",
       "hourlyBalance": "Solde horaire",
       "vacations": "Vacances",
@@ -277,7 +358,12 @@
       "qliError": "Erreur",
       "qliNoData": "Aucune donnée",
       "qliNoDataDescription": "Aucune donnée LQI disponible",
-      "qliDescription": "Objectif : {{goal}}%"
+      "qliDescription": "Objectif : {{goal}}%",
+      "status": {
+        "success": "Dans l'objectif",
+        "warning": "Proche de l'objectif",
+        "danger": "Hors objectif"
+      }
     },
     "forecast": {
       "user": "Utilisateur·rice",
@@ -556,7 +642,7 @@
     "workloadUpdateFailed": "Échec de la mise à jour de la charge. Veuillez réessayer.",
     "loading": "Chargement des utilisateur·rices...",
     "title": "Gestion des utilisateur·rices",
-    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Archivez-les pour les retirer des nouvelles assignations tout en conservant leur historique, ou supprimez ceux·celles sans tâches assignées.",
+    "help": "Gérez les utilisateur·rices stocké·es dans le contexte de l'application. Archivez-les pour les retirer des nouvelles assignations tout en conservant leur historique, ou supprimez ceux·celles sans tâches assignées. Attribuez les rôles et portées directement depuis ce tableau.",
     "colUser": "Utilisateur·rice",
     "colTrigram": "Trigramme",
     "colWorkload": "Charge",
@@ -574,7 +660,17 @@
     "restoreConfirm": "Restaurer l'utilisateur·rice \"{{name}}\" dans les listes actives ?",
     "archiveFailed": "Échec de l'archivage de l'utilisateur·rice. Veuillez réessayer.",
     "restoreFailed": "Échec de la restauration de l'utilisateur·rice. Veuillez réessayer.",
-    "archived": "Archivé·e"
+    "archived": "Archivé·e",
+    "colAccess": "Accès",
+    "multiGrantHelp": "Un utilisateur peut cumuler plusieurs attributions ; par exemple autoriser à la racine et refuser sur un cercle précis.",
+    "noAccess": "Aucun accès",
+    "removeAccess": "Retirer l'accès",
+    "addAccessTitle": "Ajouter un accès",
+    "editAccessTitle": "Modifier l'accès : {{role}} — {{scope}}",
+    "editAccessWarning": "Vous modifiez cette attribution existante. Pour ajouter un autre accès à cet utilisateur·rice, annulez puis utilisez « Ajouter ».",
+    "cancelEdit": "Annuler la modification",
+    "orphanGrantsTitle": "Attributions pour des utilisateur·rices inconnu·es",
+    "orphanGrantsHelp": "Ces attributions font référence à des utilisateur·rices qui n'existent plus. Vérifiez-les et supprimez-les afin de ne pas laisser d'accès obsolètes."
   },
   "template": {
     "defaultStep": "Nouvelle étape",
@@ -680,7 +776,8 @@
     "switch": "Changer",
     "removeLogo": "Supprimer le logo",
     "remoteCursors": "Curseurs distants",
-    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée."
+    "remoteCursorsHint": "Afficher les curseurs des autres utilisateurs sur cet appareil. La collaboration n'est pas affectée.",
+    "signOut": "Se déconnecter"
   },
   "salary": {
     "loading": "Chargement…",
@@ -968,7 +1065,6 @@
     "placeholders": {
       "refineNextRound": "Modifiez le texte de la proposition pour le prochain tour..."
     },
-    "newPrefix": "Nouveau",
     "finalizedPrefix": "Finalisé",
     "draftResults": "Résultats provisoires",
     "draftIncludedHint": "Inclut {{count}} sélection(s) en cours. Seuls les votes envoyés comptent à la clôture.",
@@ -2180,6 +2276,8 @@
     "newSprint": "Nouveau sprint",
     "noSprint": "Pas encore de sprint",
     "noSprintHelp": "Créez un brouillon, choisissez le périmètre, puis démarrez-le.",
+    "stepsLabel": "Étapes de la cérémonie de sprint",
+    "loading": "Chargement du sprint…",
     "createDraft": "Créer un brouillon",
     "scope": "Périmètre",
     "scopeEmpty": "Aucun périmètre sélectionné.",
@@ -2191,6 +2289,11 @@
       "close": "Clôture",
       "retro": "Rétro",
       "open": "Ouverture"
+    },
+    "status": {
+      "draft": "Brouillon",
+      "active": "Actif",
+      "closed": "Clôturé"
     },
     "kpi": {
       "committed": "Engagé",
@@ -2213,15 +2316,19 @@
       "theoretical": "Points théoriques",
       "practice": "% pratique",
       "practiceHint": "saisie de planification d'équipe",
+      "corrected": "Corrigé",
       "target": "Cible",
       "workingDays": "Jours ouvrés",
       "costPerDay": "Coût par jour d'impediment",
       "impediments": "Impediments en jours",
       "impedimentLabel": "Libellé",
+      "addImpediment": "Ajouter un impediment",
+      "removeImpediment": "Supprimer {{label}}",
       "people": "Personnes % (ETP contrat)",
       "practiceHelp": "Le % pratique est le pourcentage réellement atteignable en raison des microtâches non traçables. Il est généralement inférieur à la charge théorique / contractuelle."
     },
     "outcome": {
+      "done": "Terminé",
       "carried": "Reporter",
       "backlog": "Backlog",
       "dropped": "Abandonner"
@@ -2237,7 +2344,8 @@
       "bullet3": "Les éléments reportés conservent sprintTarget ; les autres sont effacés.",
       "bullet4": "La vélocité est calculée à partir des tâches High Impact terminées, Admin exclu.",
       "close": "Clôturer le sprint",
-      "openGoals": "Objectifs ouverts"
+      "openGoals": "Objectifs ouverts",
+      "outcomeFor": "Issue pour {{title}}"
     },
     "retro": {
       "title": "Rétrospective",
@@ -2245,7 +2353,6 @@
       "failed": "N'a pas marché",
       "impediments": "Impediments",
       "decisions": "Décisions",
-      "checklist": "Checklist de curation",
       "gladSadMad": "Glad–Sad–Mad et interactions entre les personnes",
       "gladSadMadHint": "Soutien des collègues, autonomie au travail, charge de travail.",
       "deviations": "Points ayant entraîné des écarts de planning ou d'objectif, et solutions trouvées",
@@ -2258,7 +2365,16 @@
       "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
       "who5None": "Aucune réponse pour l'instant",
       "who5Privacy": "Une réponse par personne et par sprint. Seul l'agrégat d'équipe est visible ; les réponses individuelles ne sont jamais affichées.",
-      "who5Title": "Indice de bien-être WHO-5"
+      "who5Title": "Indice de bien-être WHO-5",
+      "save": "Enregistrer la rétro",
+      "saved": "Rétrospective enregistrée",
+      "saveError": "Impossible d'enregistrer la rétrospective",
+      "saveNext": "Enregistrer & continuer",
+      "you": "Vous",
+      "yourContribution": "Votre contribution",
+      "contributionReveal": "Attribué à votre trigramme. Les contributions de chacun apparaissent dans le rapport de clôture une fois le sprint terminé.",
+      "improvementsHelpTitle": "Dimensions de la qualité de vie",
+      "improvementsHelpHint": "Pensez à ce qui fait perdre en confort ou en efficacité :"
     },
     "open": {
       "closeFirst": "Clôturez le sprint actif avant d'ouvrir le suivant.",
@@ -2305,6 +2421,12 @@
         "carry-all": "Chaque objectif ouvert passe au prochain brouillon.",
         "backlog-all": "Chaque objectif ouvert retourne au backlog."
       },
+      "policyLabel": {
+        "preselected": "Issues préparées",
+        "storyboard": "Ordre du Storyboard",
+        "carry-all": "Tout reporter",
+        "backlog-all": "Tout remettre au backlog"
+      },
       "createDraft": "Créer le prochain brouillon",
       "notify": "Notifier l'équipe",
       "preview": "Aperçu",
@@ -2321,12 +2443,15 @@
     },
     "burndown": {
       "title": "Burndown des Impacts",
+      "label": "Graphique burndown du sprint",
+      "expand": "Agrandir le burndown",
       "hint": "Toutes les tâches Impact terminées · cible {{target}} pts",
       "actual": "Réel",
       "ideal": "Idéal",
       "projected": "Projeté"
     },
     "who5": {
+      "answerLabel": "Réponse pour : {{question}}",
       "q1": "Je me suis senti(e) joyeux(se) et de bonne humeur",
       "q2": "Je me suis senti(e) calme et détendu(e)",
       "q3": "Je me suis senti(e) actif(ve) et vigoureux(se)",
@@ -2340,6 +2465,176 @@
         "4": "La plupart du temps",
         "5": "Tout le temps"
       }
+    },
+    "checklist": {
+      "group": {
+        "curation": "Curation",
+        "goal": "Préparation des objectifs"
+      },
+      "curation": {
+        "retro": "Intégrer les suivis de rétro dans le kanban ou le backlog",
+        "externalIssues": "Importer les tickets externes qui nécessitent une carte",
+        "prs": "Traiter les pull requests bloquées",
+        "celebration": "Ajouter les objectifs terminés à Celebration"
+      },
+      "goal": {
+        "connect": "Se connecter aux Stratégies et Priorités",
+        "prioritization": "Mettre à jour la priorisation du Storyboard",
+        "points": "Mettre à jour les points et labels du Storyboard",
+        "set": "Définir les objectifs de sprint depuis le Storyboard et les priorités",
+        "resources": "Vérifier les ressources jusqu'à la prochaine planification",
+        "backlog": "Ajouter des cartes du backlog non assigné si nécessaire"
+      }
+    },
+    "curation": {
+      "dataHealth": {
+        "title": "Santé des données",
+        "help": "Calculée depuis l'état des tâches, en direct et dans les snapshots.",
+        "clear": "Tout est clair",
+        "issues": "{{count}} à revoir",
+        "doneInSprint": "Terminé dans ce sprint",
+        "doneInWindow": "{{count}} terminées pendant la fenêtre du sprint"
+      },
+      "manual": {
+        "title": "Checklist de curation",
+        "help": "Vérifications générales qui nécessitent encore une personne."
+      },
+      "auto": {
+        "doneOpenSubtasks": {
+          "label": "Cartes terminées avec sous-tâches ouvertes",
+          "hint": "Fermer ou déplacer les sous-tâches restantes avant l'archivage."
+        },
+        "blocked": {
+          "label": "Cartes bloquées",
+          "hint": "Débloquer, découper ou déplacer vers le backlog."
+        },
+        "stale": {
+          "label": "Cartes sans mise à jour depuis 30 jours",
+          "hint": "Replanifier ou fermer les cartes qui n'avancent plus."
+        },
+        "backlog": {
+          "label": "Cartes en backlog",
+          "hint": "Traiter ou reporter le backlog avant la prochaine planification."
+        },
+        "overEightPoints": {
+          "label": "Cartes de plus de 8 points",
+          "hint": "Les découper en résultats tenant dans un sprint."
+        },
+        "outsideSprintTargets": {
+          "label": "Objectifs de sprint hors de ce sprint",
+          "hint": "Nettoyer les labels de sprint obsolètes du Storyboard."
+        },
+        "missingPriority": {
+          "label": "Cartes sans priorité",
+          "hint": "Lancer la priorisation du Storyboard."
+        },
+        "missingPoints": {
+          "label": "Cartes sans points",
+          "hint": "Définir les points et labels avant la planification."
+        }
+      }
+    },
+    "reopen": {
+      "button": "Rouvrir le sprint",
+      "title": "Rouvrir ce sprint ?",
+      "description": "Cela efface les métriques de pilotage et le snapshot de clôture enregistrés, et remet le sprint en actif pour que vous puissiez le clôturer à nouveau. À utiliser lorsqu'une clôture a capturé de mauvaises valeurs (par exemple le WHO-5).",
+      "confirm": "Rouvrir le sprint",
+      "success": "Sprint rouvert. Clôturez-le à nouveau pour recapturer les métriques."
+    },
+    "history": {
+      "title": "Historique des sprints",
+      "description": "Snapshots en lecture seule des sprints clôturés : burndown, chiffres clés, résultats, rétro et bien-être d'équipe.",
+      "button": "Historique",
+      "empty": "Aucun sprint clôturé pour le moment.",
+      "emptyHelp": "Clôturez un sprint pour capturer son burndown et sa rétrospective.",
+      "back": "Retour à l'historique",
+      "closedAt": "Clôturé le {{date}}",
+      "capturedAt": "Capturé le {{date}}",
+      "snapshot": "Snapshot",
+      "reconstructed": "Reconstruit",
+      "velocity": "Vélocité",
+      "error": "Erreur",
+      "lastTheoretical": "Dernière théorique",
+      "workingDays": "Jours ouvrés",
+      "impedimentDays": "Jours d'impediment",
+      "capacity": "Matrice de capacité du sprint",
+      "practice": "Pratique",
+      "burndown": "Burndown à la clôture",
+      "scope": "Objectif de sprint et résultats",
+      "contributions": "Contributions de l’équipe",
+      "noContributions": "Aucune contribution de l’équipe n’a été enregistrée.",
+      "contributionsError": "Impossible de charger les contributions de l’équipe. Veuillez réessayer plus tard.",
+      "legacyNotes": "Notes partagées enregistrées avant les contributions individuelles.",
+      "unknownAuthor": "???",
+      "curation": "Snapshot de curation",
+      "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
+      "who5None": "Aucun agrégat d'équipe enregistré.",
+      "who5Short": "WHO-5",
+      "readOnly": "Vue historique en lecture seule. La restauration d'un sprint clôturé n'est pas prise en charge.",
+      "noScope": "Aucun périmètre engagé.",
+      "emptyEntry": "Aucune entrée.",
+      "drivingMetrics": "Relevé des métriques de pilotage",
+      "drivingMetricsNotCaptured": "Aucun relevé de métriques de pilotage n'a été capturé pour ce sprint.",
+      "drivingMetricsNotCapturedShort": "Métriques de pilotage non capturées"
+    },
+    "driving": {
+      "speed": "Vitesse (high impact / EFT / semaine)",
+      "speedPrs": "Vitesse (PR totales)",
+      "speedShort": "Vitesse",
+      "speedGoal": "Objectif ≥ {{goal}}",
+      "speedHint": "{{count}} tâches à fort impact terminées",
+      "quality": "Qualité (CFR)",
+      "qualityShort": "CFR",
+      "qualityGoal": "Objectif ≤ {{goal}}%",
+      "effectiveness": "Efficacité (DXI)",
+      "effectivenessShort": "DXI",
+      "effectivenessGoal": "Objectif ≥ {{goal}}%",
+      "effectivenessHint": "Indice de qualité de vie d'équipe",
+      "impact": "Impact",
+      "impactShort": "Impact",
+      "impactGoal": "Objectif ≥ {{goal}}%",
+      "impactHint": "Temps sur les nouvelles capacités",
+      "who5": "WHO-5 moyen de l'équipe",
+      "who5Short": "WHO-5",
+      "who5Goal": "OK > {{ok}} · NOK ≤ {{nok}} · KO! ≤ {{ko}}",
+      "who5Hint": "{{count}} réponses d'équipe",
+      "who5Ok": "OK",
+      "who5Nok": "NOK",
+      "who5Ko": "KO!"
+    },
+    "report": {
+      "title": "Rapport des métriques de pilotage",
+      "description": "Mois en cours comparé au dernier rapport de métriques de pilotage enregistré.",
+      "button": "Rapport des métriques",
+      "current": "Mois en cours (live)",
+      "latest": "Dernier enregistré",
+      "live": "Live",
+      "previous": "Rapport précédent",
+      "noPrevious": "Aucun rapport de métriques de pilotage précédent.",
+      "noRecords": "Aucun rapport de métriques de pilotage enregistré.",
+      "noRecordsHelp": "Clôturez un sprint ou ajoutez un rapport passé pour commencer à comparer les mois.",
+      "recorded": "Rapports enregistrés",
+      "fromPage": "Rapport importé",
+      "fromApp": "Clôture P3Fo",
+      "personal": "Personnel",
+      "vsPrev": "vs préc. {{value}}",
+      "previousValue": "Précédent {{value}}",
+      "capturedAt": "Capturé le {{date}}",
+      "basisNote": "Les deltas comparent des rapports de même source ; le WHO-5 est toujours comparable.",
+      "addPast": "Ajouter un rapport passé",
+      "editPast": "Modifier le rapport passé",
+      "date": "Date du rapport",
+      "label": "Libellé",
+      "labelPlaceholder": "ex. novembre 2026",
+      "manualHint": "Saisissez les valeurs historiques.",
+      "save": "Enregistrer le rapport",
+      "saved": "Rapport de métriques de pilotage enregistré",
+      "saveError": "Impossible d'enregistrer le rapport",
+      "delete": "Supprimer le rapport",
+      "confirmDelete": "Supprimer ce rapport de métriques de pilotage ?",
+      "deleted": "Rapport de métriques de pilotage supprimé",
+      "deleteError": "Impossible de supprimer le rapport",
+      "invalid": "Saisissez une date et des nombres valides."
     }
   },
   "planner": {
@@ -2445,5 +2740,11 @@
         "description": "Ouvrez les Paramètres pour ajuster votre profil, les modules, les données et les intégrations. Vous pouvez aussi y rejouer cette visite."
       }
     }
+  },
+  "header": {
+    "options": "Options d'en-tête",
+    "language": "Langue",
+    "cardDensity": "Densité des cartes",
+    "focusMode": "Mode focus"
   }
 }

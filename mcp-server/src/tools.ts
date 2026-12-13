@@ -1062,6 +1062,18 @@ export function registerTools(server: McpServer, client: P3foClient) {
     },
   );
 
+  server.tool(
+    'p3fo_reopen_sprint',
+    { params: z.object({ sprintId: z.string() }) },
+    async (args) => {
+      try {
+        const result = await client.reopenSprint(args.params.sprintId);
+        clearTaskCache();
+        return asText(result);
+      } catch (e) { return errorText(e); }
+    },
+  );
+
   // ---- Circles ----
   server.tool('p3fo_list_circles', {}, async () => {
     try { return asText(await client.listCircles()); } catch (e) { return errorText(e); }

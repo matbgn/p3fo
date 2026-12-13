@@ -957,6 +957,12 @@ def main():
                     "PORT": str(api_port),
                     "P3FO_DB_CLIENT": "sqlite",
                     "P3FO_DB_SQLITE_FILE": str(temp_db),
+                    # The bench backend is a loopback-only, throwaway database and
+                    # is not an authenticated deployment. Opt into the documented
+                    # trusted-local mode so the production fail-closed guard
+                    # (`assertAuthConfiguration`) does not abort the first-paint
+                    # server, which now runs with NODE_ENV=production.
+                    "P3FO_AUTH_MODE": "none",
                     "OTEL_EXPORTER_OTLP_ENDPOINT": env.get(
                         "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:14318/v1/traces"
                     ),

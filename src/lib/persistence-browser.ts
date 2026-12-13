@@ -1,4 +1,8 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput } from './persistence-types';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate, SprintRetroStatus, SprintRetroContributionExport } from './persistence-types';
+import { computeQliAggregate } from './qol-scoring';
+import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from './driving-metrics';
+import { toMetricTasks } from './metrics';
+import { createDefaultAccessRoles, mergeDefaultAccessRoles } from './access/defaults';
 import {
   BoardSnapshotNotFoundError,
   MAX_SNAPSHOT_TITLE_LENGTH,
@@ -8,20 +12,29 @@ import {
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from './board-snapshots';
-import type { SprintStateEntity, SprintOutcome, SprintWellbeingAggregate } from './sprint-types';
+import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintWellbeingAggregate, SprintRetroAuthor, SprintRetroContributionFields } from './sprint-types';
+import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from './individual-metrics';
+import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
   applyClose,
+  applyReopen,
   buildScopeSnapshot,
+  buildSprintRetroStatus,
   buildSprintTasks,
   buildWellbeingAggregate,
   createEmptySprintState,
+  isRetroRevealed,
   isTerminalTask,
+  normalizeRetroContribution,
   previousClosedTargetPoints,
+  reopenBlockedReason,
+  scopeSprintTargetUpdates,
   startSprint as startSprintEntity,
 } from './sprint-types';
 import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-types';
 import { DEFAULT_TRAVELER_CONFIG } from './traveler-types';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy } from './workspace-taxonomy';
+import { getActiveRootScopeId, getActiveScopeId, normalizeActiveScopeId } from './scope-state';
 
 // Storage keys
 const TASKS_STORAGE_KEY = 'dyad_task_board_v1';
@@ -34,6 +47,16 @@ const DREAM_BOARD_STORAGE_KEY = 'dreamBoard';
 const SALARY_BOARD_STORAGE_KEY = 'salaryBoard';
 const SPRINT_STATE_STORAGE_KEY = 'sprintState';
 const SPRINT_WELLBEING_STORAGE_KEY = 'p3fo_sprint_wellbeing_v1';
+const SPRINT_RETRO_STORAGE_KEY = 'p3fo_sprint_retro_contributions_v1';
+
+/**
+ * Namespace the browser retro store by scope and sprint to match the server's
+ * `(scopeCircleId, sprintId, userId)` primary key. Sprint ids are only unique
+ * per scope, so a bare `sprintId` would let two circles overwrite each other.
+ */
+function retroStoreKey(scopeCircleId: string, sprintId: string): string {
+  return `${scopeCircleId}::${sprintId}`;
+}
 const CIRCLES_STORAGE_KEY = 'p3fo_circles_v1';
 const REMINDERS_STORAGE_KEY = 'p3fo_reminders_v1';
 const FRAMEWORKS_STORAGE_KEY = 'p3fo_frameworks_v1';
@@ -45,8 +68,23 @@ const VOTE_MODERATORS_STORAGE_KEY = 'p3fo_vote_moderators_v1';
 const POMODORO_SESSIONS_STORAGE_KEY = 'p3fo_pomodoro_sessions_v1';
 const BOARD_SNAPSHOTS_STORAGE_KEY = 'boardSnapshots';
 const NOTIFIED_KEYS_STORAGE_KEY = 'p3fo_notified_keys_v1';
+const ACCESS_ROLES_STORAGE_KEY = 'p3fo_access_roles_v1';
+const ACCESS_GRANTS_STORAGE_KEY = 'p3fo_access_grants_v1';
 
 export { NOTIFIED_KEYS_STORAGE_KEY };
+
+/**
+ * Canonical localStorage key for a scoped board/sprint value.
+ *
+ * Writers normalize the legacy `'root'`/null sentinel to the resolved root id
+ * before building the key. The reader must apply the same rule, or a
+ * default-scope read (`'root'`) after the workspace root resolved probes
+ * `${baseKey}_root` and never finds data written to `${baseKey}_<realRoot>`.
+ * One helper keeps the two paths from drifting.
+ */
+function scopedStorageKey(baseKey: string, scopeCircleId: string): string {
+  return `${baseKey}_${normalizeActiveScopeId(scopeCircleId)}`;
+}
 
 function isQuotaExceededError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -74,20 +112,36 @@ function toSnapshotSummary(snapshot: BoardSnapshot): BoardSnapshotSummary {
 }
 
 /**
- * Keep at most `MAX_SNAPSHOTS_PER_BOARD` snapshots per board type, newest
- * first, without touching the browser byte budget.
+ * Keep at most `MAX_SNAPSHOTS_PER_BOARD` snapshots per (board type, scope),
+ * newest first, without touching the browser byte budget. Scoping the cap
+ * matches the server adapter, where one scope's saves cannot evict another
+ * scope's history.
  */
 function capSnapshotsPerBoard(list: BoardSnapshot[]): BoardSnapshot[] {
   const sorted = sortSnapshotsNewestFirst(list);
-  const perBoardCount = new Map<BoardSnapshotType, number>();
+  const perBoardCount = new Map<string, number>();
   const kept: BoardSnapshot[] = [];
   for (const snapshot of sorted) {
-    const count = perBoardCount.get(snapshot.boardType) ?? 0;
+    // Normalize the legacy `'root'`/null sentinel to the resolved root id so a
+    // pre-upgrade snapshot shares the bucket with post-upgrade root snapshots.
+    const bucket = `${snapshot.boardType}\u0000${normalizeActiveScopeId(snapshot.scopeCircleId)}`;
+    const count = perBoardCount.get(bucket) ?? 0;
     if (count >= MAX_SNAPSHOTS_PER_BOARD) continue;
-    perBoardCount.set(snapshot.boardType, count + 1);
+    perBoardCount.set(bucket, count + 1);
     kept.push(snapshot);
   }
   return kept;
+}
+
+/**
+ * Whether a task belongs to a sprint scope. Mirrors the server's
+ * `COALESCE("scopeCircleId", 'root') = scopeId` membership filter. The sprint
+ * start/close paths share this helper so they cannot silently diverge from each
+ * other. (This is intentionally narrower than `isScopeInActiveScope`, which
+ * also resolves the active scope to the real root id.)
+ */
+function taskMatchesSprintScope(taskScope: string | null | undefined, scopeCircleId: string): boolean {
+  return (taskScope ?? 'root') === scopeCircleId;
 }
 
 /**
@@ -262,6 +316,9 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       userId: input.userId || null,
       parentId: input.parentId || null,
       roleId: input.roleId || null,
+      // Preserve the owning circle. Without this every browser-created task
+      // became root-scoped, so tasks created inside a circle vanished from it.
+      scopeCircleId: input.scopeCircleId ?? 'root',
       children: input.children || [],
       linkedVoteIds: input.linkedVoteIds || undefined,
       blockedSince: input.blockedSince ?? null,
@@ -500,6 +557,10 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       // 2. Delete old user settings (target UUID's settings prevail)
       localStorage.removeItem(`${USER_SETTINGS_STORAGE_KEY}_${oldUserId}`);
 
+      // 3. Delete old user's attributed retro notes so they do not linger as
+      // unknown-author entries after the id migration.
+      this.removeRetroContributionsForUser(oldUserId);
+
       console.log(`Switched from ${oldUserId} to ${newUserId} (old user data discarded)`);
     } catch (error) {
       console.error('Error migrating user data:', error);
@@ -515,6 +576,9 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     try {
       localStorage.removeItem(`${USER_SETTINGS_STORAGE_KEY}_${userId}`);
       localStorage.removeItem(`${QOL_SURVEY_STORAGE_KEY}_${userId}`);
+      // Attributed retro notes are keyed by userId; drop them too so a deleted
+      // account cannot keep surfacing in closed-sprint reports.
+      this.removeRetroContributionsForUser(userId);
       console.log(`Deleted user ${userId}`);
     } catch (error) {
       console.error('Error deleting user from localStorage:', error);
@@ -537,6 +601,10 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       }
 
       keysToRemove.forEach(key => localStorage.removeItem(key));
+
+      // Clearing every user also clears their attributed retro notes, matching
+      // the server's `clearAllUsers` which deletes every contribution row.
+      localStorage.removeItem(SPRINT_RETRO_STORAGE_KEY);
     } catch (error) {
       console.error('Error clearing users from localStorage:', error);
       throw error;
@@ -571,6 +639,29 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       console.error('Error updating app settings in localStorage:', error);
       throw error;
     }
+  }
+
+  async getIndividualMetrics(params: IndividualMetricsParams): Promise<IndividualMetricsResult> {
+    const [entities, users, settings] = await Promise.all([
+      this.listTasks(),
+      this.listUsers(),
+      this.getAppSettings(),
+    ]);
+
+    const user = findMetricUser(users, params.userId);
+    const { unassigned, refs } = resolveUserTaskRefs(params.userId, user);
+
+    // Match the HTTP path: `db.getTasks` excludes soft-deleted tombstones
+    // (`deletedAt` rows) by default, so drop them here too or recurrence
+    // tombstones would inflate the browser-mode hours.
+    const active = entities.filter((task) => !task.deletedAt);
+    // Browser mode owns the whole local workspace, so the person-level metric
+    // aggregates all of that user's local tasks (no active-scope filter).
+    const tasks = unassigned
+      ? active.filter((task) => !task.userId)
+      : active.filter((task) => task.userId !== null && refs.has(task.userId));
+
+    return computeIndividualMetrics({ ...params, tasks, settings, user });
   }
 
   async getQolSurveyResponse(userId: string): Promise<QolSurveyResponseEntity | null> {
@@ -624,6 +715,10 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
   }
 
+  async getQolSurveyAggregate(): Promise<QliAggregate | null> {
+    return computeQliAggregate(await this.getAllQolSurveyResponses());
+  }
+
   async getFilters(): Promise<FilterStateEntity | null> {
     if (typeof window === 'undefined') {
       return null;
@@ -672,54 +767,122 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     };
   }
 
-  async getFertilizationBoardState(): Promise<FertilizationBoardEntity | null> {
+  /**
+   * Read a per-scope board/sprint state value, adopting the pre-upgrade bare key.
+   *
+   * Before scoping, boards and sprint state were stored under `baseKey`. They are
+   * now stored under `${baseKey}_${scopeCircleId}`; without this fallback an
+   * existing browser-only deployment would silently lose visibility of its data
+   * on upgrade (the migration endpoint only covers server rows).
+   *
+   * The legacy value is workspace-global, so only the resolved root scope may
+   * adopt it. Adopting it from whichever scope happens to read first let a child
+   * scope steal the root's data and, once copied, hid it from the real root.
+   */
+  private readScopedState<T extends object>(baseKey: string, scopeCircleId: string): T | null {
+    const scopedKey = scopedStorageKey(baseKey, scopeCircleId);
+    const scoped = localStorage.getItem(scopedKey);
+    if (scoped) return { ...(JSON.parse(scoped) as object), scopeCircleId } as T;
+    // A caller that still passes the literal `'root'` sentinel after the real
+    // root resolved asks for the canonical real-root key above; also probe the
+    // raw key so data written before normalization (or by an older build) is
+    // not silently invisible.
+    const rawKey = `${baseKey}_${scopeCircleId}`;
+    if (rawKey !== scopedKey) {
+      const rawScoped = localStorage.getItem(rawKey);
+      if (rawScoped) return { ...(JSON.parse(rawScoped) as object), scopeCircleId } as T;
+    }
+    // The legacy value is workspace-global: only the resolved root scope may
+    // adopt it. Before the root is known, only the literal `'root'` sentinel
+    // qualifies, so a child scope can never steal the data.
+    const rootScopeId = getActiveRootScopeId();
+    const isRootScope = rootScopeId
+      ? normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(rootScopeId)
+      : scopeCircleId === 'root';
+    if (isRootScope) {
+      // A board/sprint write that happened before the workspace root was
+      // resolved (e.g. during an import, or by the browser bootstrap) is stored
+      // under the literal `'root'` sentinel key. The sentinel and the real root
+      // are the same logical scope, so adopt it rather than losing the data.
+      if (scopeCircleId !== 'root') {
+        const sentinel = localStorage.getItem(`${baseKey}_root`);
+        if (sentinel) {
+          const adopted = { ...(JSON.parse(sentinel) as object), scopeCircleId } as T;
+          try {
+            localStorage.setItem(scopedKey, JSON.stringify(adopted));
+          } catch {
+            // Persisting the copy is best-effort (e.g. quota); still return the data.
+          }
+          return adopted;
+        }
+      }
+      const legacy = localStorage.getItem(baseKey);
+      if (legacy) {
+        const adopted = { ...(JSON.parse(legacy) as object), scopeCircleId } as T;
+        try {
+          localStorage.setItem(scopedKey, JSON.stringify(adopted));
+        } catch {
+          // Persisting the copy is best-effort (e.g. quota); still return the data.
+        }
+        return adopted;
+      }
+    }
+    return null;
+  }
+
+
+  async getFertilizationBoardState(scopeCircleId = 'root'): Promise<FertilizationBoardEntity | null> {
     if (typeof window === 'undefined') {
       return null;
     }
 
     try {
-      const stored = localStorage.getItem(FERTILIZATION_BOARD_STORAGE_KEY);
-      return stored ? JSON.parse(stored) : null;
+      return this.readScopedState<FertilizationBoardEntity>(FERTILIZATION_BOARD_STORAGE_KEY, scopeCircleId);
     } catch (error) {
       console.error('Error reading fertilization board state from localStorage:', error);
       return null;
     }
   }
 
-  async updateFertilizationBoardState(state: FertilizationBoardEntity): Promise<void> {
+  async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
     if (typeof window === 'undefined') {
       return;
     }
 
     try {
-      localStorage.setItem(FERTILIZATION_BOARD_STORAGE_KEY, JSON.stringify(state));
+      // Normalize the legacy `'root'`/null sentinel to the resolved root id so
+      // the write lands on the same key `readScopedState` later reads. Writing
+      // a restored/legacy board under the bare `'root'` key made it invisible
+      // once the workspace root resolved to a real circle id.
+      const scope = normalizeActiveScopeId(scopeCircleId);
+      localStorage.setItem(scopedStorageKey(FERTILIZATION_BOARD_STORAGE_KEY, scopeCircleId), JSON.stringify({ ...state, scopeCircleId: scope }));
     } catch (error) {
       console.error('Error updating fertilization board state in localStorage:', error);
       throw error;
     }
   }
 
-  async getDreamBoardState(): Promise<DreamBoardEntity | null> {
+  async getDreamBoardState(scopeCircleId = 'root'): Promise<DreamBoardEntity | null> {
     if (typeof window === 'undefined') {
       return null;
     }
 
     try {
-      const stored = localStorage.getItem(DREAM_BOARD_STORAGE_KEY);
-      return stored ? JSON.parse(stored) : null;
+      return this.readScopedState<DreamBoardEntity>(DREAM_BOARD_STORAGE_KEY, scopeCircleId);
     } catch (error) {
       console.error('Error reading dream board state from localStorage:', error);
       return null;
     }
   }
 
-  async updateDreamBoardState(state: DreamBoardEntity): Promise<void> {
+  async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
     if (typeof window === 'undefined') {
       return;
     }
 
     try {
-      localStorage.setItem(DREAM_BOARD_STORAGE_KEY, JSON.stringify(state));
+      const scope = normalizeActiveScopeId(scopeCircleId);
+      localStorage.setItem(scopedStorageKey(DREAM_BOARD_STORAGE_KEY, scopeCircleId), JSON.stringify({ ...state, scopeCircleId: scope }));
     } catch (error) {
       console.error('Error updating dream board state in localStorage:', error);
       throw error;
@@ -727,9 +890,17 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType): Promise<BoardSnapshotSummary[]> {
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+    // Normalize both sides so a legacy snapshot stored without a scope id (or
+    // under the `'root'` sentinel) stays visible when the workspace root is a
+    // real circle id, matching `readScopedState`'s adoption of legacy state.
+    const requestedScope = normalizeActiveScopeId(scopeCircleId);
     return sortSnapshotsNewestFirst(
-      readSnapshotsFromStorage().filter(snapshot => snapshot.boardType === boardType),
+      readSnapshotsFromStorage().filter(
+        snapshot =>
+          snapshot.boardType === boardType &&
+          normalizeActiveScopeId(snapshot.scopeCircleId) === requestedScope,
+      ),
     ).map(toSnapshotSummary);
   }
 
@@ -754,6 +925,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     const snapshot = withSnapshotMetrics({
       id: newSnapshotId(),
       boardType: input.boardType,
+      scopeCircleId: input.scopeCircleId ?? 'root',
       title,
       createdAt,
       createdBy: input.createdBy,
@@ -810,8 +982,19 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       }
       incoming.push(measured);
     }
+    // Replace history only for the scopes actually present in the import,
+    // matching the server adapter. Backups now contain only the active scope's
+    // snapshots, so deleting every scope of this board type would wipe the other
+    // scopes' history on a single-scope restore.
+    const importedScopes = new Set(
+      incoming.map((snapshot) => normalizeActiveScopeId(snapshot.scopeCircleId)),
+    );
     const remaining = readSnapshotsFromStorage().filter(
-      snapshot => snapshot.boardType !== boardType,
+      snapshot =>
+        !(
+          snapshot.boardType === boardType &&
+          importedScopes.has(normalizeActiveScopeId(snapshot.scopeCircleId))
+        ),
     );
     // Only the imported board's history is replaced, matching the server
     // adapter. Enforce the per-board count cap (newest win, like the server)
@@ -828,27 +1011,27 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     writeSnapshotsToStorage(capped);
   }
 
-  async getSalaryBoardState(): Promise<SalaryBoardEntity | null> {
+  async getSalaryBoardState(scopeCircleId = 'root'): Promise<SalaryBoardEntity | null> {
     if (typeof window === 'undefined') {
       return null;
     }
 
     try {
-      const stored = localStorage.getItem(SALARY_BOARD_STORAGE_KEY);
-      return stored ? JSON.parse(stored) : null;
+      return this.readScopedState<SalaryBoardEntity>(SALARY_BOARD_STORAGE_KEY, scopeCircleId);
     } catch (error) {
       console.error('Error reading salary board state from localStorage:', error);
       return null;
     }
   }
 
-  async updateSalaryBoardState(state: SalaryBoardEntity): Promise<void> {
+  async updateSalaryBoardState(state: SalaryBoardEntity, scopeCircleId = 'root'): Promise<void> {
     if (typeof window === 'undefined') {
       return;
     }
 
     try {
-      localStorage.setItem(SALARY_BOARD_STORAGE_KEY, JSON.stringify(state));
+      const scope = normalizeActiveScopeId(scopeCircleId);
+      localStorage.setItem(scopedStorageKey(SALARY_BOARD_STORAGE_KEY, scopeCircleId), JSON.stringify({ ...state, scopeCircleId: scope }));
     } catch (error) {
       console.error('Error updating salary board state in localStorage:', error);
       throw error;
@@ -856,14 +1039,13 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
   }
 
   // Sprint ceremony
-  async getSprintState(): Promise<SprintStateEntity | null> {
+  async getSprintState(scopeCircleId = 'root'): Promise<SprintStateEntity | null> {
     if (typeof window === 'undefined') {
       return null;
     }
 
     try {
-      const stored = localStorage.getItem(SPRINT_STATE_STORAGE_KEY);
-      return stored ? JSON.parse(stored) : null;
+      return this.readScopedState<SprintStateEntity>(SPRINT_STATE_STORAGE_KEY, scopeCircleId);
     } catch (error) {
       console.error('Error reading sprint state from localStorage:', error);
       return null;
@@ -879,7 +1061,12 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
 
     try {
-      localStorage.setItem(SPRINT_STATE_STORAGE_KEY, JSON.stringify(state));
+      // Normalize a missing/legacy `'root'` scope to the resolved root id. A
+      // restored sprint state without a `scopeCircleId` was written under the
+      // bare `'root'` key while `getSprintState(realRoot)` reads the real-root
+      // key, so the restored sprint silently disappeared from the workspace.
+      const scopeCircleId = normalizeActiveScopeId(state.scopeCircleId ?? 'root');
+      localStorage.setItem(scopedStorageKey(SPRINT_STATE_STORAGE_KEY, state.scopeCircleId ?? 'root'), JSON.stringify({ ...state, scopeCircleId }));
     } catch (error) {
       console.error('Error updating sprint state in localStorage:', error);
       throw error;
@@ -909,13 +1096,15 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     sprintId: string,
     outcomes: Record<string, SprintOutcome>,
     timeZone = 'Europe/Zurich',
+    scopeCircleId = 'root',
   ): Promise<SprintStateEntity> {
-    const state = (await this.getSprintState()) ?? createEmptySprintState();
+    const state = (await this.getSprintState(scopeCircleId)) ?? createEmptySprintState(scopeCircleId);
     const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
     if (!sprint) throw new Error('Sprint not found');
     if (sprint.status !== 'active') throw new Error('Only an active sprint can be closed');
 
-    const tasks = buildSprintTasks(await this.listTasks());
+    const entities = (await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId));
+    const tasks = buildSprintTasks(entities);
     const closed = applyClose(
       sprint,
       tasks,
@@ -925,21 +1114,37 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       new Date().toISOString(),
       timeZone,
     );
+    // Analytics capture must never abort the close itself; on failure the
+    // sprint still closes, just without a driving-metrics record.
+    let closedWithMetrics: SprintEntity = closed;
+    try {
+      const { appSettings, users, qli } = await resolveClientCloseAnalytics(this);
+      const who5 = await this.getSprintWellbeing(sprint.id, '');
+      closedWithMetrics = {
+        ...closed,
+        drivingMetrics: captureSprintDrivingMetrics({
+          tasks: toMetricTasks(entities),
+          users,
+          settings: appSettings,
+          effectiveness: qli?.score ?? null,
+          ...who5CaptureFields(who5.aggregate),
+          capturedAt: closed.updatedAt,
+        }),
+      };
+    } catch (error) {
+      console.error('Error capturing sprint driving metrics:', error);
+    }
     const next: SprintStateEntity = {
       ...state,
       sprints: state.sprints.map((candidate) =>
-        candidate.id === sprint.id ? closed : candidate,
+        candidate.id === sprint.id ? closedWithMetrics : candidate,
       ),
       activeSprintId: state.activeSprintId === sprint.id ? null : state.activeSprintId,
       updatedAt: new Date().toISOString(),
     };
     const taskById = new Map(tasks.map((task) => [task.id, task]));
     await this.bulkUpdateSprintTargets(
-      closed.scope
-        .map((item) => ({
-          id: item.taskId,
-          sprintTarget: item.outcome === 'carried',
-        }))
+      scopeSprintTargetUpdates(closedWithMetrics.scope)
         .filter(
           (update) => Boolean(taskById.get(update.id)?.sprintTarget) !== update.sprintTarget,
         ),
@@ -952,8 +1157,9 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     sprintId: string,
     taskIds?: string[],
     timeZone = 'Europe/Zurich',
+    scopeCircleId = 'root',
   ): Promise<SprintStateEntity> {
-    const state = (await this.getSprintState()) ?? createEmptySprintState();
+    const state = (await this.getSprintState(scopeCircleId)) ?? createEmptySprintState(scopeCircleId);
     const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
     if (!sprint) throw new Error('Sprint not found');
     if (sprint.status !== 'draft') throw new Error('Only a draft sprint can be started');
@@ -961,7 +1167,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       throw new Error('Another sprint is already active');
     }
 
-    const entities = await this.listTasks();
+    const entities = (await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId));
     const tasks = buildSprintTasks(entities);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
     const scope = buildScopeSnapshot(
@@ -997,6 +1203,46 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     return next;
   }
 
+  async reopenSprint(
+    sprintId: string,
+    timeZone = 'Europe/Zurich',
+    scopeCircleId = 'root',
+  ): Promise<SprintStateEntity> {
+    const state = (await this.getSprintState(scopeCircleId)) ?? createEmptySprintState(scopeCircleId);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    // Idempotent: an already-active sprint is already reopened.
+    if (sprint.status === 'active') return state;
+    const blocked = reopenBlockedReason(state, sprint);
+    if (blocked) throw new Error(blocked);
+
+    const entities = (await this.listTasks()).filter((task) => taskMatchesSprintScope(task.scopeCircleId, scopeCircleId));
+    const tasks = buildSprintTasks(entities);
+    const reopened = applyReopen(
+      sprint,
+      tasks,
+      previousClosedTargetPoints(state, sprint),
+      new Date().toISOString(),
+      timeZone,
+    );
+    const next: SprintStateEntity = {
+      ...state,
+      sprints: state.sprints.map((candidate) =>
+        candidate.id === sprint.id ? reopened : candidate,
+      ),
+      activeSprintId: reopened.id,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const scopeTaskIds = new Set(reopened.scope.map((item) => item.taskId));
+    const updates = entities
+      .filter((entity) => scopeTaskIds.has(entity.id) && !entity.sprintTarget)
+      .map((entity) => ({ id: entity.id, sprintTarget: true }));
+    if (updates.length > 0) await this.bulkUpdateSprintTargets(updates);
+    await this.updateSprintState(next);
+    return next;
+  }
+
   private readWellbeingStore(): Record<string, Record<string, { answers: number[]; submittedAt: string }>> {
     if (typeof window === 'undefined') return {};
     try {
@@ -1024,6 +1270,148 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       localStorage.setItem(SPRINT_WELLBEING_STORAGE_KEY, JSON.stringify(store));
     }
     return this.getSprintWellbeing(sprintId, userId);
+  }
+
+  private readRetroContributionStore(): Record<
+    string,
+    Record<string, { fields: SprintRetroContributionFields; updatedAt: string }>
+  > {
+    if (typeof window === 'undefined') return {};
+    try {
+      const raw = localStorage.getItem(SPRINT_RETRO_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Drop one user's attributed retro entries from every (scope, sprint) bucket.
+   * Mirrors the server's per-user DELETE: a removed or migrated account must not
+   * keep appearing as an unknown-author note in closed-sprint reports.
+   */
+  private removeRetroContributionsForUser(userId: string): void {
+    if (typeof window === 'undefined') return;
+    const store = this.readRetroContributionStore();
+    let changed = false;
+    for (const [storeKey, byUser] of Object.entries(store)) {
+      if (!Object.prototype.hasOwnProperty.call(byUser, userId)) continue;
+      delete byUser[userId];
+      changed = true;
+      if (Object.keys(byUser).length === 0) delete store[storeKey];
+    }
+    if (changed) {
+      localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
+    }
+  }
+
+  async getSprintRetro(
+    sprintId: string,
+    userId: string,
+    scopeCircleId?: string,
+  ): Promise<SprintRetroStatus> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    // Mirror the server's (scope, sprint, user) key: sprint ids are only unique
+    // per scope, so the store is namespaced by both to avoid colliding across
+    // circles that share an id (e.g. restored/imported state).
+    const store = this.readRetroContributionStore()[retroStoreKey(scope, sprintId)] ?? {};
+    const contributionsByUser = Object.entries(store);
+    const records = contributionsByUser.map(([recordUserId, record]) => ({
+      userId: recordUserId,
+      fields: record.fields,
+      updatedAt: record.updatedAt,
+    }));
+    // Resolve the caller directly; the full localStorage user scan is only
+    // needed to attribute *other* contributors, which stay hidden until close.
+    const authors = new Map<string, SprintRetroAuthor | null>();
+    if (userId && store[userId]) {
+      authors.set(userId, await this.getUserSettings(userId));
+    }
+    if (isRetroRevealed(sprint.status) && contributionsByUser.some(([recordUserId]) => recordUserId !== userId)) {
+      for (const user of await this.listUsers()) authors.set(user.userId, user);
+    }
+    // The reveal rule lives in the shared builder so this adapter cannot drift
+    // from the HTTP route and leak pre-close notes.
+    return buildSprintRetroStatus({
+      sprintId,
+      status: sprint.status,
+      viewerId: userId,
+      records,
+      authors,
+    });
+  }
+
+  async submitSprintRetro(
+    sprintId: string,
+    userId: string,
+    fields: SprintRetroContributionFields,
+    scopeCircleId?: string,
+  ): Promise<SprintRetroStatus> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
+    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    if (!userId) throw new Error('userId is required');
+    if (typeof window === 'undefined') return this.getSprintRetro(sprintId, userId, scope);
+    const store = this.readRetroContributionStore();
+    const storeKey = retroStoreKey(scope, sprintId);
+    const bySprint = store[storeKey] ?? {};
+    bySprint[userId] = {
+      fields: normalizeRetroContribution(fields as Record<string, unknown>),
+      updatedAt: new Date().toISOString(),
+    };
+    store[storeKey] = bySprint;
+    localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
+    return this.getSprintRetro(sprintId, userId, scope);
+  }
+
+  async getAllSprintRetroContributions(
+    scopeCircleId?: string,
+  ): Promise<SprintRetroContributionExport[]> {
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const store = this.readRetroContributionStore();
+    const prefix = `${scope}::`;
+    const records: SprintRetroContributionExport[] = [];
+    for (const [storeKey, byUser] of Object.entries(store)) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const sprintId = storeKey.slice(prefix.length);
+      for (const [userId, entry] of Object.entries(byUser)) {
+        records.push({
+          sprintId,
+          userId,
+          fields: normalizeRetroContribution(entry.fields),
+          updatedAt: entry.updatedAt,
+        });
+      }
+    }
+    return records;
+  }
+
+  async importSprintRetroContributions(
+    records: SprintRetroContributionExport[],
+    scopeCircleId?: string,
+  ): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const scope = scopeCircleId ?? getActiveScopeId();
+    const store = this.readRetroContributionStore();
+    const prefix = `${scope}::`;
+    // Restore replaces the scope's stored contributions so rows absent from the
+    // backup do not linger (e.g. a note deleted in the source workspace).
+    for (const key of Object.keys(store)) {
+      if (key.startsWith(prefix)) delete store[key];
+    }
+    for (const record of records) {
+      const storeKey = retroStoreKey(scope, record.sprintId);
+      const bySprint = store[storeKey] ?? (store[storeKey] = {});
+      bySprint[record.userId] = {
+        fields: normalizeRetroContribution(record.fields),
+        updatedAt: record.updatedAt,
+      };
+    }
+    localStorage.setItem(SPRINT_RETRO_STORAGE_KEY, JSON.stringify(store));
   }
 
   // Reminders
@@ -1180,6 +1568,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       localStorage.removeItem(SALARY_BOARD_STORAGE_KEY);
       localStorage.removeItem(SPRINT_STATE_STORAGE_KEY);
       localStorage.removeItem(SPRINT_WELLBEING_STORAGE_KEY);
+      localStorage.removeItem(SPRINT_RETRO_STORAGE_KEY);
       localStorage.removeItem(REMINDERS_STORAGE_KEY);
       localStorage.removeItem(CIRCLES_STORAGE_KEY);
       localStorage.removeItem(FRAMEWORKS_STORAGE_KEY);
@@ -1190,13 +1579,28 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       localStorage.removeItem(VOTE_RANKING_SUBMISSIONS_STORAGE_KEY);
       localStorage.removeItem(VOTE_LOOPS_STORAGE_KEY);
       localStorage.removeItem(VOTE_MODERATORS_STORAGE_KEY);
+      localStorage.removeItem(ACCESS_ROLES_STORAGE_KEY);
+      localStorage.removeItem(ACCESS_GRANTS_STORAGE_KEY);
       sessionStorage.removeItem(FILTERS_STORAGE_KEY);
 
-      // Clear dynamic keys (users and QoL surveys)
+      // Clear dynamic keys (users, QoL surveys) and the per-scope board/sprint
+      // keys. Scoped state is stored as `${KEY}_${scopeCircleId}`, so removing
+      // only the base key above would leave every scope's data behind.
+      const scopedPrefixes = [
+        `${FERTILIZATION_BOARD_STORAGE_KEY}_`,
+        `${DREAM_BOARD_STORAGE_KEY}_`,
+        `${SALARY_BOARD_STORAGE_KEY}_`,
+        `${SPRINT_STATE_STORAGE_KEY}_`,
+      ];
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key && (key.startsWith(`${USER_SETTINGS_STORAGE_KEY}_`) || key.startsWith(`${QOL_SURVEY_STORAGE_KEY}_`))) {
+        if (
+          key &&
+          (key.startsWith(`${USER_SETTINGS_STORAGE_KEY}_`) ||
+            key.startsWith(`${QOL_SURVEY_STORAGE_KEY}_`) ||
+            scopedPrefixes.some((prefix) => key.startsWith(prefix)))
+        ) {
           keysToRemove.push(key);
         }
       }
@@ -1207,6 +1611,91 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       console.error('Error clearing all data from localStorage:', error);
       throw error;
     }
+  }
+
+  // Access control
+  async listAccessRoles(): Promise<AccessRoleEntity[]> {
+    if (typeof window === 'undefined') {
+      return createDefaultAccessRoles();
+    }
+
+    try {
+      const stored = localStorage.getItem(ACCESS_ROLES_STORAGE_KEY);
+      if (!stored) {
+        const seeded = createDefaultAccessRoles();
+        localStorage.setItem(ACCESS_ROLES_STORAGE_KEY, JSON.stringify(seeded));
+        return seeded;
+      }
+      const parsed = JSON.parse(stored) as AccessRoleEntity[];
+      const merged = mergeDefaultAccessRoles(parsed);
+      if (merged.some((role) => !parsed.some((existing) => existing.id === role.id && existing.updatedAt === role.updatedAt))) {
+        localStorage.setItem(ACCESS_ROLES_STORAGE_KEY, JSON.stringify(merged));
+      }
+      return merged;
+    } catch (error) {
+      console.error('Error reading access roles from localStorage:', error);
+      return createDefaultAccessRoles();
+    }
+  }
+
+  async upsertAccessRole(role: AccessRoleEntity): Promise<AccessRoleEntity> {
+    if (typeof window === 'undefined') {
+      return role;
+    }
+    const roles = await this.listAccessRoles();
+    const index = roles.findIndex((entry) => entry.id === role.id);
+    const now = new Date().toISOString();
+    const next: AccessRoleEntity = {
+      ...role,
+      createdAt: role.createdAt || now,
+      updatedAt: now,
+    };
+    if (index === -1) roles.push(next);
+    else roles[index] = next;
+    localStorage.setItem(ACCESS_ROLES_STORAGE_KEY, JSON.stringify(roles));
+    return next;
+  }
+
+  async deleteAccessRole(roleId: string): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const roles = await this.listAccessRoles();
+    localStorage.setItem(ACCESS_ROLES_STORAGE_KEY, JSON.stringify(roles.filter((role) => role.id !== roleId)));
+    const grants = await this.listAccessGrants();
+    localStorage.setItem(ACCESS_GRANTS_STORAGE_KEY, JSON.stringify(grants.filter((grant) => grant.roleId !== roleId)));
+  }
+
+  async listAccessGrants(userId?: string): Promise<AccessGrantEntity[]> {
+    if (typeof window === 'undefined') return [];
+    try {
+      const stored = localStorage.getItem(ACCESS_GRANTS_STORAGE_KEY);
+      const grants: AccessGrantEntity[] = stored ? JSON.parse(stored) : [];
+      return userId ? grants.filter((grant) => grant.userId === userId) : grants;
+    } catch (error) {
+      console.error('Error reading access grants from localStorage:', error);
+      return [];
+    }
+  }
+
+  async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
+    if (typeof window === 'undefined') return grant;
+    const grants = await this.listAccessGrants();
+    const index = grants.findIndex((entry) => entry.id === grant.id);
+    const now = new Date().toISOString();
+    const next: AccessGrantEntity = {
+      ...grant,
+      createdAt: grant.createdAt || now,
+      updatedAt: now,
+    };
+    if (index === -1) grants.push(next);
+    else grants[index] = next;
+    localStorage.setItem(ACCESS_GRANTS_STORAGE_KEY, JSON.stringify(grants));
+    return next;
+  }
+
+  async deleteAccessGrant(grantId: string): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const grants = await this.listAccessGrants();
+    localStorage.setItem(ACCESS_GRANTS_STORAGE_KEY, JSON.stringify(grants.filter((grant) => grant.id !== grantId)));
   }
 
   // Circles
@@ -1251,7 +1740,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
   }
 
   // Frameworks
-  async listFrameworks(frameworkType?: FrameworkType): Promise<FrameworkEntity[]> {
+  async listFrameworks(frameworkType?: FrameworkType, scopeCircleId?: string): Promise<FrameworkEntity[]> {
     if (typeof window === 'undefined') {
       return [];
     }
@@ -1259,10 +1748,15 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     try {
       const stored = localStorage.getItem(FRAMEWORKS_STORAGE_KEY);
       const all: FrameworkEntity[] = stored ? JSON.parse(stored) : [];
-      if (frameworkType) {
-        return all.filter(f => f.frameworkType === frameworkType);
-      }
-      return all;
+      return all.filter((framework) => {
+        if (frameworkType && framework.frameworkType !== frameworkType) return false;
+        // Normalize the legacy 'root'/null sentinel on both sides, matching the
+        // server's `?scope=` handling and this adapter's board/snapshot reads.
+        // A raw id comparison dropped legacy 'root' rows once the workspace had
+        // a real root circle id.
+        if (scopeCircleId && normalizeActiveScopeId(framework.scopeCircleId) !== normalizeActiveScopeId(scopeCircleId)) return false;
+        return true;
+      });
     } catch (error) {
       console.error('Error reading frameworks from localStorage:', error);
       return [];

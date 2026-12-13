@@ -198,6 +198,10 @@ export class P3foClient {
     return this.post('/api/sprint-state/start', { sprintId, taskIds });
   }
 
+  reopenSprint(sprintId: string) {
+    return this.post('/api/sprint-state/reopen', { sprintId });
+  }
+
   // ---- Circles ----
   listCircles() {
     return this.get('/api/circles');

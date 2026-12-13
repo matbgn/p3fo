@@ -38,6 +38,8 @@ const POLICIES: { value: SprintAutoClosePolicy; label: string; description: stri
   { value: 'backlog-all', label: 'Backlog everything', description: 'Every open goal goes back to the backlog.' },
 ];
 
+const policyLabelKey = (policy: SprintAutoClosePolicy) => `sprint.autoClose.policyLabel.${policy}` as const;
+
 export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: AutoClosePanelProps) {
   const { t } = useTranslation();
   const persistence = usePersistence();
@@ -68,7 +70,7 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
   };
 
   return (
-    <div className="rounded-lg border bg-card p-4">
+    <div className="min-w-0 rounded-lg bg-muted/40 p-4">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold">{t('sprint.autoClose.title', 'Auto-close')}</h3>
@@ -88,6 +90,7 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
           )}
         </div>
         <span
+          role="status"
           className={`rounded-full px-2 py-0.5 text-xs font-medium ${
             armed ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'
           }`}
@@ -96,7 +99,7 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
         </span>
       </div>
 
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="mt-3 grid max-w-xl gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]">
         <label className="text-sm">
           <span className="mb-1 block text-xs font-medium text-muted-foreground">
             {t('sprint.autoClose.grace', 'Grace period (hours)')}
@@ -127,7 +130,7 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
           >
             {POLICIES.map((candidate) => (
               <option key={candidate.value} value={candidate.value}>
-                {candidate.label}
+                {t(policyLabelKey(candidate.value), candidate.label)}
               </option>
             ))}
           </select>
@@ -156,7 +159,7 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
         </label>
       </div>
 
-      <div className="mt-3 rounded-md border bg-muted/30 p-3 text-xs">
+      <div className="mt-3 rounded-md bg-background/60 p-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium">
             {t('sprint.autoClose.preview', 'Preview')}
@@ -173,11 +176,11 @@ export function AutoClosePanel({ sprint, tasks, timezone, onArm, onDisarm }: Aut
 
       <div className="mt-3 flex justify-end gap-2">
         {armed && (
-          <Button variant="outline" size="sm" onClick={onDisarm} disabled={busy}>
+          <Button type="button" variant="outline" size="sm" onClick={onDisarm} disabled={busy}>
             {t('sprint.autoClose.disarm', 'Disarm')}
           </Button>
         )}
-        <Button size="sm" onClick={arm} disabled={busy || sprint.status === 'closed'}>
+        <Button type="button" size="sm" onClick={arm} disabled={busy || sprint.status === 'closed'}>
           {armed
             ? t('sprint.autoClose.update', 'Update auto-close')
             : t('sprint.autoClose.arm', 'Arm auto-close')}

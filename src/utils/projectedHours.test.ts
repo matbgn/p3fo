@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { calculateProjection, getProjectedHoursForActualMonth, getHistoricalHourlyBalances, getVacationsBalances } from './projectedHours';
+import type { ForecastSettings } from './projectedHours';
 import { getWorkingDays } from './workingdays';
 import type { CombinedSettings } from '@/context/SettingsContext';
 import type { Task } from '@/hooks/useTasks';
@@ -692,5 +693,70 @@ describe('Vacation projection edge cases', () => {
         // With vacation, total projected hours should include vacation hours
         // (they count as time fulfilling the obligation)
         expect(result40.totalTimeExpandedInHours).toBeGreaterThan(result0.totalTimeExpandedInHours - 40);
+    });
+});
+describe('getHistoricalHourlyBalances - hostile balance keys', () => {
+    beforeEach(() => {
+        vi.setSystemTime(new Date(2026, 3, 8)); // April 8, 2026
+    });
+
+    afterAll(() => {
+        vi.useRealTimers();
+    });
+
+    it('ignores an implausible far-future month key instead of looping millions of months', () => {
+        // `monthlyBalances` is client-writable through the settings API. A key
+        // like "999999-12" previously stretched the month loop to ~12 million
+        // iterations on the metrics endpoint (server-wide denial of service).
+        const monthlyBalances = {
+            '999999-12': { workload: 100, hourlyBalance: 0, hoursDone: 0 },
+        };
+
+        const startedAt = Date.now();
+        const data = getHistoricalHourlyBalances([], mockSettings, 0, monthlyBalances, 100);
+
+        expect(Date.now() - startedAt).toBeLessThan(2000);
+        expect(data.length).toBeLessThan(100);
+        expect(data.some((entry) => entry.descId === '999999-12')).toBe(false);
+    });
+
+    it('still includes plausible history close to the current month', () => {
+        const monthlyBalances = {
+            '2025-12': { workload: 100, hourlyBalance: 0, hoursDone: 70 },
+        };
+
+        const data = getHistoricalHourlyBalances([], mockSettings, 0, monthlyBalances, 100);
+        expect(data.find((entry) => entry.descId === '2025-12')).toBeDefined();
+    });
+});
+
+describe('calculateHoursDoneFromTasks - timezone month bucketing', () => {
+    beforeEach(() => {
+        vi.setSystemTime(new Date(2026, 5, 8)); // June 8, 2026
+    });
+
+    afterAll(() => {
+        vi.useRealTimers();
+    });
+
+    it('counts a task started at local midnight on the 1st in that month, not the previous one', () => {
+        // 2026-03-31T10:00:00Z is exactly 2026-04-01T00:00:00 in Pacific/Kiritimati
+        // (UTC+14). In either a UTC or Europe/Zurich process zone the old local
+        // `new Date` boundaries would place it in March; the user's calendar
+        // (UTC+14) attributes it to April.
+        const aprilLocalMidnight = Date.UTC(2026, 2, 31, 10, 0, 0);
+        const tasks: Task[] = [
+            makeTaskWithTimer(aprilLocalMidnight, aprilLocalMidnight + 60 * 60 * 1000),
+        ];
+        const monthlyBalances = {
+            '2026-04': { workload: 100, hourlyBalance: 0, hoursDone: 0 },
+        };
+        const tzSettings: ForecastSettings = { ...mockSettings, timeZone: 'Pacific/Kiritimati' };
+
+        const data = getHistoricalHourlyBalances(tasks, tzSettings, 0, monthlyBalances, 100);
+        const april = data.find((entry) => entry.descId === '2026-04');
+
+        expect(april).toBeDefined();
+        expect(april!.hoursDone).toBe(1);
     });
 });

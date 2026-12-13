@@ -1,7 +1,7 @@
 import * as React from "react";
 import { VoteLoop } from "@/lib/persistence-types";
 import { getPersistenceAdapter } from "@/lib/persistence-factory";
-import { yVoteLoops, initializeCollaboration, isCollaborationEnabled, doc } from "@/lib/collaboration";
+import { yVoteLoops, initializeCollaboration, isCollaborationEnabled, votesYDoc } from "@/lib/collaboration";
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { eventBus } from "@/lib/events";
 
@@ -25,7 +25,7 @@ const syncLoopsToYjs = (_voteId: string, loops: VoteLoop[]) => {
   if (!isCollaborationEnabled()) return;
   // Upsert only: a stale fetch must not delete a round another client just
   // opened. Reset clears loops explicitly.
-  doc.transact(() => {
+  votesYDoc.transact(() => {
     loops.forEach(l => yVoteLoops.set(l.id, l));
   });
 };
@@ -75,6 +75,9 @@ export const useVoteLoops = (voteId: string, enabled = true) => {
 
     const yjsHandler = () => {
       if (!mounted) return;
+      // Collaboration may become enabled only after the access model loads; the
+      // observer is attached immediately so it still receives later updates.
+      if (!isCollaborationEnabled()) return;
       const allLoops = (Array.from(yVoteLoops.values()) as unknown[])
         .map(v => parseYjsLoopValue(v))
         .filter((v): v is VoteLoop => v !== null);
@@ -82,8 +85,9 @@ export const useVoteLoops = (voteId: string, enabled = true) => {
       setLoops(voteLoops);
     };
 
+    yVoteLoops.observe(yjsHandler);
+
     if (isCollaborationEnabled()) {
-      yVoteLoops.observe(yjsHandler);
       // Safety net only; the live path is the Yjs observer above.
       const interval = setInterval(() => {
         if (!mounted) return;
@@ -106,6 +110,7 @@ export const useVoteLoops = (voteId: string, enabled = true) => {
       mounted = false;
       clearInterval(interval);
       eventBus.unsubscribe("voteLoopsChanged", eventHandler);
+      yVoteLoops.unobserve(yjsHandler);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voteId, enabled]);

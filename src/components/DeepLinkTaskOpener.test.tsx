@@ -33,9 +33,9 @@ vi.mock('@/hooks/useAllTasks', () => ({
 
 vi.mock('@/hooks/useTasks', () => ({
   useTasks: () => ({
-    tasks: mockState.writableTasks,
     materializeRecurringOccurrence: mockState.materialize,
   }),
+  getAllTasksSnapshot: () => mockState.writableTasks,
 }));
 
 const SERIES: Task = {

@@ -5,6 +5,10 @@ import { getRandomUsername } from '@/lib/username-generator';
 import { getPersistenceAdapter } from '@/lib/persistence-factory';
 import { UserSettingsEntity } from '@/lib/persistence-types';
 import { eventBus } from '@/lib/events';
+import { PERSISTENCE_CONFIG } from '@/lib/persistence-config';
+import { isPkceEnabled, resolvePkceUserId } from '@/lib/auth/pkce';
+import { probeAuthSession } from '@/lib/auth/login-redirect';
+import { isPublicVoteRoute } from '@/lib/public-vote-route';
 
 import { UserContext, UserContextType } from './UserContextDefinition';
 
@@ -73,10 +77,41 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     localStorage.setItem('p3fo_user_id', currentUserId);
                 }
 
+                const adapter = await getPersistenceAdapter();
+                const publicVoteRoute = isPublicVoteRoute();
+
+                if (publicVoteRoute) {
+                    // Public vote/moderation pages are anonymous. Never touch the
+                    // authenticated user-settings endpoints here: in OIDC mode the
+                    // adapter would 401 and hard-redirect the visitor to /auth/login,
+                    // breaking capability links.
+                    setUserId(currentUserId);
+                    setLoading(false);
+                    return;
+                }
+
+                if (adapter.mode === 'browser' && isPkceEnabled()) {
+                    const pkceUserId = await resolvePkceUserId();
+                    if (!pkceUserId) {
+                        setLoading(false);
+                        return;
+                    }
+                    currentUserId = pkceUserId;
+                } else if (adapter.mode === 'http') {
+                    // Shared bootstrap with HttpApiPersistence.ensureAuth: the
+                    // same probe applies the OIDC redirect, public-route guard
+                    // and returns the canonical user id.
+                    const probe = await probeAuthSession(PERSISTENCE_CONFIG.API_URL, currentUserId);
+                    if (probe.redirectedToLogin) {
+                        setLoading(false);
+                        return;
+                    }
+                    if (probe.ok && probe.userId) currentUserId = probe.userId;
+                }
+
                 setUserId(currentUserId);
 
                 // Load user settings from persistence
-                const adapter = await getPersistenceAdapter();
                 let settings = await adapter.getUserSettings(currentUserId);
 
                 // If no settings exist, create default settings with random username
@@ -174,9 +209,9 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             eventBus.publish('userSettingsChanged');
 
             // Sync to Yjs
-            import('@/lib/collaboration').then(({ yUserSettings, isCollaborationEnabled, doc }) => {
+            import('@/lib/collaboration').then(({ yUserSettings, isCollaborationEnabled, transactResource }) => {
                 if (isCollaborationEnabled()) {
-                    doc.transact(() => {
+                    transactResource('userSettings', () => {
                         yUserSettings.set(userId, updated);
                     });
                 }
