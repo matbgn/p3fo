@@ -1911,7 +1911,8 @@
     "reset": "Reset",
     "dragCard": "Drag to move or group",
     "dragGroup": "Drag to move or merge",
-    "difficultyLabel": "Difficulty: {{level}}"
+    "difficultyLabel": "Difficulty: {{level}}",
+    "columnLocked": "Column is locked"
   },
   "storyboard": {
     "difficultyTitle": "Difficulty: {{level}}"

@@ -1911,7 +1911,8 @@
     "reset": "Zurücksetzen",
     "dragCard": "Zum Verschieben oder Gruppieren ziehen",
     "dragGroup": "Zum Verschieben oder Zusammenführen ziehen",
-    "difficultyLabel": "Schwierigkeit: {{level}}"
+    "difficultyLabel": "Schwierigkeit: {{level}}",
+    "columnLocked": "Spalte ist gesperrt"
   },
   "storyboard": {
     "difficultyTitle": "Schwierigkeit: {{level}}"

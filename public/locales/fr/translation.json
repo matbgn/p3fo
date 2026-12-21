@@ -1911,7 +1911,8 @@
     "reset": "Réinitialiser",
     "dragCard": "Glisser pour déplacer ou grouper",
     "dragGroup": "Glisser pour déplacer ou fusionner",
-    "difficultyLabel": "Difficulté : {{level}}"
+    "difficultyLabel": "Difficulté : {{level}}",
+    "columnLocked": "La colonne est verrouillée"
   },
   "storyboard": {
     "difficultyTitle": "Difficulté : {{level}}"

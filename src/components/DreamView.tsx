@@ -348,6 +348,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     return TIMEFRAME_TO_COLUMN[card.timeFrame] ?? card.columnId;
   }, [boardState?.isTimelineExpanded, groupByCardId]);
 
+  const isColumnLocked = useCallback((columnId: string): boolean => {
+    if (boardState?.isTimelineExpanded) return false;
+    return !!boardState?.columns.find(c => c.id === columnId)?.isLocked;
+  }, [boardState]);
+
   // Reset votes for a specific column only
   const resetColumnVotes = async (columnId: string) => {
     if (!boardState || !isModerator) return;
@@ -840,6 +845,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   const addCard = useCallback(async (content: string, anonymous: boolean) => {
     if (!boardState) return;
+    if (activeColumnId && isColumnLocked(activeColumnId)) return;
 
     let targetTimeFrame: TimeFrame = '3mo';
     // Default to 'dreams' if collapsed and no specific logic, OR activeColumnId if collapsed
@@ -885,10 +891,12 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const newState = { ...boardState, cards: [...boardState.cards, newCard] };
     await saveBoard(newState);
     // setActiveColumnId(null); // Keep open for bulk insert
-  }, [boardState, currentUserId, activeColumnId, saveBoard]);
+  }, [boardState, currentUserId, activeColumnId, isColumnLocked, saveBoard]);
 
   const deleteCard = useCallback(async (cardId: string) => {
     if (!boardState) return;
+    const targetCard = boardState.cards.find(c => c.id === cardId);
+    if (targetCard && isColumnLocked(effectiveColumnForCard(targetCard))) return;
     const confirmed = await confirmDialog({
       title: t('board.confirmDeleteCardTitle'),
       description: t('board.confirmDeleteCardDescription'),
@@ -914,28 +922,36 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     };
     setSelectedCardIds(prev => prev.filter(id => id !== cardId));
     await saveBoard(newState);
-  }, [boardState, saveBoard, t]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard, t]);
 
   const updateCardContent = useCallback(async (cardId: string, content: string) => {
     if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, content } : c) };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const updateCardTimeFrame = useCallback(async (cardId: string, timeFrame: TimeFrame) => {
     if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, timeFrame } : c) };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const updateCardAuthor = useCallback(async (cardId: string, authorId: string | null) => {
     if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c) };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const togglePinCard = useCallback(async (cardId: string) => {
     if (!boardState || !isModerator) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = {
       ...boardState,
       cards: boardState.cards.map(c => {
@@ -945,7 +961,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       }),
     };
     await saveBoard(newState);
-  }, [boardState, saveBoard, isModerator]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard, isModerator]);
 
   // ---- Grouping ----
   // Group placement lives on the group (`group.columnId`), resolved by
@@ -996,6 +1012,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
     if (!boardState || !isModerator) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newCards = boardState.cards.map(c =>
       c.id === cardId ? { ...c, offlineVotes: newValue } : c
     );
@@ -1025,11 +1043,6 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   }, [boardState, currentUserId, saveBoard]);
 
   // Drag & Drop
-  const isColumnLocked = useCallback((columnId: string): boolean => {
-    if (boardState?.isTimelineExpanded) return false;
-    return !!boardState?.columns.find(c => c.id === columnId)?.isLocked;
-  }, [boardState]);
-
   const draggedCardIdsFor = (e: React.DragEvent, cardId: string): string[] => {
     try {
       const raw = e.dataTransfer.getData('cardIds');
@@ -1203,6 +1216,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const card1 = boardState.cards.find(c => c.id === sourceId);
     const card2 = boardState.cards.find(c => c.id === targetId);
     if (!card1 || !card2) return;
+    if (isColumnLocked(effectiveColumnForCard(card1)) || isColumnLocked(effectiveColumnForCard(card2))) return;
 
     const card1Links = card1.linkedCardIds || [];
     const card2Links = card2.linkedCardIds || [];
@@ -1231,6 +1245,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   // Promotion Helpers
   const openPromoteDialog = (card: DreamCard) => {
+    if (isColumnLocked(effectiveColumnForCard(card))) return;
     setCardToPromote(card);
     setPromoteDialogOpen(true);
   };
@@ -1795,6 +1810,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                   onDragEnterCard={() => setDragOverKey(`card-${card.id}`)}
                   onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
                   isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
+                  isLocked={displayColumn.isLocked}
                   columnMaxScore={colMaxScore}
                   mjLabels={column.mjLabels}
                 />

@@ -533,6 +533,10 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await persistence.updateFertilizationBoardState(newState, scopeId);
     }, [persistence, syncBoardToYjs, scopeId]);
 
+    const isColumnLocked = useCallback((columnId: string): boolean =>
+        !!boardState?.columns.find(c => c.id === columnId)?.isLocked,
+        [boardState]);
+
     const startSession = async () => {
         if (!boardState) return;
         const newState = {
@@ -644,6 +648,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const addCard = async (content: string, anonymous: boolean, tag?: FactTag) => {
         if (!boardState || !content.trim() || !activeColumnId) return;
+        if (isColumnLocked(activeColumnId)) return;
         const newCard: FertilizationCard = {
             id: crypto.randomUUID(),
             columnId: activeColumnId,
@@ -663,6 +668,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const deleteCard = async (cardId: string) => {
         if (!boardState) return;
+        const target = boardState.cards.find(c => c.id === cardId);
+        if (target && isColumnLocked(target.columnId)) return;
         const confirmed = await confirmDialog({
             title: t('board.confirmDeleteCardTitle'),
             description: t('board.confirmDeleteCardDescription'),
@@ -701,26 +708,31 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await saveBoard({ ...boardState, columns: newColumns });
     };
 
+    const isCardLocked = (cardId: string): boolean => {
+        const card = boardState?.cards.find(c => c.id === cardId);
+        return !!card && isColumnLocked(card.columnId);
+    };
+
     const updateCardContent = async (cardId: string, content: string) => {
-        if (!boardState) return;
+        if (!boardState || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, content } : c);
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const updateCardAuthor = async (cardId: string, authorId: string | null) => {
-        if (!boardState) return;
+        if (!boardState || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c);
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const updateCardFactTag = async (cardId: string, factTag: FactTag) => {
-        if (!boardState) return;
+        if (!boardState || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, factTag } : c);
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const togglePinCard = async (cardId: string) => {
-        if (!boardState || !isModerator) return;
+        if (!boardState || !isModerator || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => {
             if (c.id !== cardId) return c;
             const isPinned = c.pinnedAt != null;
@@ -799,6 +811,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         const card1 = boardState.cards.find(c => c.id === cardId1);
         const card2 = boardState.cards.find(c => c.id === cardId2);
         if (!card1 || !card2) return;
+        if (isColumnLocked(card1.columnId) || isColumnLocked(card2.columnId)) return;
 
         const card1Links = card1.linkedCardIds || [];
         const card2Links = card2.linkedCardIds || [];
@@ -848,6 +861,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
 
     const openPromoteDialog = (card: FertilizationCard) => {
+        if (isColumnLocked(card.columnId)) return;
         setCardToPromote(card);
         setPromoteDialogOpen(true);
     };
@@ -1014,7 +1028,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     };
 
     const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
-        if (!boardState || !isModerator) return;
+        if (!boardState || !isModerator || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c =>
             c.id === cardId ? { ...c, offlineVotes: newValue } : c
         );
@@ -1648,6 +1662,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 onDragEnterCard={() => setDragOverKey(`card-${card.id}`)}
                                 onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
                                 isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
+                                isLocked={column.isLocked}
                                 columnMaxScore={colMaxScore}
                                 mjLabels={column.mjLabels}
                                 factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}

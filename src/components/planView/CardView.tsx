@@ -107,6 +107,8 @@ export interface CardViewProps {
     onDragEnterCard?: (e: React.DragEvent) => void;
     onDragLeaveCard?: (e: React.DragEvent) => void;
     isDropTarget?: boolean;
+    /** When true the card is in a locked column and mutations are blocked. */
+    isLocked?: boolean;
 
     tags?: { label: string; color?: string; icon?: React.ReactNode; className?: string }[];
     columnMaxScore?: number;
@@ -148,6 +150,7 @@ export const CardView: React.FC<CardViewProps> = ({
     onDragEnterCard,
     onDragLeaveCard,
     isDropTarget = false,
+    isLocked = false,
     tags = [],
     columnMaxScore,
     mjLabels,
@@ -496,10 +499,10 @@ export const CardView: React.FC<CardViewProps> = ({
                     />
                 ) : (
                     <div
-                        className={`text-sm whitespace-pre-wrap flex-1 ${!isHiddenFromUser && (card.authorId === currentUserId || (isModerator && !isHiddenFromUser)) ? 'cursor-pointer' : ''}`}
+                        className={`text-sm whitespace-pre-wrap flex-1 ${!isLocked && !isHiddenFromUser && (card.authorId === currentUserId || (isModerator && !isHiddenFromUser)) ? 'cursor-pointer' : ''}`}
                         onDoubleClick={(e) => {
                             e.stopPropagation();
-                            if (!isHiddenFromUser && (card.authorId === currentUserId || isModerator)) {
+                            if (!isLocked && !isHiddenFromUser && (card.authorId === currentUserId || isModerator)) {
                                 onEditStart();
                             }
                         }}
@@ -511,7 +514,7 @@ export const CardView: React.FC<CardViewProps> = ({
                 <div className="flex flex-row gap-1 ml-2 items-center">
                     {/* Author Avatar */}
                     <DropdownMenu>
-                        <DropdownMenuTrigger className="focus:outline-none">
+                        <DropdownMenuTrigger className="focus:outline-none" disabled={isLocked} title={isLocked ? t('board.columnLocked') : undefined}>
                             {card.authorId ? (
                                 <UserAvatar
                                      username={users.find(u => u.userId === card.authorId)?.username || t('board.unknown')}
@@ -566,14 +569,15 @@ export const CardView: React.FC<CardViewProps> = ({
                             <Button
                                 variant="ghost"
                                 size="icon"
-                                className={`h-4 w-4 ${hasLinkedCards || isLinkingSource || isLinkedToLinkingCard ? 'text-blue-500' : 'text-muted-foreground'} hover:text-blue-600`}
-                                onClick={(e) => { e.stopPropagation(); onToggleLink(); }}
-                                title={isLinkingSource ? t('board.cancelLinking') : t('board.linkCards')}
+                                disabled={isLocked}
+                                className={`h-4 w-4 ${hasLinkedCards || isLinkingSource || isLinkedToLinkingCard ? 'text-blue-500' : 'text-muted-foreground'} hover:text-blue-600 disabled:opacity-40`}
+                                onClick={(e) => { e.stopPropagation(); if (!isLocked) onToggleLink(); }}
+                                title={isLocked ? t('board.columnLocked') : (isLinkingSource ? t('board.cancelLinking') : t('board.linkCards'))}
                             >
                                 {isLinkingSource ? <Unlink className="h-3 w-3" /> : <LinkIcon className="h-3 w-3" />}
                             </Button>
                             {onPromote && !card.promotedTaskId && (
-                                 <Button variant="ghost" size="icon" className="h-4 w-4 text-muted-foreground hover:text-green-600" onClick={(e) => { e.stopPropagation(); onPromote(); }} title={t('board.promoteToBacklog')}>
+                                 <Button variant="ghost" size="icon" disabled={isLocked} className="h-4 w-4 text-muted-foreground hover:text-green-600 disabled:opacity-40" onClick={(e) => { e.stopPropagation(); if (!isLocked) onPromote(); }} title={isLocked ? t('board.columnLocked') : t('board.promoteToBacklog')}>
                                     <ArrowUpRight className="h-3 w-3" />
                                 </Button>
                             )}
@@ -581,15 +585,16 @@ export const CardView: React.FC<CardViewProps> = ({
                                 <Button
                                     variant="ghost"
                                     size="icon"
-                                    className={`h-4 w-4 ${card.pinnedAt != null ? 'text-amber-500 hover:text-amber-600' : 'text-muted-foreground hover:text-amber-500'}`}
-                                    onClick={(e) => { e.stopPropagation(); onTogglePin(); }}
-                                    title={card.pinnedAt != null ? t('board.unpinCard') : t('board.pinCard')}
+                                    disabled={isLocked}
+                                    className={`h-4 w-4 disabled:opacity-40 ${card.pinnedAt != null ? 'text-amber-500 hover:text-amber-600' : 'text-muted-foreground hover:text-amber-500'}`}
+                                    onClick={(e) => { e.stopPropagation(); if (!isLocked) onTogglePin(); }}
+                                    title={isLocked ? t('board.columnLocked') : (card.pinnedAt != null ? t('board.unpinCard') : t('board.pinCard'))}
                                 >
                                     {card.pinnedAt != null ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
                                 </Button>
                             )}
                             {(card.authorId === currentUserId || isModerator) && (
-                                <Button variant="ghost" size="icon" className="h-4 w-4 text-muted-foreground hover:text-destructive" onClick={(e) => { e.stopPropagation(); onDelete(); }}>
+                                <Button variant="ghost" size="icon" disabled={isLocked} className="h-4 w-4 text-muted-foreground hover:text-destructive disabled:opacity-40" onClick={(e) => { e.stopPropagation(); if (!isLocked) onDelete(); }} title={isLocked ? t('board.columnLocked') : t('common.delete')}>
                                     <Trash2 className="h-3 w-3" />
                                 </Button>
                             )}
@@ -610,7 +615,8 @@ export const CardView: React.FC<CardViewProps> = ({
                     {factTagOptions && onUpdateFactTag && (
                         <Select
                             value={(card as FertilizationCard).factTag || ''}
-                            onValueChange={(val) => onUpdateFactTag(val)}
+                            onValueChange={(val) => { if (!isLocked) onUpdateFactTag(val); }}
+                            disabled={isLocked}
                         >
                             <SelectTrigger className="h-5 px-1.5 text-[10px] w-auto border-0 bg-transparent hover:bg-muted rounded-md gap-1"
                             >
@@ -650,7 +656,7 @@ export const CardView: React.FC<CardViewProps> = ({
                             </Button>
                         </PopoverTrigger>
                         <PopoverContent className="w-80 p-3" align="start">
-                            <div className="space-y-2">
+                            <fieldset disabled={isLocked} className="space-y-2 min-w-0">
                                 <div className="flex items-center justify-between">
                                     <h5 className="text-sm font-medium">{t('board.offlineVoters')}</h5>
                                     <Button
@@ -815,7 +821,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                         {t('board.clearAllOfflineVoters')}
                                     </Button>
                                 )}
-                            </div>
+                            </fieldset>
                         </PopoverContent>
                     </Popover>
                 </div>
