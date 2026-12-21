@@ -458,7 +458,14 @@ export interface FertilizationCard {
   id: string;
   columnId: string;
   content: string;
+  /**
+   * Internal owner of the card. Kept even when the card is displayed
+   * anonymously so the author can still edit/delete it; visibility is governed
+   * by `isAnonymous` (and legacy `authorId === null` cards stay anonymous).
+   */
   authorId: string | null;
+  /** When true, the author is hidden in the UI while `authorId` keeps ownership. */
+  isAnonymous?: boolean;
   votes: Record<string, number>;
   offlineVotes: Record<string, number>;
   isRevealed: boolean;

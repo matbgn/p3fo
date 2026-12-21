@@ -41,6 +41,7 @@ import { Label } from '@/components/ui/label';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
 
 // Board Components
@@ -881,7 +882,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       id: `card-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
       columnId: targetColumnId,
       content,
-      authorId: anonymous ? null : currentUserId,
+      authorId: currentUserId,
+      isAnonymous: anonymous || undefined,
       votes: {},
       offlineVotes: {},
       isRevealed: true,
@@ -944,7 +946,12 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     if (!boardState) return;
     const card = boardState.cards.find(c => c.id === cardId);
     if (card && isColumnLocked(effectiveColumnForCard(card))) return;
-    const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c) };
+    const newState = {
+      ...boardState,
+      cards: boardState.cards.map(c =>
+        c.id === cardId ? { ...c, authorId, isAnonymous: authorId === null ? true : false } : c
+      ),
+    };
     await saveBoard(newState);
   }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
@@ -1160,8 +1167,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
     if (filterState.columns.length > 0) cards = cards.filter(c => filterState.columns.includes(c.columnId));
     if (filterState.userId) {
-      if (filterState.userId === 'UNASSIGNED') cards = cards.filter(c => !c.authorId);
-      else cards = cards.filter(c => c.authorId === filterState.userId);
+      if (filterState.userId === 'UNASSIGNED') cards = cards.filter(c => isCardAnonymous(c));
+      else cards = cards.filter(c => cardBelongsToUser(c, filterState.userId!));
     }
     if (filterState.minLikes > 0) {
       cards = cards.filter(c => Object.values(c.votes || {}).filter(v => v > 0).length + Object.values(c.offlineVotes || {}).filter(v => v > 0).length >= filterState.minLikes);

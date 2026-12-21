@@ -58,6 +58,7 @@ import {
 import { MJ_SCALE } from './constants';
 import { shouldShowGroupHere } from '@/lib/board-groups';
 import { isCardHiddenFromViewer } from '@/lib/board-snapshots';
+import { isCardAnonymous } from '@/lib/board-cards';
 import { UserWithTrigram } from '@/context/UsersContext';
 
 export interface CardViewProps {
@@ -398,6 +399,22 @@ export const CardView: React.FC<CardViewProps> = ({
 
     const showSelectControls = !!onToggleSelect && isModerator && isDraggable && !isHiddenFromUser;
     const showGroupHere = !!onGroupHere && showSelectControls && shouldShowGroupHere(isSelected, selectedCardCount);
+    const isAnonymousCard = isCardAnonymous(card);
+    const canEditAuthor = !isHiddenFromUser && (isModerator || card.authorId === currentUserId);
+    const authorUser = card.authorId ? users.find(u => u.userId === card.authorId) : undefined;
+    const authorAvatar = isAnonymousCard ? (
+        <div className="h-5 w-5 rounded-full bg-muted flex items-center justify-center text-muted-foreground mr-1" title={t('board.anonymous')}>
+            <HatGlasses className="h-3 w-3" />
+        </div>
+    ) : (
+        <UserAvatar
+            username={authorUser?.username || t('board.unknown')}
+            logo={authorUser?.logo}
+            size="sm"
+            className="h-5 w-5 mr-1 transition-all"
+            trigram={authorUser?.trigram}
+        />
+    );
 
     return (
         <div
@@ -513,56 +530,48 @@ export const CardView: React.FC<CardViewProps> = ({
 
                 <div className="flex flex-row gap-1 ml-2 items-center">
                     {/* Author Avatar */}
-                    <DropdownMenu>
-                        <DropdownMenuTrigger className="focus:outline-none" disabled={isLocked} title={isLocked ? t('board.columnLocked') : undefined}>
-                            {card.authorId ? (
-                                <UserAvatar
-                                     username={users.find(u => u.userId === card.authorId)?.username || t('board.unknown')}
-                                    logo={users.find(u => u.userId === card.authorId)?.logo}
-                                    size="sm"
-                                    className="h-5 w-5 mr-1 hover:ring-2 hover:ring-ring transition-all"
-                                    trigram={users.find(u => u.userId === card.authorId)?.trigram}
-                                />
-                            ) : (
-                                 <div className="h-5 w-5 rounded-full bg-muted flex items-center justify-center text-muted-foreground mr-1 hover:bg-muted/80 transition-colors" title={t('board.anonymous')}>
-                                    <HatGlasses className="h-3 w-3" />
-                                </div>
-                            )}
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start">
-                            <DropdownMenuLabel>{t('board.msgAuthor')}</DropdownMenuLabel>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(null); }}>
-                                <div className="h-4 w-4 rounded-full bg-muted flex items-center justify-center mr-2">
-                                    <Minus className="h-3 w-3" />
-                                </div>
-                                {t('common.unassigned')}
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(currentUserId); }}>
-                                <UserAvatar
-                                    username={userSettings.username}
-                                    logo={userSettings.logo}
-                                    size="sm"
-                                    className="h-4 w-4 mr-2"
-                                    trigram={users.find(u => u.userId === currentUserId)?.trigram}
-                                />
-                                {t('board.myself', { name: userSettings.username })}
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            {users.filter(u => u.userId !== currentUserId && (!u.archived || u.userId === card.authorId)).map(user => (
-                                <DropdownMenuItem key={user.userId} onClick={(e) => { e.stopPropagation(); onUpdateAuthor(user.userId); }}>
+                    {canEditAuthor && !isLocked ? (
+                        <DropdownMenu>
+                            <DropdownMenuTrigger className="focus:outline-none" title={isAnonymousCard ? t('board.anonymous') : undefined}>
+                                {authorAvatar}
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="start">
+                                <DropdownMenuLabel>{t('board.msgAuthor')}</DropdownMenuLabel>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(null); }}>
+                                    <div className="h-4 w-4 rounded-full bg-muted flex items-center justify-center mr-2">
+                                        <Minus className="h-3 w-3" />
+                                    </div>
+                                    {t('common.unassigned')}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(currentUserId); }}>
                                     <UserAvatar
-                                        username={user.username}
-                                        logo={user.logo}
+                                        username={userSettings.username}
+                                        logo={userSettings.logo}
                                         size="sm"
                                         className="h-4 w-4 mr-2"
-                                        trigram={(user as UserWithTrigram).trigram}
+                                        trigram={users.find(u => u.userId === currentUserId)?.trigram}
                                     />
-                                    {user.username}
+                                    {t('board.myself', { name: userSettings.username })}
                                 </DropdownMenuItem>
-                            ))}
-                        </DropdownMenuContent>
-                    </DropdownMenu>
+                                <DropdownMenuSeparator />
+                                {users.filter(u => u.userId !== currentUserId && (!u.archived || u.userId === card.authorId)).map(user => (
+                                    <DropdownMenuItem key={user.userId} onClick={(e) => { e.stopPropagation(); onUpdateAuthor(user.userId); }}>
+                                        <UserAvatar
+                                            username={user.username}
+                                            logo={user.logo}
+                                            size="sm"
+                                            className="h-4 w-4 mr-2"
+                                            trigram={(user as UserWithTrigram).trigram}
+                                        />
+                                        {user.username}
+                                    </DropdownMenuItem>
+                                ))}
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                    ) : (
+                        authorAvatar
+                    )}
 
                     {!isHiddenFromUser && (
                         <>

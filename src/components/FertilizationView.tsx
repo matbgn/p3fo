@@ -38,6 +38,7 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
 
 // Board Components
@@ -279,9 +280,9 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         // Apply user filter
         if (filterState.userId !== null) {
             if (filterState.userId === 'UNASSIGNED') {
-                cards = cards.filter(card => card.authorId === null || card.authorId === '');
+                cards = cards.filter(card => isCardAnonymous(card));
             } else {
-                cards = cards.filter(card => card.authorId === filterState.userId);
+                cards = cards.filter(card => cardBelongsToUser(card, filterState.userId!));
             }
         }
 
@@ -653,7 +654,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             id: crypto.randomUUID(),
             columnId: activeColumnId,
             content: content,
-            authorId: anonymous ? null : currentUserId,
+            authorId: currentUserId,
+            isAnonymous: anonymous || undefined,
             votes: {},
             offlineVotes: {},
             isRevealed: !boardState.hiddenEdition,
@@ -721,7 +723,9 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const updateCardAuthor = async (cardId: string, authorId: string | null) => {
         if (!boardState || isCardLocked(cardId)) return;
-        const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c);
+        const newCards = boardState.cards.map(c =>
+            c.id === cardId ? { ...c, authorId, isAnonymous: authorId === null ? true : false } : c
+        );
         await saveBoard({ ...boardState, cards: newCards });
     };
 
