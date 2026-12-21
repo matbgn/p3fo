@@ -8650,6 +8650,17 @@ let httpServer: ReturnType<typeof app.listen> | null = null;
 let wsServer: WebSocketServer | null = null;
 let shuttingDown = false;
 
+// Slow-consumer guard for collaboration WebSockets. A client whose outbound
+// queue grows beyond this threshold is terminated instead of letting y-websocket
+// buffer updates indefinitely in memory (the Node analogue of evicting a
+// backpressured client). Set to 0 to disable.
+const WS_SLOW_CLIENT_BUFFER_BYTES = Math.max(
+  0,
+  Number.parseInt(process.env.P3FO_WS_MAX_BUFFERED_BYTES || '8388608', 10) || 0,
+);
+const WS_BACKPRESSURE_CHECK_MS = 5000;
+const WS_OPEN = 1;
+
 /**
  * Stop accepting new HTTP connections and drain in-flight requests, but never
  * wait longer than `SHUTDOWN_TIMEOUT_MS`. Idle keep-alive sockets are closed
@@ -9036,6 +9047,19 @@ async function startServer() {
       }
 
       setupWSConnection(ws, req, { docName });
+
+      if (WS_SLOW_CLIENT_BUFFER_BYTES > 0) {
+        const backpressureTimer = setInterval(() => {
+          if (ws.readyState === WS_OPEN && ws.bufferedAmount > WS_SLOW_CLIENT_BUFFER_BYTES) {
+            console.warn(
+              `Terminating slow WebSocket client on ${docName}: ${ws.bufferedAmount} buffered bytes`,
+            );
+            ws.terminate();
+          }
+        }, WS_BACKPRESSURE_CHECK_MS);
+        backpressureTimer.unref?.();
+        ws.once('close', () => clearInterval(backpressureTimer));
+      }
     });
 
   } catch (error) {
