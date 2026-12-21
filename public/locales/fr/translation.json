@@ -1258,7 +1258,9 @@
       "N": "Non atteint",
       "K": "Chiffres clés",
       "P": "Planifié"
-    }
+    },
+    "becomeModeratorConfirm": "Voulez-vous vraiment reprendre le rôle de modérateur ? À faire uniquement si le modérateur actuel a quitté la session ou est indisponible.",
+    "resetAllVotesConfirm": "Voulez-vous vraiment réinitialiser tous les votes ? Cela effacera chaque vote mais conservera les cartes."
   },
   "dream": {
     "title": "Tableau des rêves",
@@ -1895,8 +1897,18 @@
       "ungroup": "Dégrouper",
       "popOut": "Retirer du groupe",
       "pin": "Épingler le groupe en haut",
-      "unpin": "Désépingler le groupe"
+      "unpin": "Désépingler le groupe",
+      "deleteGroup": "Supprimer le groupe et les cartes"
     },
+    "confirmDeleteCardTitle": "Supprimer la carte ?",
+    "confirmDeleteCardDescription": "Cette carte sera supprimée définitivement. Cette action est irréversible.",
+    "deleteCard": "Supprimer la carte",
+    "confirmDeleteGroupTitle": "Supprimer le groupe ?",
+    "confirmDeleteGroupDescription": "Le groupe et toutes ses cartes seront supprimés définitivement, y compris les liens et les épingles. Cette action est irréversible.",
+    "confirmUngroupTitle": "Dégrouper ?",
+    "confirmUngroupDescription": "Le groupe sera dissous et ses cartes resteront sur le tableau.",
+    "confirmResetTitle": "Réinitialiser ?",
+    "reset": "Réinitialiser",
     "dragCard": "Glisser pour déplacer ou grouper",
     "dragGroup": "Glisser pour déplacer ou fusionner",
     "difficultyLabel": "Difficulté : {{level}}"

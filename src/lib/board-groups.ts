@@ -213,6 +213,36 @@ export const popCardFromGroup = (
 export const removeCardFromGroups = (groups: CardGroup[], cardId: string): CardGroup[] =>
   removeCardsFromGroups(groups, [cardId]);
 
+/**
+ * Delete a group together with all of its member cards and clean up references
+ * from the remaining board data. Used by the explicit "delete group" action so
+ * cards, links and groups cannot be left dangling halfway through a delete.
+ */
+export const deleteGroupWithCards = <
+  T extends { id: string; linkedCardIds?: string[] }
+>(
+  groups: CardGroup[],
+  cards: T[],
+  groupId: string
+): { groups: CardGroup[]; cards: T[]; deletedCardIds: string[] } => {
+  const group = groups.find(entry => entry.id === groupId);
+  if (!group) return { groups, cards, deletedCardIds: [] };
+  const deleted = new Set(group.cardIds);
+  const deletedCardIds = cards.filter(card => deleted.has(card.id)).map(card => card.id);
+  const deletedSet = new Set(deletedCardIds);
+  const remainingCards = cards
+    .filter(card => !deletedSet.has(card.id))
+    .map(card => {
+      if (!card.linkedCardIds?.some(id => deletedSet.has(id))) return card;
+      return { ...card, linkedCardIds: card.linkedCardIds.filter(id => !deletedSet.has(id)) };
+    });
+  return {
+    groups: groups.filter(entry => entry.id !== groupId),
+    cards: remainingCards,
+    deletedCardIds,
+  };
+};
+
 export const moveGroupToColumn = (
   groups: CardGroup[],
   groupId: string,

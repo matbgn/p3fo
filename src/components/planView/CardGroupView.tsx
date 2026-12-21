@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { CardGroup } from '@/lib/persistence-types';
-import { CheckCircle2, Circle, GripVertical, Layers, Pin, PinOff, X } from 'lucide-react';
+import { CheckCircle2, Circle, GripVertical, Layers, Pin, PinOff, Trash2, X } from 'lucide-react';
 
 export interface CardGroupViewProps<T extends { id: string }> {
     group: CardGroup;
@@ -13,6 +13,7 @@ export interface CardGroupViewProps<T extends { id: string }> {
     selectedCardIds: string[];
     onTogglePin: () => void;
     onUngroup: () => void;
+    onDeleteGroup?: () => void;
     onPopout: (cardId: string) => void;
     onToggleSelect?: () => void;
     onGroupHere?: () => void;
@@ -38,6 +39,7 @@ export function CardGroupView<T extends { id: string }>({
     selectedCardIds,
     onTogglePin,
     onUngroup,
+    onDeleteGroup,
     onPopout,
     onToggleSelect,
     onGroupHere,
@@ -174,6 +176,20 @@ export function CardGroupView<T extends { id: string }>({
                             }}
                         >
                             <X className="h-3.5 w-3.5" />
+                        </button>
+                    )}
+                    {canManage && onDeleteGroup && (
+                        <button
+                            type="button"
+                            className="flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-destructive"
+                            aria-label={t('board.group.deleteGroup')}
+                            title={t('board.group.deleteGroup')}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteGroup();
+                            }}
+                        >
+                            <Trash2 className="h-3.5 w-3.5" />
                         </button>
                     )}
                 </div>

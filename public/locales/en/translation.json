@@ -1258,7 +1258,9 @@
       "N": "Non-Achieved",
       "K": "Key numbers",
       "P": "Planned"
-    }
+    },
+    "becomeModeratorConfirm": "Are you sure you want to take over as moderator? Only do this if the current moderator has left the session or is unavailable.",
+    "resetAllVotesConfirm": "Are you sure you want to reset all votes? This will clear every vote but keep all cards."
   },
   "dream": {
     "title": "Dream Board",
@@ -1895,8 +1897,18 @@
       "ungroup": "Ungroup",
       "popOut": "Remove from group",
       "pin": "Pin group to top",
-      "unpin": "Unpin group"
+      "unpin": "Unpin group",
+      "deleteGroup": "Delete group and cards"
     },
+    "confirmDeleteCardTitle": "Delete card?",
+    "confirmDeleteCardDescription": "This card will be permanently removed. This action cannot be undone.",
+    "deleteCard": "Delete card",
+    "confirmDeleteGroupTitle": "Delete group?",
+    "confirmDeleteGroupDescription": "The group and all of its cards will be permanently removed, including links and pins. This action cannot be undone.",
+    "confirmUngroupTitle": "Ungroup?",
+    "confirmUngroupDescription": "The group will be dissolved and its cards will remain on the board.",
+    "confirmResetTitle": "Reset?",
+    "reset": "Reset",
     "dragCard": "Drag to move or group",
     "dragGroup": "Drag to move or merge",
     "difficultyLabel": "Difficulty: {{level}}"

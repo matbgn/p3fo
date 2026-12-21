@@ -3,6 +3,7 @@ import type { CardGroup } from './persistence-types';
 import {
   buildColumnItems,
   createGroup,
+  deleteGroupWithCards,
   groupedCardIds,
   mergeIntoGroup,
   moveGroupToColumn,
@@ -55,6 +56,20 @@ describe('board groups', () => {
 
   it('ungroups without touching cards', () => {
     expect(ungroup([group()], 'g1')).toEqual([]);
+  });
+
+  it('deletes a group with its cards and cleans card links', () => {
+    const cards = [
+      { id: 'a', linkedCardIds: ['b', 'd'] },
+      { id: 'b', linkedCardIds: ['a'] },
+      { id: 'c', linkedCardIds: ['b', 'd'] },
+      { id: 'd', linkedCardIds: [] },
+    ];
+    const result = deleteGroupWithCards([group()], cards, 'g1');
+    expect(result.deletedCardIds).toEqual(['a', 'b']);
+    expect(result.groups).toEqual([]);
+    expect(result.cards.map(card => card.id)).toEqual(['c', 'd']);
+    expect(result.cards[0].linkedCardIds).toEqual(['d']);
   });
 
   it('pops a card and dissolves a group that falls below two', () => {

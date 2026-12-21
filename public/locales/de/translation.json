@@ -1258,7 +1258,9 @@
       "N": "Nicht erreicht",
       "K": "Kennzahlen",
       "P": "Geplant"
-    }
+    },
+    "becomeModeratorConfirm": "Möchten Sie wirklich die Moderator-Rolle übernehmen? Nur tun, wenn der aktuelle Moderator die Sitzung verlassen hat oder nicht verfügbar ist.",
+    "resetAllVotesConfirm": "Möchten Sie wirklich alle Stimmen zurücksetzen? Dies löscht jede Stimme, behält aber alle Karten."
   },
   "dream": {
     "title": "Traumtafel",
@@ -1895,8 +1897,18 @@
       "ungroup": "Gruppierung aufheben",
       "popOut": "Aus Gruppe entfernen",
       "pin": "Gruppe oben anheften",
-      "unpin": "Gruppe lösen"
+      "unpin": "Gruppe lösen",
+      "deleteGroup": "Gruppe und Karten löschen"
     },
+    "confirmDeleteCardTitle": "Karte löschen?",
+    "confirmDeleteCardDescription": "Diese Karte wird dauerhaft entfernt. Diese Aktion kann nicht rückgängig gemacht werden.",
+    "deleteCard": "Karte löschen",
+    "confirmDeleteGroupTitle": "Gruppe löschen?",
+    "confirmDeleteGroupDescription": "Die Gruppe und alle ihre Karten werden dauerhaft entfernt, einschließlich Verknüpfungen und Anheftungen. Diese Aktion kann nicht rückgängig gemacht werden.",
+    "confirmUngroupTitle": "Gruppierung aufheben?",
+    "confirmUngroupDescription": "Die Gruppe wird aufgelöst und ihre Karten bleiben auf dem Board.",
+    "confirmResetTitle": "Zurücksetzen?",
+    "reset": "Zurücksetzen",
     "dragCard": "Zum Verschieben oder Gruppieren ziehen",
     "dragGroup": "Zum Verschieben oder Zusammenführen ziehen",
     "difficultyLabel": "Schwierigkeit: {{level}}"

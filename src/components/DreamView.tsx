@@ -41,6 +41,7 @@ import { Label } from '@/components/ui/label';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { confirmDialog } from '@/lib/confirm-modal';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -350,7 +351,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   // Reset votes for a specific column only
   const resetColumnVotes = async (columnId: string) => {
     if (!boardState || !isModerator) return;
-    if (!confirm(t('dream.resetColumnVotesConfirm', { column: dreamColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }))) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmResetTitle'),
+      description: t('dream.resetColumnVotesConfirm', { column: dreamColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }),
+      confirmLabel: t('board.reset'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
     const newCards = boardState.cards.map(c =>
       effectiveColumnForCard(c) === columnId ? { ...c, votes: {}, offlineVotes: {} } : c
     );
@@ -751,7 +758,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   const resetVotes = async () => {
     if (!boardState || !isModerator) return;
-    if (!confirm(t('dream.resetAllVotesConfirm'))) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmResetTitle'),
+      description: t('dream.resetAllVotesConfirm'),
+      confirmLabel: t('board.reset'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
     const newCards = boardState.cards.map(c => ({ ...c, votes: {}, offlineVotes: {} }));
     await saveBoard({ ...boardState, cards: newCards, votingPhase: 'IDLE' as VotingPhase });
   };
@@ -876,6 +889,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   const deleteCard = useCallback(async (cardId: string) => {
     if (!boardState) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmDeleteCardTitle'),
+      description: t('board.confirmDeleteCardDescription'),
+      confirmLabel: t('board.deleteCard'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
 
     // NEW: Clean up links. If cardId was in any other card's linkedCardIds, remove it.
     const cleanedCards = boardState.cards
@@ -894,7 +914,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     };
     setSelectedCardIds(prev => prev.filter(id => id !== cardId));
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, saveBoard, t]);
 
   const updateCardContent = useCallback(async (cardId: string, content: string) => {
     if (!boardState) return;
@@ -939,6 +959,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     mergeSelectionIntoGroup,
     groupCardsWithAnchor,
     ungroupCards,
+    deleteGroupWithCardsById,
     popCardFromGroupById,
     toggleGroupPinById,
     moveGroupToColumnById,
@@ -950,6 +971,28 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     setSelectedCardIds,
     getColumnId: card => effectiveColumnForCard(card),
   });
+
+  const requestUngroup = useCallback(async (groupId: string) => {
+    const confirmed = await confirmDialog({
+      title: t('board.confirmUngroupTitle'),
+      description: t('board.confirmUngroupDescription'),
+      confirmLabel: t('board.group.ungroup'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
+    await ungroupCards(groupId);
+  }, [t, ungroupCards]);
+
+  const requestDeleteGroup = useCallback(async (groupId: string) => {
+    const confirmed = await confirmDialog({
+      title: t('board.confirmDeleteGroupTitle'),
+      description: t('board.confirmDeleteGroupDescription'),
+      confirmLabel: t('board.group.deleteGroup'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
+    await deleteGroupWithCardsById(groupId);
+  }, [deleteGroupWithCardsById, t]);
 
   const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
     if (!boardState || !isModerator) return;
@@ -1540,8 +1583,14 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
               )}
 
               {boardState.moderatorId !== currentUserId && (
-                <Button size="sm" variant="outline" onClick={() => {
-                  if (confirm(t('dream.becomeModeratorConfirm'))) {
+                <Button size="sm" variant="outline" onClick={async () => {
+                  const confirmed = await confirmDialog({
+                    title: t('dream.becomeModerator'),
+                    description: t('dream.becomeModeratorConfirm'),
+                    confirmLabel: t('dream.becomeModerator'),
+                    cancelLabel: t('common.cancel'),
+                  });
+                  if (confirmed) {
                     const newState = { ...boardState, moderatorId: currentUserId };
                     saveBoard(newState);
                   }
@@ -1770,7 +1819,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                       isSelected={item.cards.every(c => selectedCardIdSet.has(c.id))}
                       selectedCardIds={selectedCardIds}
                       onTogglePin={() => toggleGroupPinById(item.group.id)}
-                      onUngroup={() => ungroupCards(item.group.id)}
+                      onUngroup={() => requestUngroup(item.group.id)}
+                      onDeleteGroup={() => requestDeleteGroup(item.group.id)}
                       onPopout={(cardId) => popCardFromGroupById(item.group.id, cardId)}
                       onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                       onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}

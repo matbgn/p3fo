@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import type { CardGroup } from '@/lib/persistence-types';
 import {
   createGroup,
+  deleteGroupWithCards,
   mergeIntoGroup,
   moveGroupToColumn as moveGroupToColumnState,
   popCardFromGroup,
@@ -14,6 +15,7 @@ import {
 export interface GroupableBoardCard {
   id: string;
   columnId: string;
+  linkedCardIds?: string[];
 }
 
 export interface CardGroupBoard<TCard extends GroupableBoardCard> {
@@ -67,6 +69,8 @@ export interface CardGroupActions {
    */
   groupCardsWithAnchor: (anchorCardId: string, draggedCardIds: string[]) => Promise<void>;
   ungroupCards: (groupId: string) => Promise<void>;
+  /** Delete a group and all of its member cards, cleaning links and selection. */
+  deleteGroupWithCardsById: (groupId: string) => Promise<void>;
   popCardFromGroupById: (groupId: string, cardId: string) => Promise<void>;
   toggleGroupPinById: (groupId: string) => Promise<void>;
   /** Move a group and its members into another column, promoting as needed. */
@@ -216,6 +220,14 @@ export function useCardGroupActions<
     await saveBoard({ ...boardState, groups: ungroup(boardState.groups || [], groupId) });
   }, [boardState, isModerator, saveBoard]);
 
+  const deleteGroupWithCardsById = useCallback(async (groupId: string) => {
+    if (!boardState || !isModerator) return;
+    const result = deleteGroupWithCards(boardState.groups || [], boardState.cards, groupId);
+    if (result.deletedCardIds.length === 0) return;
+    setSelectedCardIds(prev => prev.filter(id => !result.deletedCardIds.includes(id)));
+    await saveBoard({ ...boardState, cards: result.cards, groups: result.groups });
+  }, [boardState, isModerator, saveBoard, setSelectedCardIds]);
+
   const popCardFromGroupById = useCallback(async (groupId: string, cardId: string) => {
     if (!boardState || !isModerator) return;
     await saveBoard({
@@ -252,6 +264,7 @@ export function useCardGroupActions<
     mergeCardsIntoGroupById,
     groupCardsWithAnchor,
     ungroupCards,
+    deleteGroupWithCardsById,
     popCardFromGroupById,
     toggleGroupPinById,
     moveGroupToColumnById,

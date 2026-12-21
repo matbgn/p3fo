@@ -38,6 +38,7 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { confirmDialog } from '@/lib/confirm-modal';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -185,7 +186,13 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     // Reset votes for a specific column only
     const resetColumnVotes = async (columnId: string) => {
         if (!boardState || !isModerator) return;
-        if (!confirm(t('fertilization.resetColumnVotesConfirm', { column: fertilizationColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }))) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmResetTitle'),
+            description: t('fertilization.resetColumnVotesConfirm', { column: fertilizationColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }),
+            confirmLabel: t('board.reset'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newCards = boardState.cards.map(c =>
             c.columnId === columnId ? { ...c, votes: {}, offlineVotes: {} } : c
         );
@@ -559,14 +566,26 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const resetVotes = async () => {
         if (!boardState || !isModerator) return;
-        if (!confirm('Are you sure you want to reset all votes? This will clear every vote but keep all cards.')) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmResetTitle'),
+            description: t('fertilization.resetAllVotesConfirm'),
+            confirmLabel: t('board.reset'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newCards = boardState.cards.map(c => ({ ...c, votes: {}, offlineVotes: {} }));
         await saveBoard({ ...boardState, cards: newCards, votingPhase: 'IDLE' });
     };
 
     const becomeModerator = async () => {
         if (!boardState) return;
-        if (!confirm('⚠️ Warning: You are about to take over as moderator.\n\nThis should only be done if the current moderator has left the session or is unavailable.\n\nAre you sure you want to become the moderator?')) return;
+        const confirmed = await confirmDialog({
+            title: t('fertilization.becomeModerator'),
+            description: t('fertilization.becomeModeratorConfirm'),
+            confirmLabel: t('fertilization.becomeModerator'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newState = { ...boardState, moderatorId: currentUserId };
         await saveBoard(newState);
     };
@@ -644,6 +663,13 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const deleteCard = async (cardId: string) => {
         if (!boardState) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmDeleteCardTitle'),
+            description: t('board.confirmDeleteCardDescription'),
+            confirmLabel: t('board.deleteCard'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
 
         // NEW: Clean up links. If cardId was in any other card's linkedCardIds, remove it.
         const cleanedCards = boardState.cards
@@ -731,6 +757,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         mergeSelectionIntoGroup,
         groupCardsWithAnchor,
         ungroupCards,
+        deleteGroupWithCardsById,
         popCardFromGroupById,
         toggleGroupPinById,
         moveGroupToColumnById,
@@ -744,6 +771,28 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         relocateCards: relocateGroupMembers,
         promoteCards: promoteGroupCards,
     });
+
+    const requestUngroup = useCallback(async (groupId: string) => {
+        const confirmed = await confirmDialog({
+            title: t('board.confirmUngroupTitle'),
+            description: t('board.confirmUngroupDescription'),
+            confirmLabel: t('board.group.ungroup'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
+        await ungroupCards(groupId);
+    }, [t, ungroupCards]);
+
+    const requestDeleteGroup = useCallback(async (groupId: string) => {
+        const confirmed = await confirmDialog({
+            title: t('board.confirmDeleteGroupTitle'),
+            description: t('board.confirmDeleteGroupDescription'),
+            confirmLabel: t('board.group.deleteGroup'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
+        await deleteGroupWithCardsById(groupId);
+    }, [deleteGroupWithCardsById, t]);
 
     const toggleLinkCards = async (cardId1: string, cardId2: string) => {
         if (!boardState || cardId1 === cardId2) return;
@@ -1625,7 +1674,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                         isSelected={item.cards.every(c => selectedCardIdSet.has(c.id))}
                                         selectedCardIds={selectedCardIds}
                                         onTogglePin={() => toggleGroupPinById(item.group.id)}
-                                        onUngroup={() => ungroupCards(item.group.id)}
+                                        onUngroup={() => requestUngroup(item.group.id)}
+                                        onDeleteGroup={() => requestDeleteGroup(item.group.id)}
                                         onPopout={(cardId) => popCardFromGroupById(item.group.id, cardId)}
                                         onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                                         onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
