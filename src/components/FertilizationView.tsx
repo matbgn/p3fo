@@ -42,6 +42,8 @@ import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
 import { moveColumn, orderColumns, type ColumnDropPosition } from '@/lib/column-order';
+import { buildBoardPrintHtml, printBoardHtml } from '@/lib/board-print';
+import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 import {
     addCommentToCard,
     canMutateComment,
@@ -630,7 +632,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const boardConfig: BoardTypeConfig = {
         type: 'fertilization',
         exportData: () => boardState ? {
-            schemaVersion: 3,
+            schemaVersion: CURRENT_SCHEMA_VERSION,
             boardType: 'fertilization',
             ...boardState,
             cards: [...boardState.cards].sort((a, b) => {
@@ -640,7 +642,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                 if (aP && bP) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
                 return 0;
             }),
-        } : { schemaVersion: 3, boardType: 'fertilization' },
+        } : { schemaVersion: CURRENT_SCHEMA_VERSION, boardType: 'fertilization' },
         importData: async (data: Record<string, unknown>) => {
             const boardData = data as unknown as FertilizationBoardEntity;
             const cards = (boardData.cards || []).map((c: FertilizationCard & { offlineVotes?: number | Record<string, number> }) => ({
@@ -1568,6 +1570,21 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             onToggleOfflineVotesPanel={(show) => saveBoard({ ...boardState, showOfflineVotesPanel: show })}
                             boardConfig={boardConfig}
                             isModerator={!!isModerator}
+                            onPrint={(options) => {
+                                if (!boardState) return;
+                                const usersById = Object.fromEntries(users.map(u => [u.userId, u.username]));
+                                const html = buildBoardPrintHtml({
+                                    boardType: 'fertilization',
+                                    title: t('fertilization.title'),
+                                    columns: boardState.columns.map(col => ({ ...col, title: fertilizationColumnTitle(t, col) })),
+                                    cards: boardState.cards,
+                                    groups: boardState.groups,
+                                    usersById,
+                                    includeComments: options.includeComments,
+                                    includeAuthors: options.includeAuthors,
+                                });
+                                printBoardHtml(html, t('fertilization.title'));
+                            }}
                         />
 
                         <BoardHistoryButton

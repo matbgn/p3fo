@@ -1368,7 +1368,14 @@
     "dream": "Dream",
     "exportFailed": "Failed to export board: {{error}}",
     "importSuccess": "Board imported successfully!",
-    "importFailed": "Error importing board: {{error}}"
+    "importFailed": "Error importing board: {{error}}",
+    "printPdf": "Print / Export PDF",
+    "printTitle": "Print board",
+    "printDescription": "Choose what to include in the printable view. Use your browser print dialog to save as PDF.",
+    "printIncludeComments": "Include comments",
+    "printIncludeAuthors": "Include author names",
+    "printAnonymousNote": "Anonymous cards and comments never reveal their author.",
+    "printNow": "Print"
   },
   "boardHistory": {
     "button": "History",

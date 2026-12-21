@@ -1368,7 +1368,14 @@
     "dream": "Rêve",
     "exportFailed": "Échec de l'export du tableau : {{error}}",
     "importSuccess": "Tableau importé avec succès !",
-    "importFailed": "Erreur lors de l'import du tableau : {{error}}"
+    "importFailed": "Erreur lors de l'import du tableau : {{error}}",
+    "printPdf": "Imprimer / Exporter en PDF",
+    "printTitle": "Imprimer le tableau",
+    "printDescription": "Choisissez ce qu'il faut inclure dans la vue imprimable. Utilisez la boîte d'impression de votre navigateur pour enregistrer en PDF.",
+    "printIncludeComments": "Inclure les commentaires",
+    "printIncludeAuthors": "Inclure les noms des auteurs",
+    "printAnonymousNote": "Les cartes et commentaires anonymes ne révèlent jamais leur auteur.",
+    "printNow": "Imprimer"
   },
   "boardHistory": {
     "button": "Historique",

@@ -1368,7 +1368,14 @@
     "dream": "Traum",
     "exportFailed": "Tafelexport fehlgeschlagen: {{error}}",
     "importSuccess": "Tafel erfolgreich importiert!",
-    "importFailed": "Fehler beim Importieren der Tafel: {{error}}"
+    "importFailed": "Fehler beim Importieren der Tafel: {{error}}",
+    "printPdf": "Drucken / PDF exportieren",
+    "printTitle": "Board drucken",
+    "printDescription": "Wählen Sie, was in der Druckansicht enthalten sein soll. Speichern Sie über den Druckdialog des Browsers als PDF.",
+    "printIncludeComments": "Kommentare einschließen",
+    "printIncludeAuthors": "Autorennamen einschließen",
+    "printAnonymousNote": "Anonyme Karten und Kommentare geben ihren Autor niemals preis.",
+    "printNow": "Drucken"
   },
   "boardHistory": {
     "button": "Verlauf",

@@ -45,6 +45,8 @@ import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
 import { moveColumn, orderColumns, type ColumnDropPosition } from '@/lib/column-order';
+import { buildBoardPrintHtml, printBoardHtml } from '@/lib/board-print';
+import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 import {
   addCommentToCard,
   canMutateComment,
@@ -664,7 +666,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const boardConfig: BoardTypeConfig = {
     type: 'dream',
     exportData: () => boardState ? {
-      schemaVersion: 3,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       boardType: 'dream',
       ...boardState,
       cards: [...boardState.cards].sort((a, b) => {
@@ -674,7 +676,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
         if (aP && bP) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
         return 0;
       }),
-    } : { schemaVersion: 3, boardType: 'dream' },
+    } : { schemaVersion: CURRENT_SCHEMA_VERSION, boardType: 'dream' },
     importData: async (data: Record<string, unknown>) => {
       const boardData = data as unknown as DreamBoardEntity;
       const cards = (boardData.cards || []).map((c: DreamCard & { offlineVotes?: number | Record<string, number> }) => ({
@@ -1685,6 +1687,22 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     onToggleOfflineVotesPanel={(show) => saveBoard({ ...boardState, showOfflineVotesPanel: show })}
                     boardConfig={boardConfig}
                     isModerator={!!isModerator}
+                    onPrint={(options) => {
+                      if (!boardState) return;
+                      const usersById = Object.fromEntries(users.map(u => [u.userId, u.username]));
+                      const html = buildBoardPrintHtml({
+                        boardType: 'dream',
+                        title: t('dream.title'),
+                        columns: boardState.columns.map(col => ({ ...col, title: dreamColumnTitle(t, col) })),
+                        cards: boardState.cards,
+                        groups: boardState.groups,
+                        usersById,
+                        isTimelineExpanded: boardState.isTimelineExpanded,
+                        includeComments: options.includeComments,
+                        includeAuthors: options.includeAuthors,
+                      });
+                      printBoardHtml(html, t('dream.title'));
+                    }}
                   />
                 </>
               )}
