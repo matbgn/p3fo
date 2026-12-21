@@ -41,6 +41,7 @@ import {
 import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
+import { moveColumn, orderColumns, type ColumnDropPosition } from '@/lib/column-order';
 import {
     addCommentToCard,
     canMutateComment,
@@ -74,8 +75,16 @@ import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
 
 const FERTILIZATION_COLUMN_IDS = ['facts', 'satisfactions', 'discomfort', 'levers', 'priorities'];
 
+const DEFAULT_FERTILIZATION_TITLES: Record<string, string> = {
+    facts: 'Facts',
+    satisfactions: 'Satisfactions',
+    discomfort: 'Discomfort',
+    levers: 'Levers',
+    priorities: 'Priorities',
+};
+
 function fertilizationColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
-    if (FERTILIZATION_COLUMN_IDS.includes(col.id)) {
+    if (FERTILIZATION_COLUMN_IDS.includes(col.id) && (!col.title || col.title === DEFAULT_FERTILIZATION_TITLES[col.id])) {
         return t(`fertilization.column.${col.id}`);
     }
     return col.title;
@@ -357,6 +366,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             if (state.mjLabels !== undefined) yFertilizationState.set('mjLabels', state.mjLabels);
             if (state.showOfflineVotesPanel !== undefined) yFertilizationState.set('showOfflineVotesPanel', state.showOfflineVotesPanel);
             yFertilizationState.set('groups', state.groups || []);
+            yFertilizationState.set('columnOrder', state.columnOrder ?? state.columns.map(c => c.id));
 
             // Sync Columns
             state.columns.forEach(col => {
@@ -403,11 +413,10 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
             const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
             const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
+            const columnOrder = yFertilizationState.get('columnOrder') as string[] | undefined;
 
             const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
-            const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
-                columns.find(c => c.id === defCol.id) || defCol
-            );
+            const sortedColumns = orderColumns(columns, DEFAULT_COLUMNS, columnOrder);
 
             const cards = Array.from(yFertilizationCards.values()) as FertilizationCard[];
 
@@ -425,6 +434,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                     mjLabels,
                     showOfflineVotesPanel,
                     columns: sortedColumns,
+                    columnOrder: sortedColumns.map(c => c.id),
                     cards: cards,
                     groups: groups || []
                 };
@@ -454,6 +464,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         moderatorId: null,
                         isSessionActive: false,
                         columns: DEFAULT_COLUMNS,
+                        columnOrder: FERTILIZATION_COLUMN_IDS,
                         cards: [],
                         timer: null,
                         hiddenEdition: true,
@@ -484,10 +495,9 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
                         const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
                         const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
+                        const columnOrder = yFertilizationState.get('columnOrder') as string[] | undefined;
                         const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
-                        const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
-                            columns.find(c => c.id === defCol.id) || defCol
-                        );
+                        const sortedColumns = orderColumns(columns, DEFAULT_COLUMNS, columnOrder);
                         const cards = Array.from(yFertilizationCards.values()) as FertilizationCard[];
 
                         const newState: FertilizationBoardEntity = {
@@ -503,6 +513,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             mjLabels,
                             showOfflineVotesPanel,
                             columns: sortedColumns,
+                            columnOrder: sortedColumns.map(c => c.id),
                             cards: cards,
                             groups: groups || []
                         };
@@ -567,6 +578,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             cards: [],
             groups: [],
             columns: DEFAULT_COLUMNS,
+            columnOrder: FERTILIZATION_COLUMN_IDS,
             timer: null,
             hiddenEdition: true,
             votingMode: 'THUMBS_UP',
@@ -711,13 +723,55 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     // Column/Card Editing State
     const [editingColumnId, setEditingColumnId] = useState<string | null>(null);
     const [editingColumnTitle, setEditingColumnTitle] = useState('');
+    const [columnDragId, setColumnDragId] = useState<string | null>(null);
+    const [columnDropTarget, setColumnDropTarget] = useState<{ id: string; position: ColumnDropPosition } | null>(null);
     const [editingCardId, setEditingCardId] = useState<string | null>(null);
     const [editingCardContent, setEditingCardContent] = useState('');
 
     const updateColumnTitle = async (columnId: string, title: string) => {
         if (!boardState || !isModerator) return;
-        const newColumns = boardState.columns.map(c => c.id === columnId ? { ...c, title } : c);
+        const trimmed = title.trim();
+        if (!trimmed) return;
+        const newColumns = boardState.columns.map(c => c.id === columnId ? { ...c, title: trimmed } : c);
         await saveBoard({ ...boardState, columns: newColumns });
+    };
+
+    const handleColumnDragStart = (e: React.DragEvent, columnId: string) => {
+        e.dataTransfer.setData('columnId', columnId);
+        e.dataTransfer.effectAllowed = 'move';
+        setColumnDragId(columnId);
+    };
+
+    const handleColumnDragOver = (e: React.DragEvent, targetColumnId: string) => {
+        if (!columnDragId || columnDragId === targetColumnId) return;
+        e.preventDefault();
+        const rect = e.currentTarget.getBoundingClientRect();
+        const position: ColumnDropPosition = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+        setColumnDropTarget(prev =>
+            prev?.id === targetColumnId && prev.position === position ? prev : { id: targetColumnId, position }
+        );
+    };
+
+    const resetColumnDrag = () => {
+        setColumnDragId(null);
+        setColumnDropTarget(null);
+    };
+
+    const handleColumnDrop = async (e: React.DragEvent, targetColumnId: string) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!boardState || !isModerator) { resetColumnDrag(); return; }
+        const draggedId = e.dataTransfer.getData('columnId') || columnDragId;
+        const position = columnDropTarget?.id === targetColumnId ? columnDropTarget.position : 'before';
+        resetColumnDrag();
+        if (!draggedId || draggedId === targetColumnId) return;
+        const reordered = moveColumn(boardState.columns, draggedId, targetColumnId, position);
+        if (reordered === boardState.columns) return;
+        await saveBoard({
+            ...boardState,
+            columns: reordered,
+            columnOrder: reordered.map(col => col.id),
+        });
     };
 
     const isCardLocked = (cardId: string): boolean => {
@@ -1797,6 +1851,17 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 setEditingColumnId(column.id);
                                 setEditingColumnTitle(column.title);
                             }}
+                            onChangeColor={async (color) => {
+                                if (!isModerator) return;
+                                const newColumns = boardState.columns.map(c => c.id === column.id ? { ...c, color } : c);
+                                await saveBoard({ ...boardState, columns: newColumns });
+                            }}
+                            onColumnDragStart={isModerator ? (e) => handleColumnDragStart(e, column.id) : undefined}
+                            onColumnDragOver={(e) => handleColumnDragOver(e, column.id)}
+                            onColumnDragLeave={resetColumnDrag}
+                            onColumnDrop={(e) => handleColumnDrop(e, column.id)}
+                            isColumnDropTarget={columnDropTarget?.id === column.id}
+                            columnDropPosition={columnDropTarget?.id === column.id ? columnDropTarget.position : null}
                             votingToolbar={isModerator ? (
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                     <span className="text-xs font-medium whitespace-nowrap">{votingModeLabel(t, colMode)}</span>

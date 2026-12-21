@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Lock, Unlock, Plus, HatGlasses, ChevronDown, ChevronUp } from 'lucide-react';
+import { Lock, Unlock, Plus, HatGlasses, ChevronDown, ChevronUp, GripVertical, Palette } from 'lucide-react';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
     Select,
     SelectContent,
@@ -57,9 +58,20 @@ interface BoardColumnProps<T> {
     onEditingTitleCancel?: () => void;
     onTitleDoubleClick?: () => void;
     onChangeColor?: (color: string) => void;
+
+    // Column reordering
+    onColumnDragStart?: (e: React.DragEvent) => void;
+    onColumnDragOver?: (e: React.DragEvent) => void;
+    onColumnDragLeave?: () => void;
+    onColumnDrop?: (e: React.DragEvent) => void;
+    isColumnDropTarget?: boolean;
+    columnDropPosition?: 'before' | 'after' | null;
+
     className?: string;
     votingToolbar?: React.ReactNode;
 }
+
+const COLUMN_COLORS = ['#FFFFFF', '#FACC15', '#F87171', '#FB923C', '#4ADE80', '#60A5FA', '#A78BFA', '#030303'];
 
 export function BoardColumn<T extends { id: string }>({
     column,
@@ -82,6 +94,13 @@ export function BoardColumn<T extends { id: string }>({
     onEditingTitleCommit,
     onEditingTitleCancel,
     onTitleDoubleClick,
+    onChangeColor,
+    onColumnDragStart,
+    onColumnDragOver,
+    onColumnDragLeave,
+    onColumnDrop,
+    isColumnDropTarget = false,
+    columnDropPosition = null,
     className = "min-w-[300px] w-1/5",
     votingToolbar,
     tagOptions,
@@ -101,10 +120,31 @@ export function BoardColumn<T extends { id: string }>({
 
     return (
         <div
-            className={`flex flex-col border rounded-lg bg-background ${className}`}
-            onDragOver={onDragOver}
-            onDrop={onDrop}
+            className={`relative flex flex-col border rounded-lg bg-background transition-shadow ${className} ${
+                isColumnDropTarget ? 'ring-2 ring-primary/40' : ''
+            }`}
+            onDragOver={(e) => {
+                onDragOver(e);
+                onColumnDragOver?.(e);
+            }}
+            onDragLeave={onColumnDragLeave}
+            onDrop={(e) => {
+                if (e.dataTransfer.getData('columnId') && onColumnDrop) {
+                    e.preventDefault();
+                    onColumnDrop(e);
+                } else {
+                    onDrop(e);
+                }
+            }}
         >
+            {isColumnDropTarget && columnDropPosition && (
+                <div
+                    className={`pointer-events-none absolute top-0 bottom-0 w-1 rounded bg-primary z-20 ${
+                        columnDropPosition === 'before' ? '-left-2.5' : '-right-2.5'
+                    }`}
+                    aria-hidden="true"
+                />
+            )}
             {/* Column Header */}
             <div
                 className="p-3 font-bold flex justify-between items-center rounded-t-lg bg-background border-b"
@@ -138,9 +178,56 @@ export function BoardColumn<T extends { id: string }>({
                 )}
 
                 <div className="flex items-center space-x-1">
+                    {isModerator && onColumnDragStart && (
+                        <div
+                            draggable
+                            onDragStart={(e) => {
+                                e.stopPropagation();
+                                onColumnDragStart(e);
+                            }}
+                            onDragEnd={() => onColumnDragLeave?.()}
+                            className="cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground"
+                            title={t('board.reorderColumn')}
+                            aria-label={t('board.reorderColumn')}
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <GripVertical className="h-3.5 w-3.5" />
+                        </div>
+                    )}
                     <span className="text-xs text-muted-foreground">
                         {cardCount ?? cards.length}
                     </span>
+
+                    {isModerator && onChangeColor && (
+                        <Popover>
+                            <PopoverTrigger asChild>
+                                <button
+                                    type="button"
+                                    className="flex h-6 w-6 items-center justify-center rounded hover:bg-muted"
+                                    title={t('board.changeColumnColor')}
+                                    aria-label={t('board.changeColumnColor')}
+                                    onClick={(e) => e.stopPropagation()}
+                                >
+                                    <Palette className="h-3 w-3" />
+                                </button>
+                            </PopoverTrigger>
+                            <PopoverContent className="w-auto p-2" align="end" onClick={(e) => e.stopPropagation()}>
+                                <div className="grid grid-cols-4 gap-1.5">
+                                    {COLUMN_COLORS.map(color => (
+                                        <button
+                                            key={color}
+                                            type="button"
+                                            className={`h-6 w-6 rounded border-2 ${column.color.toUpperCase() === color.toUpperCase() ? 'border-primary' : 'border-border'}`}
+                                            style={{ backgroundColor: color }}
+                                            title={color}
+                                            aria-label={color}
+                                            onClick={() => onChangeColor(color)}
+                                        />
+                                    ))}
+                                </div>
+                            </PopoverContent>
+                        </Popover>
+                    )}
 
                     {/* Custom Actions (e.g. Timeline toggle) */}
                     {headerActions}

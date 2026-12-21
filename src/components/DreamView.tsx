@@ -44,6 +44,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/h
 import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
+import { moveColumn, orderColumns, type ColumnDropPosition } from '@/lib/column-order';
 import {
   addCommentToCard,
   canMutateComment,
@@ -79,8 +80,16 @@ import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
 // Default columns for Dream Board
 const DREAM_COLUMN_IDS = ['dreams', 'strengths', 'threats', 'levers', 'priorities'];
 
+const DEFAULT_DREAM_TITLES: Record<string, string> = {
+    dreams: 'Dreams',
+    strengths: 'Strengths',
+    threats: 'Threats',
+    levers: 'Levers',
+    priorities: 'Priorities',
+};
+
 function dreamColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
-    if (DREAM_COLUMN_IDS.includes(col.id)) {
+    if (DREAM_COLUMN_IDS.includes(col.id) && (!col.title || col.title === DEFAULT_DREAM_TITLES[col.id])) {
         return t(`dream.column.${col.id}`);
     }
     return col.title;
@@ -99,6 +108,7 @@ const DEFAULT_DREAM_BOARD: DreamBoardEntity = {
   moderatorId: null,
   isSessionActive: false,
   columns: DEFAULT_DREAM_COLUMNS,
+  columnOrder: DREAM_COLUMN_IDS,
   cards: [],
   groups: [],
   timer: null,
@@ -233,6 +243,12 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   // Card Editing State
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [editingCardContent, setEditingCardContent] = useState('');
+
+  // Column editing/reordering state
+  const [editingColumnId, setEditingColumnId] = useState<string | null>(null);
+  const [editingColumnTitle, setEditingColumnTitle] = useState('');
+  const [columnDragId, setColumnDragId] = useState<string | null>(null);
+  const [columnDropTarget, setColumnDropTarget] = useState<{ id: string; position: ColumnDropPosition } | null>(null);
 
   // Filter state
   const [filterState, setFilterState] = useState<FilterState>({
@@ -461,22 +477,17 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const showOfflineVotesPanel = yDreamState.get('showOfflineVotesPanel') as boolean | undefined;
     const mjLabels = yDreamState.get('mjLabels') as Record<number, string> | undefined;
     const groups = yDreamState.get('groups') as CardGroup[] | undefined;
+    const columnOrder = yDreamState.get('columnOrder') as string[] | undefined;
 
-    // Ensure columns are complete (merge with defaults)
-    const sortedColumns = DEFAULT_DREAM_COLUMNS.map(defCol =>
-      columns.find(c => c.id === defCol.id) || { ...defCol }
-    );
-    // Update isLocked status from YJS if present, otherwise default
-    const finalColumns = sortedColumns.map(col => {
-      const yCol = columns.find(c => c.id === col.id);
-      return yCol ? yCol : col;
-    });
+    // Preserve saved/reordered columns and append any missing defaults.
+    const finalColumns = orderColumns(columns, DEFAULT_DREAM_COLUMNS, columnOrder);
 
 
     return {
       moderatorId: moderatorId ?? null,
       isSessionActive: isSessionActive ?? false,
       columns: finalColumns,
+      columnOrder: finalColumns.map(c => c.id),
       cards: cards,
       groups: groups || [],
       timer: timer ?? null,
@@ -513,6 +524,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       if (state.maxPointsPerUser !== undefined) yDreamState.set('maxPointsPerUser', state.maxPointsPerUser);
       if (state.mjLabels !== undefined) yDreamState.set('mjLabels', state.mjLabels);
       yDreamState.set('groups', state.groups || []);
+      yDreamState.set('columnOrder', state.columnOrder ?? state.columns.map(c => c.id));
 
       // Sync Columns
       state.columns.forEach(col => {
@@ -640,6 +652,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       cards: [],
       groups: [],
       columns: DEFAULT_DREAM_COLUMNS,
+      columnOrder: DREAM_COLUMN_IDS,
       timer: null,
       votingPhase: 'IDLE' as VotingPhase,
       areCursorsVisible: true,
@@ -852,6 +865,52 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     );
     const newState = { ...boardState, columns: newColumns };
     await saveBoard(newState);
+  };
+
+  const updateColumnTitle = useCallback(async (columnId: string, title: string) => {
+    if (!boardState || !isModerator) return;
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const newColumns = boardState.columns.map(col => col.id === columnId ? { ...col, title: trimmed } : col);
+    await saveBoard({ ...boardState, columns: newColumns });
+  }, [boardState, isModerator, saveBoard]);
+
+  const handleColumnDragStart = (e: React.DragEvent, columnId: string) => {
+    e.dataTransfer.setData('columnId', columnId);
+    e.dataTransfer.effectAllowed = 'move';
+    setColumnDragId(columnId);
+  };
+
+  const handleColumnDragOver = (e: React.DragEvent, targetColumnId: string) => {
+    if (!columnDragId || columnDragId === targetColumnId) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const position: ColumnDropPosition = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+    setColumnDropTarget(prev =>
+      prev?.id === targetColumnId && prev.position === position ? prev : { id: targetColumnId, position }
+    );
+  };
+
+  const resetColumnDrag = () => {
+    setColumnDragId(null);
+    setColumnDropTarget(null);
+  };
+
+  const handleColumnDrop = async (e: React.DragEvent, targetColumnId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!boardState || !isModerator) { resetColumnDrag(); return; }
+    const draggedId = e.dataTransfer.getData('columnId') || columnDragId;
+    const position = columnDropTarget?.id === targetColumnId ? columnDropTarget.position : 'before';
+    resetColumnDrag();
+    if (!draggedId || draggedId === targetColumnId) return;
+    const reordered = moveColumn(boardState.columns, draggedId, targetColumnId, position);
+    if (reordered === boardState.columns) return;
+    await saveBoard({
+      ...boardState,
+      columns: reordered,
+      columnOrder: reordered.map(col => col.id),
+    });
   };
 
   const addCard = useCallback(async (content: string, anonymous: boolean) => {
@@ -1927,13 +1986,31 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                 headerActions={headerActions}
                 sortOrder={columnSortOrder[column.id]}
                 onToggleSort={() => toggleColumnSort(column.id)}
-                onChangeColor={async (color) => {
+                onChangeColor={boardState.isTimelineExpanded ? undefined : async (color) => {
                   const newColumns = boardState.columns.map(c => c.id === column.id ? { ...c, color } : c);
                   const newState = { ...boardState, columns: newColumns };
-                  setBoardState(newState);
                   await saveBoard(newState);
                 }}
-                isEditingTitle={false} // Dream headers are static for now or add logic
+                isEditingTitle={editingColumnId === column.id}
+                editingTitleValue={editingColumnTitle}
+                onEditingTitleChange={setEditingColumnTitle}
+                onEditingTitleCommit={() => {
+                  if (editingColumnTitle.trim() && editingColumnTitle.trim() !== column.title) {
+                    updateColumnTitle(column.id, editingColumnTitle.trim());
+                  }
+                  setEditingColumnId(null);
+                }}
+                onEditingTitleCancel={() => setEditingColumnId(null)}
+                onTitleDoubleClick={boardState.isTimelineExpanded ? undefined : () => {
+                  setEditingColumnId(column.id);
+                  setEditingColumnTitle(column.title);
+                }}
+                onColumnDragStart={isModerator ? (e) => handleColumnDragStart(e, column.id) : undefined}
+                onColumnDragOver={(e) => handleColumnDragOver(e, column.id)}
+                onColumnDragLeave={resetColumnDrag}
+                onColumnDrop={(e) => handleColumnDrop(e, column.id)}
+                isColumnDropTarget={columnDropTarget?.id === column.id}
+                columnDropPosition={columnDropTarget?.id === column.id ? columnDropTarget.position : null}
                 votingToolbar={isModerator ? (
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-medium whitespace-nowrap">{votingModeLabel(t, colMode)}</span>

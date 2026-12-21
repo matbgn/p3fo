@@ -863,6 +863,7 @@ export interface FertilizationBoardEntity {
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: FertilizationColumn[];
+  columnOrder?: string[];
   cards: FertilizationCard[];
   groups?: CardGroup[];
   timer: {
@@ -885,6 +886,7 @@ export interface DreamBoardEntity {
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: DreamColumn[];
+  columnOrder?: string[];
   cards: DreamCard[];
   groups?: CardGroup[];
   timer: {
@@ -909,6 +911,8 @@ export type BoardSnapshotTrigger = 'manual' | 'before-restart' | 'before-restore
 
 export interface DreamSnapshotContent {
   columns: DreamColumn[];
+  columnOrder?: string[];
+  columnOrder?: string[];
   cards: DreamCard[];
   groups: CardGroup[];
   hiddenEdition: boolean;
@@ -924,6 +928,8 @@ export interface DreamSnapshotContent {
 
 export interface FertilizationSnapshotContent {
   columns: FertilizationColumn[];
+  columnOrder?: string[];
+  columnOrder?: string[];
   cards: FertilizationCard[];
   groups: CardGroup[];
   hiddenEdition: boolean;

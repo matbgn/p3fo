@@ -87,6 +87,7 @@ export function extractBoardSnapshotContent(
     const dream = board as DreamBoardEntity;
     return {
       columns: dream.columns ?? [],
+      columnOrder: dream.columnOrder,
       cards: dream.cards ?? [],
       groups: dream.groups ?? [],
       hiddenEdition: dream.hiddenEdition ?? false,
@@ -106,6 +107,7 @@ export function extractBoardSnapshotContent(
   const fertilization = board as FertilizationBoardEntity;
   return {
     columns: fertilization.columns ?? [],
+    columnOrder: fertilization.columnOrder,
     cards: fertilization.cards ?? [],
     groups: fertilization.groups ?? [],
     hiddenEdition: fertilization.hiddenEdition ?? false,

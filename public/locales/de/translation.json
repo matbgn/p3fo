@@ -1931,7 +1931,9 @@
       "inactive": "Inaktiv",
       "cardsCount": "{{count}} Karten",
       "cardsCount_one": "1 Karte"
-    }
+    },
+    "reorderColumn": "Zum Umordnen der Spalte ziehen",
+    "changeColumnColor": "Spaltenfarbe ändern"
   },
   "storyboard": {
     "difficultyTitle": "Schwierigkeit: {{level}}"

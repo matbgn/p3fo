@@ -1931,7 +1931,9 @@
       "inactive": "Inactive",
       "cardsCount": "{{count}} cards",
       "cardsCount_one": "1 card"
-    }
+    },
+    "reorderColumn": "Drag to reorder column",
+    "changeColumnColor": "Change column color"
   },
   "storyboard": {
     "difficultyTitle": "Difficulty: {{level}}"
