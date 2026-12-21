@@ -146,7 +146,7 @@ export function CardGroupView<T extends { id: string }>({
                             <Layers className="h-3.5 w-3.5" />
                         </button>
                     )}
-                    {isModerator && (
+                    {canManage && (
                         <button
                             type="button"
                             className={`flex h-5 w-5 items-center justify-center rounded-full transition-colors ${
