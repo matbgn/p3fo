@@ -1922,6 +1922,15 @@
       "anonymous": "Publier anonymement",
       "edit": "Modifier le commentaire",
       "delete": "Supprimer le commentaire"
+    },
+    "presence": {
+      "online": "{{count}} en ligne",
+      "online_one": "1 en ligne",
+      "you": "vous",
+      "moderator": "Modérateur",
+      "inactive": "Inactif",
+      "cardsCount": "{{count}} cartes",
+      "cardsCount_one": "1 carte"
     }
   },
   "storyboard": {

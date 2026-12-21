@@ -5,6 +5,7 @@ import { useScope } from '@/hooks/useScope';
 import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag, CardGroup } from '@/lib/persistence-types';
 import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, readCardDragId, removeCardFromGroups, uniqueIds, writeCardDragData, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
+import { useBoardPresence } from '@/hooks/useBoardPresence';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -54,6 +55,7 @@ import { BoardHeader, FilterState, ColumnOption } from './planView/BoardHeader';
 import { BoardColumn } from './planView/BoardColumn';
 import { CardView } from './planView/CardView';
 import { CardGroupView } from './planView/CardGroupView';
+import { BoardPresenceRoster } from './planView/BoardPresenceRoster';
 
 // Imports for collaboration
 import { isCollaborationEnabled, initializeCollaboration, transactResource, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
@@ -100,6 +102,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const { userId: currentUserId, userSettings } = useUserSettings();
     const { createTask, createTasksBatch } = useTasks();
     const { users } = useUsersContext();
+    const presenceParticipants = useBoardPresence('fertilization');
 
     const [boardState, setBoardState] = useState<FertilizationBoardEntity | null>(null);
     const [loading, setLoading] = useState(true);
@@ -1420,6 +1423,11 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                 tagOptions={FACT_TAG_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
                 sessionControls={
                     <>
+                        <BoardPresenceRoster
+                            participants={presenceParticipants}
+                            moderatorId={boardState.moderatorId}
+                            cards={boardState.cards}
+                        />
                         {/* Timer Display */}
                         <div className={`text-xl font-mono font-bold mr-4 ${boardState.timer?.isRunning && timeLeft <= 10 ? 'text-red-500 animate-pulse' : ''}`}>
                             {formatTime(timeLeft)}

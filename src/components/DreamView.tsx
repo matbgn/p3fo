@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { DreamBoardEntity, DreamColumn, TimeFrame, DreamCard, CardGroup } from '@/lib/persistence-types';
 import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, readCardDragId, removeCardFromGroups, uniqueIds, writeCardDragData, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
+import { useBoardPresence } from '@/hooks/useBoardPresence';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useScope } from '@/hooks/useScope';
 import { usePersistence } from '@/hooks/usePersistence';
@@ -57,6 +58,7 @@ import { BoardHeader, FilterState } from './planView/BoardHeader';
 import { BoardColumn } from './planView/BoardColumn';
 import { CardView } from './planView/CardView';
 import { CardGroupView } from './planView/CardGroupView';
+import { BoardPresenceRoster } from './planView/BoardPresenceRoster';
 import { useBoardTimer } from '@/hooks/useBoardTimer';
 import { useTasks } from '@/hooks/useTasks';
 import { useUsersContext } from '@/context/UsersContext';
@@ -219,6 +221,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const { userId: currentUserId, userSettings } = useUserSettings();
   const { users } = useUsersContext();
   const { createTask } = useTasks();
+  const presenceParticipants = useBoardPresence('dream');
 
   const [boardState, setBoardState] = useState<DreamBoardEntity | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1534,6 +1537,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
           tagOptions={TIME_FRAME_TAG_OPTIONS.map(o => ({ value: o.value, label: timeFrameLabel(t, o.value as TimeFrame) }))}
           sessionControls={
             <>
+              <BoardPresenceRoster
+                participants={presenceParticipants}
+                moderatorId={boardState.moderatorId}
+                cards={boardState.cards}
+              />
               {/* Timer Display */}
               <div className={`text-xl font-mono font-bold mr-4 ${boardState.timer?.isRunning && timeLeft <= 10 ? 'text-red-500 animate-pulse' : ''}`}>
                 {formatTime(timeLeft)}

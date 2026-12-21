@@ -42,10 +42,13 @@ export const useCursors = () => {
             return;
         }
 
-        // Set local user state
+        // Set local user state while preserving fields published by the board
+        // presence hook (userId, logo) and any previously chosen color.
+        const existingUser = awareness.getLocalState()?.user || {};
         awareness.setLocalStateField('user', {
+            ...existingUser,
             name: userSettings.username,
-            color: userColor,
+            color: existingUser.color || userColor,
         });
         awareness.setLocalStateField('view', view);
 

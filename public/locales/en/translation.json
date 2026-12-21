@@ -1922,6 +1922,15 @@
       "anonymous": "Post anonymously",
       "edit": "Edit comment",
       "delete": "Delete comment"
+    },
+    "presence": {
+      "online": "{{count}} online",
+      "online_one": "1 online",
+      "you": "you",
+      "moderator": "Moderator",
+      "inactive": "Inactive",
+      "cardsCount": "{{count}} cards",
+      "cardsCount_one": "1 card"
     }
   },
   "storyboard": {
