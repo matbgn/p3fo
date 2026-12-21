@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useToast } from '@/hooks/use-toast';
 import { applyImportedData, extractImportErrorMessage, CURRENT_SCHEMA_VERSION } from '@/lib/apply-imported-data';
+import { queueImportWarning } from '@/lib/import-notice';
 
 const DataImporter: React.FC = () => {
   const { t } = useTranslation();
@@ -38,7 +39,11 @@ const DataImporter: React.FC = () => {
             // handles it uniformly.
             const payload = Array.isArray(importedData) ? { tasks: importedData } : importedData;
 
-            await applyImportedData(payload);
+            const result = await applyImportedData(payload);
+            // Surface reminder links dropped because their task no longer
+            // exists. The reload below would discard a toast, so the warning
+            // is queued and shown once the app has reloaded.
+            queueImportWarning(result.droppedReminderTaskLinks);
 
             toast({
               title: t('dataImport.successTitle'),

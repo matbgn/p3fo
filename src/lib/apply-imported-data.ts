@@ -16,7 +16,8 @@ import {
   isCollaborationEnabled,
   transactResource,
 } from '@/lib/collaboration';
-import { useReminderStore } from '@/hooks/useReminders';
+import { useReminderStore, type Reminder } from '@/hooks/useReminders';
+import { sanitizeReminderTaskLinks } from '@/lib/reminder-task-links';
 import { tasksToEntities, convertEntitiesToTasks } from '@/lib/task-conversions';
 import type { Task } from '@/hooks/useTasks';
 import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonomy';
@@ -154,12 +155,22 @@ function isActiveScope(scopeCircleId: string | null | undefined): boolean {
   return normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(getActiveScopeId());
 }
 
+export interface ImportedDataResult {
+  /**
+   * Reminders that were kept but lost their `taskId` because the referenced
+   * task did not exist (never imported or deleted since the backup). Non-zero
+   * means the restore lost data the operator should be told about.
+   */
+  droppedReminderTaskLinks: number;
+}
+
 export async function applyImportedData(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   importedData: any,
   opts: { tasksAsEntities?: boolean } = {},
-): Promise<void> {
+): Promise<ImportedDataResult> {
   const adapter = await getPersistenceAdapter();
+  let droppedReminderTaskLinks = 0;
 
   // ---- Circles ----
   // Apply the hierarchy first so a restore can establish the workspace root
@@ -200,9 +211,23 @@ export async function applyImportedData(
   // ---- Reminders (in-memory store + bulk import) ----
   const remindersData = importedData.scheduledReminders || importedData.reminders;
   if (remindersData && Array.isArray(remindersData)) {
-    useReminderStore.getState().setScheduledReminders(remindersData);
+    // Keep the in-memory store consistent with what the adapters persist: a
+    // restored reminder whose task is missing loses its link on import. If the
+    // store kept the raw link, its auto-persist (flushed on a timer and on
+    // pagehide) would write the dangling id back over the sanitized data,
+    // silently undoing the drop and contradicting the warning shown to the
+    // operator. Tasks are imported above, so the task store reflects the restore.
+    const existingTaskIds = new Set(
+      (await adapter.listTasks()).map((task) => task.id).filter((id): id is string => Boolean(id)),
+    );
+    const { reminders: sanitizedReminders } = sanitizeReminderTaskLinks(
+      remindersData as Reminder[],
+      existingTaskIds,
+    );
+    useReminderStore.getState().setScheduledReminders(sanitizedReminders);
     useReminderStore.getState().checkAndTriggerReminders();
-    await adapter.importReminders(remindersData);
+    const reminderImport = await adapter.importReminders(remindersData);
+    droppedReminderTaskLinks = reminderImport?.droppedReminderTaskLinks ?? 0;
   }
 
   // ---- User settings ----
@@ -491,4 +516,6 @@ export async function applyImportedData(
     Cookies.set('p3fo_user_id', importedData.activeUserId, { expires: 365 * 10 });
     localStorage.setItem('p3fo_user_id', importedData.activeUserId);
   }
+
+  return { droppedReminderTaskLinks };
 }

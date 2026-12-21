@@ -35,6 +35,7 @@ import { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-t
 import { DEFAULT_TRAVELER_CONFIG } from './traveler-types';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy } from './workspace-taxonomy';
 import { getActiveRootScopeId, getActiveScopeId, normalizeActiveScopeId } from './scope-state';
+import { sanitizeReminderTaskLinks } from './reminder-task-links';
 
 // Storage keys
 const TASKS_STORAGE_KEY = 'dyad_task_board_v1';
@@ -1726,13 +1727,25 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
   }
 
-  async importReminders(reminders: ReminderEntity[]): Promise<void> {
+  async importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }> {
     if (typeof window === 'undefined') {
-      return;
+      return { droppedReminderTaskLinks: 0 };
     }
 
     try {
-      localStorage.setItem(REMINDERS_STORAGE_KEY, JSON.stringify(reminders));
+      // The browser store has no foreign key, but a restored reminder can still
+      // point at a task missing from the backup. Apply the same restore policy
+      // as the server backends: keep the reminder, drop the dangling link, and
+      // report how many links were dropped. Tasks are imported before reminders,
+      // so the current task store reflects the restored dataset. Reuse the
+      // canonical task reader instead of a second parser of the task store.
+      const existingTaskIds = new Set(
+        (await this.listTasks()).map((task) => task.id).filter((id): id is string => Boolean(id)),
+      );
+      const { reminders: sanitized, droppedReminderTaskLinkCount } =
+        sanitizeReminderTaskLinks(reminders, existingTaskIds);
+      localStorage.setItem(REMINDERS_STORAGE_KEY, JSON.stringify(sanitized));
+      return { droppedReminderTaskLinks: droppedReminderTaskLinkCount };
     } catch (error) {
       console.error('Error importing reminders to localStorage:', error);
       throw error;

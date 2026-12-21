@@ -335,7 +335,13 @@ export interface DbClient {
   deleteReminder(id: string): Promise<void>;
   deleteRemindersByTaskId(taskId: string, userId?: string): Promise<void>;
   clearAllReminders(userId?: string): Promise<void>;
-  importReminders(reminders: ReminderEntity[]): Promise<void>;
+  /**
+   * Restore path for reminders. Keeps reminders whose `taskId` does not exist
+   * (the task was never imported or was deleted) but drops the dangling link, and
+   * reports how many reminders lost their link so a restore can surface the data
+   * loss.
+   */
+  importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }>;
 
   // Auth sessions
   migrateLegacyScopes(rootScopeId: string): Promise<void>;

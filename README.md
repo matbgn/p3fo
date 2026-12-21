@@ -278,6 +278,18 @@ until an owner exists. To break the deadlock without exposing the workspace:
 because it drops access grants, sessions and OIDC identity rows; without the escape hatch no
 account could reclaim Owner afterwards.
 
+#### Demo installations without authentication
+
+With `P3FO_AUTH_MODE=none`, the first identity that has no grant becomes Owner when the
+workspace has no owner grant; later identities are Members. `P3FO_ALLOW_FIRST_LOGIN_OWNER`
+is OIDC-only and has no effect in this mode.
+
+For a demo/kiosk where every visitor must be able to manage the workspace, set
+`P3FO_DEMO_OPEN_OWNER=true` (only honored with `P3FO_AUTH_MODE=none`). It upgrades every
+identity to Owner at the root, so any visitor can manage the whole board, users and data.
+This deliberately breaks the single-owner invariant; never enable it on a public or
+production workspace.
+
 ### Event Bus & Metrics
 
 - `EventBus` — Lightweight pub/sub for cross-component communication (tasks reload, filter changes, etc.)

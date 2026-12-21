@@ -1497,6 +1497,16 @@ function allowFirstLoginOwner(): boolean {
   return process.env.P3FO_ALLOW_FIRST_LOGIN_OWNER === 'true';
 }
 
+/**
+ * Demo/kiosk mode: in trusted (`P3FO_AUTH_MODE=none`) deployments, grant every
+ * identity Owner at the workspace root so any visitor can manage the whole
+ * board. This deliberately breaks the single-owner invariant and is never
+ * honored in OIDC mode. Keep it off for any real or public workspace.
+ */
+function demoOpenOwner(): boolean {
+  return authMode() === 'none' && process.env.P3FO_DEMO_OPEN_OWNER === 'true';
+}
+
 async function ensureUserAccessGrant(
   userId: string,
   roles: AccessRoleEntity[],
@@ -1506,6 +1516,29 @@ async function ensureUserAccessGrant(
   // whole table on the hot path. A full read is required only to decide whether
   // this workspace already has an owner when bootstrapping a brand-new user.
   const userGrants = await db.listAccessGrants(userId);
+  if (demoOpenOwner()) {
+    // Every visitor is an Owner in a demo workspace. Upgrade an existing root
+    // Member grant instead of stacking another grant, so repeated requests do
+    // not accumulate grants and access management shows one role per identity.
+    const rootGrant = userGrants.find(
+      (grant) =>
+        grant.effect === 'allow' &&
+        normalizeScopeSentinel(grant.scopeCircleId, rootScopeId) === rootScopeId,
+    );
+    if (rootGrant?.roleId === OWNER_ROLE_ID) return userGrants;
+    if (rootGrant) {
+      const upgraded: AccessGrantEntity = {
+        ...rootGrant,
+        roleId: OWNER_ROLE_ID,
+        includeDescendants: true,
+        updatedAt: new Date().toISOString(),
+      };
+      await db.upsertAccessGrant(upgraded);
+      return userGrants.map((grant) => (grant.id === upgraded.id ? upgraded : grant));
+    }
+    const ownerGrant = await insertDefaultAccessGrant(userId, roles, rootScopeId, false);
+    return ownerGrant ? [...userGrants, ownerGrant] : userGrants;
+  }
   if (userGrants.length > 0) return userGrants;
 
   const allGrants = await db.listAccessGrants();
@@ -8429,10 +8462,10 @@ app.post('/api/reminders/import', express.json({ limit: '10mb' }), async (req: R
     }
     // Force ownership to the caller; an import must not write another user's
     // reminders (or reassign an existing reminder away from its owner).
-    await db.importReminders(
+    const result = await db.importReminders(
       (reminders as Array<Partial<ReminderEntity>>).map((reminder) => ({ ...reminder, userId: access.userId }) as ReminderEntity),
     );
-    res.json({ ok: true });
+    res.json({ ok: true, droppedReminderTaskLinks: result.droppedReminderTaskLinks });
   } catch (error: unknown) {
     console.error('Failed to import reminders:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -8686,6 +8719,12 @@ async function startServer() {
     // Fail closed before touching the database: a production misconfiguration
     // must not silently serve the unauthenticated dev identity path.
     assertAuthConfiguration();
+    if (demoOpenOwner()) {
+      console.warn(
+        '[access] P3FO_DEMO_OPEN_OWNER=true: every trusted identity is granted Owner. ' +
+          'This is a demo/kiosk switch and must never be enabled on a public workspace.',
+      );
+    }
     await initializeDb();
     // Serialize the root check-and-create across replicas. Without a lock every
     // replica in a rolling deploy can see no organization root and create one;
