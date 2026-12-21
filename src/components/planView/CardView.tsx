@@ -46,6 +46,7 @@ import {
     ThumbsUp,
     Plus,
     ChevronDown,
+    ChevronRight,
     BarChart3,
     UsersRound,
     Pin,
@@ -872,7 +873,7 @@ export const CardView: React.FC<CardViewProps> = ({
 
             {/* Offline Votes */}
             {showOfflineVotesPanel && isModerator && !isHiddenFromUser && (
-                <div className="mt-1">
+                <div className="mt-1 flex items-center gap-1">
                     <Popover open={offlineVotesOpen} onOpenChange={setOfflineVotesOpen}>
                         <PopoverTrigger asChild>
                             <Button variant="outline" size="sm" className="h-6 px-2 text-xs gap-1">
@@ -1050,6 +1051,19 @@ export const CardView: React.FC<CardViewProps> = ({
                             </fieldset>
                         </PopoverContent>
                     </Popover>
+                    {onAddComment && (
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            className={`h-6 w-6 ${commentsOpen || commentCount > 0 ? 'text-sky-500 hover:text-sky-600' : 'text-muted-foreground hover:text-foreground'}`}
+                            onClick={(e) => { e.stopPropagation(); setCommentsOpen(prev => !prev); }}
+                            title={t('board.comments.toggle')}
+                            aria-label={t('board.comments.toggle')}
+                            aria-expanded={commentsOpen}
+                        >
+                            <ChevronRight className={`h-3 w-3 transition-transform ${commentsOpen ? 'rotate-90' : ''}`} />
+                        </Button>
+                    )}
                 </div>
             )}
             {showOfflineVotesPanel && !isModerator && !isHiddenFromUser && offlineVoterCount > 0 && (
