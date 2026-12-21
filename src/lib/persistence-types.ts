@@ -912,7 +912,6 @@ export type BoardSnapshotTrigger = 'manual' | 'before-restart' | 'before-restore
 export interface DreamSnapshotContent {
   columns: DreamColumn[];
   columnOrder?: string[];
-  columnOrder?: string[];
   cards: DreamCard[];
   groups: CardGroup[];
   hiddenEdition: boolean;
@@ -928,7 +927,6 @@ export interface DreamSnapshotContent {
 
 export interface FertilizationSnapshotContent {
   columns: FertilizationColumn[];
-  columnOrder?: string[];
   columnOrder?: string[];
   cards: FertilizationCard[];
   groups: CardGroup[];
