@@ -1912,7 +1912,17 @@
     "dragCard": "Zum Verschieben oder Gruppieren ziehen",
     "dragGroup": "Zum Verschieben oder Zusammenführen ziehen",
     "difficultyLabel": "Schwierigkeit: {{level}}",
-    "columnLocked": "Spalte ist gesperrt"
+    "columnLocked": "Spalte ist gesperrt",
+    "comments": {
+      "title": "Kommentare",
+      "toggle": "Kommentare anzeigen",
+      "empty": "Noch keine Kommentare.",
+      "placeholder": "Kommentar schreiben...",
+      "add": "Kommentar hinzufügen",
+      "anonymous": "Anonym posten",
+      "edit": "Kommentar bearbeiten",
+      "delete": "Kommentar löschen"
+    }
   },
   "storyboard": {
     "difficultyTitle": "Schwierigkeit: {{level}}"

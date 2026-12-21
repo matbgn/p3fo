@@ -10,6 +10,7 @@ import type {
   FertilizationCard,
 } from './persistence-types';
 import { migrateOfflineVotes } from './board-migrations.js';
+import { maskAnonymousComments } from './card-comments.js';
 import { CURRENT_SCHEMA_VERSION } from './schema-version.js';
 
 export const MAX_SNAPSHOTS_PER_BOARD = 25;
@@ -260,24 +261,49 @@ export function maskSnapshotContentForViewer(
   viewerId: string | null,
 ): BoardSnapshotContent {
   const cloned = cloneContent(content) as BoardSnapshotContent;
-  if (isSnapshotModerator(currentBoard, viewerId)) return cloned;
+  if (isSnapshotModerator(currentBoard, viewerId)) {
+    // Even the moderator must not see anonymous comment authors in shared
+    // snapshot content previews/export paths.
+    const cards = cloned.cards as FertilizationCard[];
+    return {
+      ...cloned,
+      cards: cards.map(card =>
+        card.comments?.length ? { ...card, comments: maskAnonymousComments(card.comments) } : card
+      ),
+    } as BoardSnapshotContent;
+  }
 
   const hiddenMode = snapshotHiddenMode(cloned, currentBoard);
-  if (!hiddenMode) return cloned;
+  if (!hiddenMode) {
+    const cards = cloned.cards as FertilizationCard[];
+    return {
+      ...cloned,
+      cards: cards.map(card =>
+        card.comments?.length ? { ...card, comments: maskAnonymousComments(card.comments) } : card
+      ),
+    } as BoardSnapshotContent;
+  }
 
   const cards = cloned.cards as FertilizationCard[];
   const maskedCards = cards.map(card => {
-    if (!isCardHiddenFromViewer(hiddenMode, card, viewerId)) return card;
-    return {
-      ...card,
-      content: '',
-      authorId: null,
-      votes: {},
-      offlineVotes: {},
-      linkedCardIds: [],
-      promotedTaskId: null,
-      factTag: undefined,
-    };
+    if (isCardHiddenFromViewer(hiddenMode, card, viewerId)) {
+      return {
+        ...card,
+        content: '',
+        authorId: null,
+        isAnonymous: true,
+        votes: {},
+        offlineVotes: {},
+        linkedCardIds: [],
+        promotedTaskId: null,
+        factTag: undefined,
+        comments: [],
+      };
+    }
+    if (card.comments?.length) {
+      return { ...card, comments: maskAnonymousComments(card.comments) };
+    }
+    return card;
   });
   return { ...cloned, cards: maskedCards } as BoardSnapshotContent;
 }

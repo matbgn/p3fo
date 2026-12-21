@@ -54,11 +54,20 @@ import {
     Circle,
     Layers,
     GripVertical,
+    MessageSquare,
+    Send,
+    Pencil,
 } from 'lucide-react';
 import { MJ_SCALE } from './constants';
 import { shouldShowGroupHere } from '@/lib/board-groups';
 import { isCardHiddenFromViewer } from '@/lib/board-snapshots';
 import { isCardAnonymous } from '@/lib/board-cards';
+import {
+    canMutateComment,
+    cleanCommentContent,
+    isCommentAnonymous,
+} from '@/lib/card-comments';
+import { Switch } from '@/components/ui/switch';
 import { UserWithTrigram } from '@/context/UsersContext';
 
 export interface CardViewProps {
@@ -94,6 +103,12 @@ export interface CardViewProps {
     onTogglePin?: () => void;
     onOfflineVotesChange?: (cardId: string, newValue: Record<string, number>) => void;
     showOfflineVotesPanel?: boolean;
+
+    /** Card comment handlers. Stored on the card so snapshots/backups include them. */
+    onAddComment?: (content: string, anonymous: boolean) => void;
+    onUpdateComment?: (commentId: string, content: string) => void;
+    onDeleteComment?: (commentId: string) => void;
+    boardType?: 'dream' | 'fertilization';
 
     /** Grouping controls (available to moderators on an unlocked board). */
     isSelected?: boolean;
@@ -141,6 +156,10 @@ export const CardView: React.FC<CardViewProps> = ({
     onTogglePin,
     onOfflineVotesChange,
     showOfflineVotesPanel = false,
+    onAddComment,
+    onUpdateComment,
+    onDeleteComment,
+    boardType = 'fertilization',
     isSelected = false,
     selectedCardCount = 0,
     onToggleSelect,
@@ -164,6 +183,50 @@ export const CardView: React.FC<CardViewProps> = ({
     const [offlineVotesOpen, setOfflineVotesOpen] = useState(false);
     const [localOfflineVotes, setLocalOfflineVotes] = useState<Record<string, number>>(card.offlineVotes || {});
     const [dragArmed, setDragArmed] = useState(false);
+    const [commentsOpen, setCommentsOpen] = useState(false);
+    const [newComment, setNewComment] = useState('');
+    const [commentAnonymous, setCommentAnonymous] = useState<boolean>(() => {
+        try {
+            return sessionStorage.getItem(`p3fo-comment-anonymous-${boardType}`) === '1';
+        } catch {
+            return false;
+        }
+    });
+    const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+    const [editingCommentContent, setEditingCommentContent] = useState('');
+
+    useEffect(() => {
+        try {
+            sessionStorage.setItem(
+                `p3fo-comment-anonymous-${boardType}`,
+                commentAnonymous ? '1' : '0',
+            );
+        } catch {
+            // sessionStorage can be unavailable in private browsing.
+        }
+    }, [boardType, commentAnonymous]);
+
+    const comments = card.comments ?? [];
+    const commentCount = comments.length;
+
+    const submitComment = () => {
+        if (isLocked || isHiddenFromUser || !onAddComment) return;
+        const cleaned = cleanCommentContent(newComment);
+        if (!cleaned) return;
+        onAddComment(cleaned, commentAnonymous);
+        setNewComment('');
+    };
+
+    const commitCommentEdit = () => {
+        if (!editingCommentId || !onUpdateComment) {
+            setEditingCommentId(null);
+            return;
+        }
+        const cleaned = cleanCommentContent(editingCommentContent);
+        if (cleaned) onUpdateComment(editingCommentId, cleaned);
+        setEditingCommentId(null);
+        setEditingCommentContent('');
+    };
 
     useEffect(() => {
         if (!dragArmed) return;
@@ -575,6 +638,20 @@ export const CardView: React.FC<CardViewProps> = ({
 
                     {!isHiddenFromUser && (
                         <>
+                            {onAddComment && (
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className={`h-4 w-4 ${commentsOpen || commentCount > 0 ? 'text-sky-500' : 'text-muted-foreground'} hover:text-sky-600`}
+                                    onClick={(e) => { e.stopPropagation(); setCommentsOpen(prev => !prev); }}
+                                    title={t('board.comments.toggle')}
+                                >
+                                    <MessageSquare className="h-3 w-3" />
+                                    {commentCount > 0 && (
+                                        <span className="text-[9px] font-bold leading-none">{commentCount}</span>
+                                    )}
+                                </Button>
+                            )}
                             <Button
                                 variant="ghost"
                                 size="icon"
@@ -649,6 +726,146 @@ export const CardView: React.FC<CardViewProps> = ({
                                 ))}
                             </SelectContent>
                         </Select>
+                    )}
+                </div>
+            )}
+
+            {/* Card comments */}
+            {commentsOpen && onAddComment && !isHiddenFromUser && (
+                <div
+                    className="mt-2 border-t pt-2 space-y-2"
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                            <MessageSquare className="h-3 w-3" />
+                            {t('board.comments.title')} ({commentCount})
+                        </span>
+                        <button
+                            type="button"
+                            className="text-[10px] text-muted-foreground hover:text-foreground"
+                            onClick={() => setCommentsOpen(false)}
+                        >
+                            {t('common.close')}
+                        </button>
+                    </div>
+                    {comments.length === 0 && (
+                        <p className="text-[11px] italic text-muted-foreground">
+                            {t('board.comments.empty')}
+                        </p>
+                    )}
+                    <div className="space-y-1.5">
+                        {comments.map(comment => {
+                            const anonymous = isCommentAnonymous(comment);
+                            const author = comment.authorId ? users.find(u => u.userId === comment.authorId) : undefined;
+                            const canMutate = !isLocked && canMutateComment(comment, currentUserId, isModerator);
+                            const isEditingComment = editingCommentId === comment.id;
+                            return (
+                                <div key={comment.id} className="rounded-md bg-muted/40 px-2 py-1.5 text-xs">
+                                    <div className="flex items-center gap-1.5 mb-1">
+                                        {anonymous ? (
+                                            <div className="h-4 w-4 rounded-full bg-muted flex items-center justify-center" title={t('board.anonymous')}>
+                                                <HatGlasses className="h-2.5 w-2.5 text-muted-foreground" />
+                                            </div>
+                                        ) : (
+                                            <UserAvatar
+                                                username={author?.username || t('board.unknown')}
+                                                logo={author?.logo}
+                                                size="sm"
+                                                className="h-4 w-4"
+                                                trigram={(author as UserWithTrigram | undefined)?.trigram}
+                                            />
+                                        )}
+                                        <span className="text-[11px] font-medium">
+                                            {anonymous ? t('board.anonymous') : (author?.username || t('board.unknown'))}
+                                        </span>
+                                        {canMutate && !isEditingComment && (
+                                            <div className="ml-auto flex items-center gap-0.5">
+                                                <button
+                                                    type="button"
+                                                    className="flex h-4 w-4 items-center justify-center text-muted-foreground hover:text-foreground"
+                                                    title={t('board.comments.edit')}
+                                                    aria-label={t('board.comments.edit')}
+                                                    onClick={() => {
+                                                        setEditingCommentId(comment.id);
+                                                        setEditingCommentContent(comment.content);
+                                                    }}
+                                                >
+                                                    <Pencil className="h-2.5 w-2.5" />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="flex h-4 w-4 items-center justify-center text-muted-foreground hover:text-destructive"
+                                                    title={t('board.comments.delete')}
+                                                    aria-label={t('board.comments.delete')}
+                                                    onClick={() => onDeleteComment?.(comment.id)}
+                                                >
+                                                    <Trash2 className="h-2.5 w-2.5" />
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                    {isEditingComment ? (
+                                        <Input
+                                            autoFocus
+                                            value={editingCommentContent}
+                                            onChange={(e) => setEditingCommentContent(e.target.value)}
+                                            onBlur={commitCommentEdit}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') commitCommentEdit();
+                                                else if (e.key === 'Escape') {
+                                                    setEditingCommentId(null);
+                                                    setEditingCommentContent('');
+                                                }
+                                            }}
+                                            className="h-7 text-xs"
+                                        />
+                                    ) : (
+                                        <p className="whitespace-pre-wrap break-words">{comment.content}</p>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                    {!isLocked && onAddComment && (
+                        <div className="space-y-1">
+                            <div className="flex items-center gap-1">
+                                <Input
+                                    value={newComment}
+                                    onChange={(e) => setNewComment(e.target.value)}
+                                    placeholder={t('board.comments.placeholder')}
+                                    className="h-7 text-xs flex-1"
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            submitComment();
+                                        }
+                                    }}
+                                />
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="h-7 w-7"
+                                    disabled={!cleanCommentContent(newComment)}
+                                    onClick={submitComment}
+                                    title={t('board.comments.add')}
+                                    aria-label={t('board.comments.add')}
+                                >
+                                    <Send className="h-3 w-3" />
+                                </Button>
+                            </div>
+                            <label className="flex items-center gap-2 text-[10px] text-muted-foreground cursor-pointer select-none">
+                                <Switch
+                                    checked={commentAnonymous}
+                                    onCheckedChange={setCommentAnonymous}
+                                    className="scale-50 origin-left -mr-2"
+                                />
+                                {t('board.comments.anonymous')}
+                            </label>
+                        </div>
+                    )}
+                    {isLocked && (
+                        <p className="text-[10px] text-muted-foreground italic">{t('board.columnLocked')}</p>
                     )}
                 </div>
             )}

@@ -43,6 +43,13 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/h
 import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
+import {
+  addCommentToCard,
+  canMutateComment,
+  createCardComment,
+  deleteCardComment,
+  updateCardComment,
+} from '@/lib/card-comments';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -1017,6 +1024,46 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     await deleteGroupWithCardsById(groupId);
   }, [deleteGroupWithCardsById, t]);
 
+  const addCardComment = useCallback(async (cardId: string, content: string, anonymous: boolean) => {
+    if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (!card || isColumnLocked(effectiveColumnForCard(card))) return;
+    const comment = createCardComment({ content, authorId: currentUserId, anonymous });
+    if (!comment.content) return;
+    await saveBoard({
+      ...boardState,
+      cards: boardState.cards.map(c => (c.id === cardId ? addCommentToCard(c, comment) : c)),
+    });
+  }, [boardState, currentUserId, effectiveColumnForCard, isColumnLocked, saveBoard]);
+
+  const editCardComment = useCallback(async (cardId: string, commentId: string, content: string) => {
+    if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (!card || isColumnLocked(effectiveColumnForCard(card))) return;
+    const comment = card.comments?.find(c => c.id === commentId);
+    if (!comment || !canMutateComment(comment, currentUserId, !!isModerator)) return;
+    await saveBoard({
+      ...boardState,
+      cards: boardState.cards.map(c =>
+        c.id === cardId ? updateCardComment(c, commentId, content) : c
+      ),
+    });
+  }, [boardState, currentUserId, effectiveColumnForCard, isColumnLocked, isModerator, saveBoard]);
+
+  const removeCardComment = useCallback(async (cardId: string, commentId: string) => {
+    if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (!card || isColumnLocked(effectiveColumnForCard(card))) return;
+    const comment = card.comments?.find(c => c.id === commentId);
+    if (!comment || !canMutateComment(comment, currentUserId, !!isModerator)) return;
+    await saveBoard({
+      ...boardState,
+      cards: boardState.cards.map(c =>
+        c.id === cardId ? deleteCardComment(c, commentId) : c
+      ),
+    });
+  }, [boardState, currentUserId, effectiveColumnForCard, isColumnLocked, isModerator, saveBoard]);
+
   const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
     if (!boardState || !isModerator) return;
     const card = boardState.cards.find(c => c.id === cardId);
@@ -1818,6 +1865,10 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                   onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
                   isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
                   isLocked={displayColumn.isLocked}
+                  boardType="dream"
+                  onAddComment={(content, anonymous) => addCardComment(card.id, content, anonymous)}
+                  onUpdateComment={(commentId, content) => editCardComment(card.id, commentId, content)}
+                  onDeleteComment={(commentId) => removeCardComment(card.id, commentId)}
                   columnMaxScore={colMaxScore}
                   mjLabels={column.mjLabels}
                 />

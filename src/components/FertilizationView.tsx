@@ -40,6 +40,13 @@ import {
 import { aStarTextSearch } from '@/lib/a-star-search';
 import { cardBelongsToUser, isCardAnonymous } from '@/lib/board-cards';
 import { confirmDialog } from '@/lib/confirm-modal';
+import {
+    addCommentToCard,
+    canMutateComment,
+    createCardComment,
+    deleteCardComment,
+    updateCardComment,
+} from '@/lib/card-comments';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -1031,6 +1038,46 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await saveBoard({ ...boardState, cards: newCards });
     };
 
+    const addCardComment = async (cardId: string, content: string, anonymous: boolean) => {
+        if (!boardState || isCardLocked(cardId)) return;
+        const card = boardState.cards.find(c => c.id === cardId);
+        if (!card) return;
+        const comment = createCardComment({ content, authorId: currentUserId, anonymous });
+        if (!comment.content) return;
+        await saveBoard({
+            ...boardState,
+            cards: boardState.cards.map(c => (c.id === cardId ? addCommentToCard(c, comment) : c)),
+        });
+    };
+
+    const editCardComment = async (cardId: string, commentId: string, content: string) => {
+        if (!boardState || isCardLocked(cardId)) return;
+        const card = boardState.cards.find(c => c.id === cardId);
+        if (!card) return;
+        const comment = card.comments?.find(c => c.id === commentId);
+        if (!comment || !canMutateComment(comment, currentUserId, !!isModerator)) return;
+        await saveBoard({
+            ...boardState,
+            cards: boardState.cards.map(c =>
+                c.id === cardId ? updateCardComment(c, commentId, content) : c
+            ),
+        });
+    };
+
+    const removeCardComment = async (cardId: string, commentId: string) => {
+        if (!boardState || isCardLocked(cardId)) return;
+        const card = boardState.cards.find(c => c.id === cardId);
+        if (!card) return;
+        const comment = card.comments?.find(c => c.id === commentId);
+        if (!comment || !canMutateComment(comment, currentUserId, !!isModerator)) return;
+        await saveBoard({
+            ...boardState,
+            cards: boardState.cards.map(c =>
+                c.id === cardId ? deleteCardComment(c, commentId) : c
+            ),
+        });
+    };
+
     const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
         if (!boardState || !isModerator || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c =>
@@ -1667,6 +1714,10 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
                                 isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
                                 isLocked={column.isLocked}
+                                boardType="fertilization"
+                                onAddComment={(content, anonymous) => addCardComment(card.id, content, anonymous)}
+                                onUpdateComment={(commentId, content) => editCardComment(card.id, commentId, content)}
+                                onDeleteComment={(commentId) => removeCardComment(card.id, commentId)}
                                 columnMaxScore={colMaxScore}
                                 mjLabels={column.mjLabels}
                                 factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}

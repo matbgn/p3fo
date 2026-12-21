@@ -454,6 +454,17 @@ export interface PersistenceAdapter {
 
 export type FactTag = 'A' | 'N' | 'K' | 'P';
 
+export interface CardComment {
+  id: string;
+  content: string;
+  /** Internal owner, retained for anonymous comments so the author can edit/delete. */
+  authorId: string | null;
+  /** When true the author is hidden in the UI while ownership is preserved. */
+  isAnonymous?: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
 export interface FertilizationCard {
   id: string;
   columnId: string;
@@ -473,6 +484,7 @@ export interface FertilizationCard {
   promotedTaskId?: string | null;
   factTag?: FactTag;
   pinnedAt?: number | null;
+  comments?: CardComment[];
 }
 
 export interface DreamCard extends FertilizationCard {

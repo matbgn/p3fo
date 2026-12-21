@@ -1912,7 +1912,17 @@
     "dragCard": "Glisser pour déplacer ou grouper",
     "dragGroup": "Glisser pour déplacer ou fusionner",
     "difficultyLabel": "Difficulté : {{level}}",
-    "columnLocked": "La colonne est verrouillée"
+    "columnLocked": "La colonne est verrouillée",
+    "comments": {
+      "title": "Commentaires",
+      "toggle": "Afficher les commentaires",
+      "empty": "Aucun commentaire pour le moment.",
+      "placeholder": "Écrire un commentaire...",
+      "add": "Ajouter le commentaire",
+      "anonymous": "Publier anonymement",
+      "edit": "Modifier le commentaire",
+      "delete": "Supprimer le commentaire"
+    }
   },
   "storyboard": {
     "difficultyTitle": "Difficulté : {{level}}"

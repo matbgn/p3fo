@@ -142,6 +142,8 @@ function cardChangedFields(
   if (!sameValue(current.offlineVotes, snapshot.offlineVotes)) fields.push('offlineVotes');
   if (!sameStringSet(current.linkedCardIds, snapshot.linkedCardIds)) fields.push('linkedCardIds');
   if (!sameValue(current.promotedTaskId, snapshot.promotedTaskId)) fields.push('promotedTaskId');
+  if (!sameValue(current.isAnonymous, snapshot.isAnonymous)) fields.push('isAnonymous');
+  if (!sameValue(current.comments, snapshot.comments)) fields.push('comments');
   if (currentMembership.get(current.id) !== snapshotMembership.get(snapshot.id)) {
     fields.push('group');
   }

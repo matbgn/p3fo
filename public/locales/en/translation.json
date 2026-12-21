@@ -1912,7 +1912,17 @@
     "dragCard": "Drag to move or group",
     "dragGroup": "Drag to move or merge",
     "difficultyLabel": "Difficulty: {{level}}",
-    "columnLocked": "Column is locked"
+    "columnLocked": "Column is locked",
+    "comments": {
+      "title": "Comments",
+      "toggle": "Show comments",
+      "empty": "No comments yet.",
+      "placeholder": "Write a comment...",
+      "add": "Add comment",
+      "anonymous": "Post anonymously",
+      "edit": "Edit comment",
+      "delete": "Delete comment"
+    }
   },
   "storyboard": {
     "difficultyTitle": "Difficulty: {{level}}"
