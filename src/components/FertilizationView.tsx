@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useScope } from '@/hooks/useScope';
 import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag, CardGroup } from '@/lib/persistence-types';
-import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
+import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, readCardDragId, removeCardFromGroups, uniqueIds, writeCardDragData, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
@@ -97,6 +97,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const [activeColumnId, setActiveColumnId] = useState<string | null>(null);
     const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
     const selectedCardIdSet = useMemo(() => new Set(selectedCardIds), [selectedCardIds]);
+    const [dragOverKey, setDragOverKey] = useState<string | null>(null);
 
     // Filter state
     const [filterState, setFilterState] = useState<FilterState>({
@@ -728,6 +729,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         toggleGroupSelection,
         groupHereFromCard,
         mergeSelectionIntoGroup,
+        groupCardsWithAnchor,
         ungroupCards,
         popCardFromGroupById,
         toggleGroupPinById,
@@ -1043,15 +1045,74 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         );
     };
 
-    const handleDragStart = (e: React.DragEvent, cardId: string) => e.dataTransfer.setData('cardId', cardId);
+    const draggedCardIdsFor = (e: React.DragEvent, cardId: string): string[] => {
+        try {
+            const raw = e.dataTransfer.getData('cardIds');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.every(id => typeof id === 'string')) {
+                    return uniqueIds(parsed);
+                }
+            }
+        } catch {
+            // Fall back to the single dragged card.
+        }
+        const selected = selectedCardIdSet.has(cardId) ? selectedCardIds : [cardId];
+        return uniqueIds([cardId, ...selected]);
+    };
+
+    const draggedIdsFromTransfer = (e: React.DragEvent, fallbackCardId?: string): string[] => {
+        const groupId = e.dataTransfer.getData('groupId');
+        if (groupId) {
+            const group = (boardState?.groups || []).find(g => g.id === groupId);
+            if (!group) return [];
+            const includeSelection = group.cardIds.some(id => selectedCardIdSet.has(id));
+            return includeSelection ? uniqueIds([...group.cardIds, ...selectedCardIds]) : group.cardIds;
+        }
+        const cardId = fallbackCardId || readCardDragId(e.dataTransfer);
+        return cardId ? draggedCardIdsFor(e, cardId) : [];
+    };
+
+    const handleDragStart = (e: React.DragEvent, cardId: string) => {
+        writeCardDragData(e.dataTransfer, cardId);
+        e.dataTransfer.setData('cardIds', JSON.stringify(draggedCardIdsFor(e, cardId)));
+    };
 
     const handleGroupDragStart = (e: React.DragEvent, groupId: string) =>
         writeGroupDragData(e.dataTransfer, groupId);
 
     const handleDragOver = (e: React.DragEvent) => e.preventDefault();
 
+    const handleDropOnCard = async (e: React.DragEvent, targetCardId: string) => {
+        if (!boardState) return;
+        setDragOverKey(null);
+        if (!isModerator) return;
+        const targetCard = boardState.cards.find(c => c.id === targetCardId);
+        if (!targetCard) return;
+        const targetColumn = boardState.columns.find(c => c.id === targetCard.columnId);
+        if (targetColumn?.isLocked) return;
+        const draggedIds = draggedIdsFromTransfer(e, targetCardId);
+        if (!draggedIds.some(id => id !== targetCardId)) return;
+        await groupCardsWithAnchor(targetCardId, draggedIds);
+    };
+
+    const handleDropOnGroup = async (e: React.DragEvent, groupId: string) => {
+        if (!boardState) return;
+        setDragOverKey(null);
+        if (!isModerator) return;
+        const group = (boardState.groups || []).find(g => g.id === groupId);
+        if (!group) return;
+        const targetColumn = boardState.columns.find(c => c.id === group.columnId);
+        if (targetColumn?.isLocked) return;
+        const draggedIds = draggedIdsFromTransfer(e);
+        if (draggedIds.some(id => !group.cardIds.includes(id))) {
+            await groupCardsWithAnchor(group.cardIds[0], draggedIds);
+        }
+    };
+
     const handleDrop = async (e: React.DragEvent, targetColumnId: string) => {
         e.preventDefault();
+        setDragOverKey(null);
         if (!boardState) return;
 
         const groupId = e.dataTransfer.getData('groupId');
@@ -1065,24 +1126,38 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             return;
         }
 
-        const cardId = e.dataTransfer.getData('cardId');
+        const cardId = readCardDragId(e.dataTransfer);
         if (!cardId) return;
         const card = boardState.cards.find(c => c.id === cardId);
         if (!card) return;
-        if (card.columnId === targetColumnId) return;
+        if (!isModerator && card.authorId !== currentUserId) return;
+        const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
+        if (targetColumn?.isLocked) return;
+
+        const idsToMove = (isModerator ? draggedCardIdsFor(e, cardId) : [cardId])
+            .filter(id => boardState.cards.some(c => c.id === id));
+        const movingCards = boardState.cards.filter(c => idsToMove.includes(c.id));
+        if (movingCards.length === 0) return;
+        if (movingCards.every(c => c.columnId === targetColumnId)) return;
 
         if (targetColumnId === 'priorities') {
-            await promoteGroupCards([card], targetColumnId);
+            const arriving = movingCards.filter(c => c.columnId !== targetColumnId);
+            await promoteGroupCards(arriving, targetColumnId);
         }
+        const nextGroups = idsToMove.reduce(
+            (groups, id) => removeCardFromGroups(groups, id),
+            boardState.groups || []
+        );
         await saveBoard({
             ...boardState,
             // Reuse the shared relocation mapping so a single-card drop and a
             // group move stay one source of truth.
-            cards: relocateGroupMembers(boardState, [cardId], targetColumnId),
-            // Dropping a card individually detaches it from any group, so a card
-            // that a filter exposed outside its group cannot remain a hidden
-            // member (which would otherwise pull it back on the next render).
-            groups: removeCardFromGroups(boardState.groups || [], cardId),
+            cards: relocateGroupMembers(boardState, idsToMove, targetColumnId),
+            // Dropping cards individually detaches them from any group, so a
+            // card that a filter exposed outside its group cannot remain a
+            // hidden member (which would otherwise pull it back on the next
+            // render).
+            groups: nextGroups,
         });
     };
 
@@ -1519,7 +1594,11 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 onToggleSelect={inGroup ? undefined : () => toggleCardSelection(card.id)}
                                 onGroupHere={inGroup ? undefined : () => groupHereFromCard(card.id)}
                                 onDragStart={(e) => handleDragStart(e, card.id)}
-                                isDraggable={!column.isLocked && !linkingCardId && !inGroup}
+                                isDraggable={(!!isModerator || card.authorId === currentUserId) && !column.isLocked && !linkingCardId && !inGroup}
+                                onDropOnCard={inGroup ? undefined : (e) => handleDropOnCard(e, card.id)}
+                                onDragEnterCard={() => setDragOverKey(`card-${card.id}`)}
+                                onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
+                                isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
                                 columnMaxScore={colMaxScore}
                                 mjLabels={column.mjLabels}
                                 factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}
@@ -1551,6 +1630,10 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                         onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                                         onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
                                         onDragStart={(e) => handleGroupDragStart(e, item.group.id)}
+                                        onDropOnGroup={(e) => handleDropOnGroup(e, item.group.id)}
+                                        onDragEnterGroup={() => setDragOverKey(`group-${item.group.id}`)}
+                                        onDragLeaveGroup={() => setDragOverKey(prev => (prev === `group-${item.group.id}` ? null : prev))}
+                                        isDropTarget={dragOverKey === `group-${item.group.id}`}
                                         renderCard={(card) => renderCardView(card, true)}
                                     />
                                 ) : (

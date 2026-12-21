@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { CardGroup } from '@/lib/persistence-types';
-import { CheckCircle2, Circle, Layers, Pin, PinOff, X } from 'lucide-react';
+import { CheckCircle2, Circle, GripVertical, Layers, Pin, PinOff, X } from 'lucide-react';
 
 export interface CardGroupViewProps<T extends { id: string }> {
     group: CardGroup;
@@ -17,6 +17,10 @@ export interface CardGroupViewProps<T extends { id: string }> {
     onToggleSelect?: () => void;
     onGroupHere?: () => void;
     onDragStart: (e: React.DragEvent) => void;
+    onDropOnGroup?: (e: React.DragEvent) => void;
+    onDragEnterGroup?: (e: React.DragEvent) => void;
+    onDragLeaveGroup?: (e: React.DragEvent) => void;
+    isDropTarget?: boolean;
     renderCard: (card: T) => React.ReactNode;
 }
 
@@ -38,9 +42,22 @@ export function CardGroupView<T extends { id: string }>({
     onToggleSelect,
     onGroupHere,
     onDragStart,
+    onDropOnGroup,
+    onDragEnterGroup,
+    onDragLeaveGroup,
+    isDropTarget = false,
     renderCard,
 }: CardGroupViewProps<T>) {
     const { t } = useTranslation();
+    const [dragArmed, setDragArmed] = useState(false);
+
+    useEffect(() => {
+        if (!dragArmed) return;
+        const disarm = () => setDragArmed(false);
+        window.addEventListener('mouseup', disarm);
+        return () => window.removeEventListener('mouseup', disarm);
+    }, [dragArmed]);
+
     const canManage = isModerator && isDraggable;
     // Only offer "merge selection" when the selection contains at least one card
     // outside this group; otherwise the action would merge the group into itself.
@@ -51,13 +68,46 @@ export function CardGroupView<T extends { id: string }>({
     return (
         <div
             data-group-id={group.id}
-            draggable={isDraggable}
-            onDragStart={onDragStart}
+            draggable={isDraggable && dragArmed}
+            onDragStart={(e) => {
+                onDragStart(e);
+                setDragArmed(false);
+            }}
+            onDragEnd={() => setDragArmed(false)}
+            onDragEnter={onDragEnterGroup}
+            onDragOver={(e) => {
+                if (!onDropOnGroup) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+            }}
+            onDragLeave={onDragLeaveGroup}
+            onDrop={(e) => {
+                if (!onDropOnGroup) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onDropOnGroup(e);
+            }}
             className={`relative rounded-lg border-2 border-dashed bg-muted/20 p-2 space-y-2 transition-colors ${
                 group.pinnedAt != null ? 'border-amber-400/70' : 'border-border'
-            } ${isSelected ? 'border-emerald-400' : ''}`}
+            } ${isSelected ? 'border-emerald-400' : ''}
+            ${isDropTarget ? 'ring-2 ring-sky-400 border-sky-400 bg-sky-50/60 dark:bg-sky-900/20' : ''}`}
             style={columnColor ? { borderTopColor: columnColor } : undefined}
         >
+            {isDraggable && (
+                <div
+                    className="absolute -top-3 left-1/2 -translate-x-1/2 z-20 cursor-grab active:cursor-grabbing rounded-full border bg-background px-1 text-muted-foreground shadow-sm hover:text-foreground"
+                    title={t('board.dragGroup')}
+                    aria-label={t('board.dragGroup')}
+                    onMouseDown={(e) => {
+                        e.stopPropagation();
+                        setDragArmed(true);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    <GripVertical className="h-3 w-3" />
+                </div>
+            )}
             <div className="flex items-center justify-between gap-1" onClick={(e) => e.stopPropagation()}>
                 <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
                     <Layers className="h-3.5 w-3.5" aria-hidden="true" />

@@ -7,9 +7,11 @@ import {
   mergeIntoGroup,
   moveGroupToColumn,
   popCardFromGroup,
+  readCardDragId,
   removeCardFromGroups,
   toggleGroupPin,
   ungroup,
+  writeCardDragData,
 } from './board-groups';
 
 const group = (overrides: Partial<CardGroup> = {}): CardGroup => ({
@@ -150,6 +152,19 @@ describe('board groups', () => {
       return value(b) - value(a);
     });
     expect(items[0].kind).toBe('group');
+  });
+
+  it('writes and reads a consistent card drag payload', () => {
+    const store: Record<string, string> = {};
+    const transfer = {
+      setData: (key: string, value: string) => {
+        store[key] = value;
+      },
+      getData: (key: string) => store[key] || '',
+    } as unknown as DataTransfer;
+    writeCardDragData(transfer, 'card-1');
+    expect(store).toEqual({ cardId: 'card-1', 'text/plain': 'card-1' });
+    expect(readCardDragId(transfer)).toBe('card-1');
   });
 
   it('resolves group members from all cards, not just the displayed column', () => {

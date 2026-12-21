@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DreamBoardEntity, DreamColumn, TimeFrame, DreamCard, CardGroup } from '@/lib/persistence-types';
-import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
+import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, readCardDragId, removeCardFromGroups, uniqueIds, writeCardDragData, writeGroupDragData } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useScope } from '@/hooks/useScope';
@@ -216,6 +216,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const [activeColumnId, setActiveColumnId] = useState<string | null>(null);
   const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
   const selectedCardIdSet = useMemo(() => new Set(selectedCardIds), [selectedCardIds]);
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
 
   // Card Editing State
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
@@ -936,6 +937,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     toggleGroupSelection,
     groupHereFromCard,
     mergeSelectionIntoGroup,
+    groupCardsWithAnchor,
     ungroupCards,
     popCardFromGroupById,
     toggleGroupPinById,
@@ -980,42 +982,106 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   }, [boardState, currentUserId, saveBoard]);
 
   // Drag & Drop
-  const handleDragStart = (e: React.DragEvent, cardId: string) => e.dataTransfer.setData('text/plain', cardId);
+  const isColumnLocked = useCallback((columnId: string): boolean => {
+    if (boardState?.isTimelineExpanded) return false;
+    return !!boardState?.columns.find(c => c.id === columnId)?.isLocked;
+  }, [boardState]);
+
+  const draggedCardIdsFor = (e: React.DragEvent, cardId: string): string[] => {
+    try {
+      const raw = e.dataTransfer.getData('cardIds');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.every(id => typeof id === 'string')) {
+          return uniqueIds(parsed);
+        }
+      }
+    } catch {
+      // Fall back to the single dragged card.
+    }
+    const selected = selectedCardIdSet.has(cardId) ? selectedCardIds : [cardId];
+    return uniqueIds([cardId, ...selected]);
+  };
+
+  const draggedIdsFromTransfer = (e: React.DragEvent, fallbackCardId?: string): string[] => {
+    const groupId = e.dataTransfer.getData('groupId');
+    if (groupId) {
+      const group = (boardState?.groups || []).find(g => g.id === groupId);
+      if (!group) return [];
+      const includeSelection = group.cardIds.some(id => selectedCardIdSet.has(id));
+      return includeSelection ? uniqueIds([...group.cardIds, ...selectedCardIds]) : group.cardIds;
+    }
+    const cardId = fallbackCardId || readCardDragId(e.dataTransfer);
+    return cardId ? draggedCardIdsFor(e, cardId) : [];
+  };
+
+  const handleDragStart = (e: React.DragEvent, cardId: string) => {
+    writeCardDragData(e.dataTransfer, cardId);
+    e.dataTransfer.setData('cardIds', JSON.stringify(draggedCardIdsFor(e, cardId)));
+  };
 
   const handleGroupDragStart = (e: React.DragEvent, groupId: string) =>
     writeGroupDragData(e.dataTransfer, groupId);
 
   const handleDragOver = (e: React.DragEvent) => e.preventDefault();
 
+  const handleDropOnCard = async (e: React.DragEvent, targetCardId: string) => {
+    if (!boardState) return;
+    setDragOverKey(null);
+    if (!isModerator) return;
+    const targetCard = boardState.cards.find(c => c.id === targetCardId);
+    if (!targetCard) return;
+    const targetColumnId = effectiveColumnForCard(targetCard);
+    if (isColumnLocked(targetColumnId)) return;
+    const draggedIds = draggedIdsFromTransfer(e, targetCardId);
+    if (!draggedIds.some(id => id !== targetCardId)) return;
+    await groupCardsWithAnchor(targetCardId, draggedIds);
+  };
+
+  const handleDropOnGroup = async (e: React.DragEvent, groupId: string) => {
+    if (!boardState) return;
+    setDragOverKey(null);
+    if (!isModerator) return;
+    const group = (boardState.groups || []).find(g => g.id === groupId);
+    if (!group || isColumnLocked(group.columnId)) return;
+    const draggedIds = draggedIdsFromTransfer(e);
+    if (draggedIds.some(id => !group.cardIds.includes(id))) {
+      await groupCardsWithAnchor(group.cardIds[0], draggedIds);
+    }
+  };
+
   const handleDrop = async (e: React.DragEvent, targetColumnId: string) => {
     e.preventDefault();
+    setDragOverKey(null);
     if (!boardState) return;
 
     const groupId = e.dataTransfer.getData('groupId');
     if (groupId) {
-      const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
-      const targetLocked = boardState.isTimelineExpanded ? false : targetColumn?.isLocked;
-      if (targetLocked) return;
+      if (isColumnLocked(targetColumnId)) return;
       await moveGroupToColumnById(groupId, targetColumnId);
       return;
     }
 
-    const cardId = e.dataTransfer.getData('text/plain');
+    const cardId = readCardDragId(e.dataTransfer);
     if (!cardId) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (!card) return;
+    if (!isModerator && card.authorId !== currentUserId) return;
+    if (isColumnLocked(targetColumnId)) return;
 
-    const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
-    const targetLocked = boardState.isTimelineExpanded ? false : targetColumn?.isLocked;
-    if (targetLocked) return;
+    const draggedIds = draggedIdsForMove(e, cardId);
+    const idsToMove = draggedIds.filter(id => boardState.cards.some(c => c.id === id));
+    if (idsToMove.length === 0) return;
 
     const newState = {
       ...boardState,
-      // Dropping a card individually detaches it from any group, so a card that
-      // a filter exposed outside its group cannot remain a hidden member.
-      groups: removeCardFromGroups(boardState.groups || [], cardId),
+      // Dropping cards individually detaches them from any group, so a card
+      // that a filter exposed outside its group cannot remain a hidden member.
+      groups: idsToMove.reduce((groups, id) => removeCardFromGroups(groups, id), boardState.groups || []),
       // In the timeline view a drop changes only the card's time frame, never
       // its native column, so collapsing the view restores its category.
       cards: boardState.cards.map(card => {
-        if (card.id !== cardId) return card;
+        if (!idsToMove.includes(card.id)) return card;
         if (boardState.isTimelineExpanded) {
           const timeFrame = COLUMN_TO_TIMEFRAME[targetColumnId];
           return timeFrame ? { ...card, timeFrame } : card;
@@ -1025,6 +1091,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     };
     await saveBoard(newState);
   };
+
+  function draggedIdsForMove(e: React.DragEvent, cardId: string): string[] {
+    if (!isModerator) return [cardId];
+    return draggedCardIdsFor(e, cardId);
+  }
 
   // Filter Logic
   const filteredCards = useMemo(() => {
@@ -1670,7 +1741,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                   onToggleSelect={inGroup ? undefined : () => toggleCardSelection(card.id)}
                   onGroupHere={inGroup ? undefined : () => groupHereFromCard(card.id)}
                   onDragStart={(e) => handleDragStart(e, card.id)}
-                  isDraggable={!displayColumn.isLocked && !linkingCardId && !inGroup}
+                  isDraggable={(!!isModerator || card.authorId === currentUserId) && !displayColumn.isLocked && !linkingCardId && !inGroup}
+                  onDropOnCard={inGroup ? undefined : (e) => handleDropOnCard(e, card.id)}
+                  onDragEnterCard={() => setDragOverKey(`card-${card.id}`)}
+                  onDragLeaveCard={() => setDragOverKey(prev => (prev === `card-${card.id}` ? null : prev))}
+                  isDropTarget={!inGroup && dragOverKey === `card-${card.id}`}
                   columnMaxScore={colMaxScore}
                   mjLabels={column.mjLabels}
                 />
@@ -1700,6 +1775,10 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                       onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                       onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
                       onDragStart={(e) => handleGroupDragStart(e, item.group.id)}
+                      onDropOnGroup={(e) => handleDropOnGroup(e, item.group.id)}
+                      onDragEnterGroup={() => setDragOverKey(`group-${item.group.id}`)}
+                      onDragLeaveGroup={() => setDragOverKey(prev => (prev === `group-${item.group.id}` ? null : prev))}
+                      isDropTarget={dragOverKey === `group-${item.group.id}`}
                       renderCard={(card) => renderCardView(card, true)}
                     />
                   ) : (

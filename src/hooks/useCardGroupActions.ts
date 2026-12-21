@@ -56,6 +56,16 @@ export interface CardGroupActions {
   toggleGroupSelection: (cardIds: string[]) => void;
   groupHereFromCard: (anchorCardId: string) => Promise<void>;
   mergeSelectionIntoGroup: (groupId: string) => Promise<void>;
+  /**
+   * Merge the given cards into an existing group. Used by drag-to-group where
+   * the dragged card/group is not necessarily part of the selection state.
+   */
+  mergeCardsIntoGroupById: (groupId: string, cardIds: string[]) => Promise<void>;
+  /**
+   * Drop cards onto an anchor card. Creates a group when the anchor is
+   * ungrouped, or merges into the anchor's group when it already belongs to one.
+   */
+  groupCardsWithAnchor: (anchorCardId: string, draggedCardIds: string[]) => Promise<void>;
   ungroupCards: (groupId: string) => Promise<void>;
   popCardFromGroupById: (groupId: string, cardId: string) => Promise<void>;
   toggleGroupPinById: (groupId: string) => Promise<void>;
@@ -135,16 +145,21 @@ export function useCardGroupActions<
     });
   }, [boardState, getColumnId, isModerator, promoteNewlyArriving, relocateCards, saveBoard, selectedCardIds, setSelectedCardIds]);
 
-  const mergeSelectionIntoGroup = useCallback(async (groupId: string) => {
+  const mergeCardsIntoGroupById = useCallback(async (groupId: string, cardIds: string[]) => {
     if (!boardState || !isModerator) return;
     const group = (boardState.groups || []).find(g => g.id === groupId);
     if (!group) return;
-    const memberIds = uniqueIds([...group.cardIds, ...selectedCardIds]).filter(id =>
-      boardState.cards.some(c => c.id === id)
+    const existing = new Set(group.cardIds);
+    const incoming = uniqueIds(cardIds).filter(
+      id => !existing.has(id) && boardState.cards.some(c => c.id === id)
     );
+    if (incoming.length === 0) return;
+    const memberIds = uniqueIds([...group.cardIds, ...incoming]);
     if (memberIds.length < 2) return;
-    const nextGroups = mergeIntoGroup(boardState.groups || [], groupId, selectedCardIds);
-    setSelectedCardIds([]);
+    const nextGroups = mergeIntoGroup(boardState.groups || [], groupId, incoming);
+    if (incoming.some(id => selectedCardIds.includes(id))) {
+      setSelectedCardIds(prev => prev.filter(id => !incoming.includes(id)));
+    }
     await promoteNewlyArriving(boardState, memberIds, group.columnId);
     await saveBoard({
       ...boardState,
@@ -152,6 +167,49 @@ export function useCardGroupActions<
       groups: nextGroups,
     });
   }, [boardState, isModerator, promoteNewlyArriving, relocateCards, saveBoard, selectedCardIds, setSelectedCardIds]);
+
+  const mergeSelectionIntoGroup = useCallback(async (groupId: string) => {
+    await mergeCardsIntoGroupById(groupId, selectedCardIds);
+    if (boardState && isModerator) {
+      const group = (boardState.groups || []).find(g => g.id === groupId);
+      if (group && selectedCardIds.length > 0) setSelectedCardIds([]);
+    }
+  }, [boardState, isModerator, mergeCardsIntoGroupById, selectedCardIds, setSelectedCardIds]);
+
+  const groupCardsWithAnchor = useCallback(async (anchorCardId: string, draggedCardIds: string[]) => {
+    if (!boardState || !isModerator) return;
+    const anchor = boardState.cards.find(c => c.id === anchorCardId);
+    if (!anchor) return;
+    const memberIds = uniqueIds([anchorCardId, ...draggedCardIds]).filter(id =>
+      boardState.cards.some(c => c.id === id)
+    );
+    if (memberIds.length < 2) return;
+
+    const existingGroup = (boardState.groups || []).find(g => g.cardIds.includes(anchorCardId));
+    if (existingGroup) {
+      await mergeCardsIntoGroupById(existingGroup.id, draggedCardIds);
+      return;
+    }
+
+    const columnId = getColumnId(anchor, boardState);
+    const columnCards = boardState.cards.filter(c => getColumnId(c, boardState) === columnId);
+    const anchorIndex = columnCards.findIndex(c => c.id === anchorCardId);
+    const nextGroups = createGroup(boardState.groups || [], {
+      id: crypto.randomUUID(),
+      cardIds: memberIds,
+      columnId,
+      position: anchorIndex < 0 ? columnCards.length : anchorIndex,
+    });
+    if (draggedCardIds.some(id => selectedCardIds.includes(id))) {
+      setSelectedCardIds(prev => prev.filter(id => !draggedCardIds.includes(id)));
+    }
+    await promoteNewlyArriving(boardState, memberIds, columnId);
+    await saveBoard({
+      ...boardState,
+      cards: relocateCards ? relocateCards(boardState, memberIds, columnId) : boardState.cards,
+      groups: nextGroups,
+    });
+  }, [boardState, getColumnId, isModerator, mergeCardsIntoGroupById, promoteNewlyArriving, relocateCards, saveBoard, selectedCardIds, setSelectedCardIds]);
 
   const ungroupCards = useCallback(async (groupId: string) => {
     if (!boardState || !isModerator) return;
@@ -191,6 +249,8 @@ export function useCardGroupActions<
     toggleGroupSelection,
     groupHereFromCard,
     mergeSelectionIntoGroup,
+    mergeCardsIntoGroupById,
+    groupCardsWithAnchor,
     ungroupCards,
     popCardFromGroupById,
     toggleGroupPinById,

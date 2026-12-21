@@ -1897,6 +1897,8 @@
       "pin": "Pin group to top",
       "unpin": "Unpin group"
     },
+    "dragCard": "Drag to move or group",
+    "dragGroup": "Drag to move or merge",
     "difficultyLabel": "Difficulty: {{level}}"
   },
   "storyboard": {

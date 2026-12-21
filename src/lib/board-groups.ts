@@ -67,6 +67,19 @@ export const writeGroupDragData = (dataTransfer: DataTransfer, groupId: string):
   dataTransfer.setData('text/plain', groupId);
 };
 
+/**
+ * Write the drag payload that identifies a card. Both board views and the
+ * drop-on-card merge path read the same keys, so a card drag cannot be
+ * recognized in one view and silently ignored in the other.
+ */
+export const writeCardDragData = (dataTransfer: DataTransfer, cardId: string): void => {
+  dataTransfer.setData('cardId', cardId);
+  dataTransfer.setData('text/plain', cardId);
+};
+
+export const readCardDragId = (dataTransfer: DataTransfer): string =>
+  dataTransfer.getData('cardId') || dataTransfer.getData('text/plain');
+
 export const resolveGroupCards = <T extends { id: string }>(
   group: CardGroup,
   cards: T[] | Map<string, T>

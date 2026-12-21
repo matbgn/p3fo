@@ -53,6 +53,7 @@ import {
     CheckCircle2,
     Circle,
     Layers,
+    GripVertical,
 } from 'lucide-react';
 import { MJ_SCALE } from './constants';
 import { shouldShowGroupHere } from '@/lib/board-groups';
@@ -101,6 +102,11 @@ export interface CardViewProps {
 
     onDragStart: (e: React.DragEvent) => void;
     isDraggable: boolean;
+    /** Drop target events used to merge cards/groups by dropping onto a card. */
+    onDropOnCard?: (e: React.DragEvent) => void;
+    onDragEnterCard?: (e: React.DragEvent) => void;
+    onDragLeaveCard?: (e: React.DragEvent) => void;
+    isDropTarget?: boolean;
 
     tags?: { label: string; color?: string; icon?: React.ReactNode; className?: string }[];
     columnMaxScore?: number;
@@ -138,6 +144,10 @@ export const CardView: React.FC<CardViewProps> = ({
     onGroupHere,
     onDragStart,
     isDraggable,
+    onDropOnCard,
+    onDragEnterCard,
+    onDragLeaveCard,
+    isDropTarget = false,
     tags = [],
     columnMaxScore,
     mjLabels,
@@ -149,6 +159,14 @@ export const CardView: React.FC<CardViewProps> = ({
     const [editContent, setEditContent] = useState(card.content);
     const [offlineVotesOpen, setOfflineVotesOpen] = useState(false);
     const [localOfflineVotes, setLocalOfflineVotes] = useState<Record<string, number>>(card.offlineVotes || {});
+    const [dragArmed, setDragArmed] = useState(false);
+
+    useEffect(() => {
+        if (!dragArmed) return;
+        const disarm = () => setDragArmed(false);
+        window.addEventListener('mouseup', disarm);
+        return () => window.removeEventListener('mouseup', disarm);
+    }, [dragArmed]);
 
     useEffect(() => {
         setEditContent(card.content);
@@ -381,8 +399,26 @@ export const CardView: React.FC<CardViewProps> = ({
     return (
         <div
             data-card-id={card.id}
-            draggable={isDraggable}
-            onDragStart={onDragStart}
+            draggable={isDraggable && dragArmed}
+            onDragStart={(e) => {
+                onDragStart(e);
+                setDragArmed(false);
+            }}
+            onDragEnd={() => setDragArmed(false)}
+            onDragEnter={onDragEnterCard}
+            onDragOver={(e) => {
+                if (!onDropOnCard) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+            }}
+            onDragLeave={onDragLeaveCard}
+            onDrop={(e) => {
+                if (!onDropOnCard) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onDropOnCard(e);
+            }}
             onClick={(e) => {
                 if (linkingCardId && card.id !== linkingCardId && !isHiddenFromUser) {
                     onToggleLink();
@@ -394,8 +430,23 @@ export const CardView: React.FC<CardViewProps> = ({
                 ${isLinkedToLinkingCard ? 'ring-2 ring-yellow-400 bg-yellow-50 dark:bg-yellow-900/20' : ''} 
                 ${linkingCardId && !isLinkingSource && !isHiddenFromUser ? 'cursor-pointer hover:ring-2 hover:ring-blue-300' : ''}
                 ${isSelected ? 'ring-2 ring-emerald-400 border-emerald-300' : ''}
+                ${isDropTarget ? 'ring-2 ring-sky-400 border-sky-300 bg-sky-50/60 dark:bg-sky-900/20' : ''}
             `}
         >
+            {isDraggable && (
+                <div
+                    className="absolute -top-3 left-1/2 -translate-x-1/2 z-20 cursor-grab active:cursor-grabbing rounded-full border bg-background px-1 text-muted-foreground shadow-sm hover:text-foreground"
+                    title={t('board.dragCard')}
+                    aria-label={t('board.dragCard')}
+                    onMouseDown={(e) => {
+                        e.stopPropagation();
+                        setDragArmed(true);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    <GripVertical className="h-3 w-3" />
+                </div>
+            )}
             {showSelectControls && (
                 <div
                     className="absolute -top-2 -left-2 z-10 flex items-center gap-0.5 rounded-full border bg-background px-0.5 py-0.5 shadow-sm"

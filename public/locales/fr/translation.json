@@ -1897,6 +1897,8 @@
       "pin": "Épingler le groupe en haut",
       "unpin": "Désépingler le groupe"
     },
+    "dragCard": "Glisser pour déplacer ou grouper",
+    "dragGroup": "Glisser pour déplacer ou fusionner",
     "difficultyLabel": "Difficulté : {{level}}"
   },
   "storyboard": {
