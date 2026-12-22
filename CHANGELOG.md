@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.2.0 (2026-12-22)
+
+### Features
+
+- **board:** add printable board export with comment and author options (ea9be25)
+- **board:** add column rename, color picker, and drag reorder (35cd1ba)
+- **board:** add comments shortcut to offline-vote panel (04aae00)
+- **board:** show live participant roster from presence (f39ace4)
+- **board:** add card comments with anonymous option (01d2a64)
+- **board:** preserve anonymous card ownership while hiding author (abc4464)
+- **board:** enforce column locks on card mutations (b68cb43)
+- **board:** confirm destructive actions and delete groups atomically (9e6496b)
+- **board:** drag cards and groups to move or merge (52edea4)
+
+### Bug Fixes
+
+- **board:** hide group pin action while column is locked (5f17090)
+- **collaboration:** terminate slow WebSocket clients with excess backpressure (22e3108)
+- **types:** remove duplicate columnOrder field (bb62d7f)
+
+---
+
 ## v1.1.0 (2026-12-14)
 
 ### Features
@@ -137,9 +159,5 @@
 
 - **common:** add dedicated all-day due time for tasks (d432ef3)
 - **planner:** clear planned and due times in the UI (53fe839)
-
----
-
-## v0.39.2 (2026-11-08)
 
 ---
