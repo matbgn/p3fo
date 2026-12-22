@@ -11,6 +11,8 @@ import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
+import { normalizeCardOwnerFields } from '../src/lib/board-cards.js';
+import { parseSingleClientAwarenessFrame } from '../src/lib/awareness-guard.js';
 import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity, UserSettingsEntity } from '../src/lib/persistence-types.js';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
 import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
@@ -3298,6 +3300,38 @@ app.delete('/api/filters', async (req: Request, res: Response) => {
   }
 });
 
+const normalizeBoardBodyCards = (body: Record<string, unknown>): void => {
+  if (!Array.isArray(body.cards)) return;
+  body.cards = body.cards.map(card =>
+    card && typeof card === 'object'
+      ? normalizeCardOwnerFields(
+          card as {
+            authorId?: string | null;
+            isAnonymous?: boolean;
+            ownerId?: string | null;
+          },
+        )
+      : card,
+  );
+};
+
+/**
+ * Apply the board-write normalisations shared by both board PUT routes: keep a
+ * previously saved custom column order when an older client omits it (reading
+ * only the stored order, not the whole board), and repair owner fields written
+ * by pre-deploy clients during a rolling deploy.
+ */
+const preserveBoardWriteFields = async (
+  body: Record<string, unknown>,
+  readColumnOrder: () => Promise<string[] | undefined>,
+): Promise<void> => {
+  if (body.columnOrder === undefined) {
+    const columnOrder = await readColumnOrder();
+    if (Array.isArray(columnOrder)) body.columnOrder = columnOrder;
+  }
+  normalizeBoardBodyCards(body);
+};
+
 // Fertilization Board routes
 app.get('/api/fertilization-board', async (req: Request, res: Response) => {
   try {
@@ -3321,6 +3355,7 @@ app.put('/api/fertilization-board', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedWrite(access, 'boards.fertilization', 'write', req, res, 'Invalid scope for board state');
     if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    await preserveBoardWriteFields(body, () => db.getFertilizationBoardColumnOrder(scopeId));
     await db.updateFertilizationBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
@@ -3353,6 +3388,7 @@ app.put('/api/dream-board', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedWrite(access, 'boards.dream', 'write', req, res, 'Invalid scope for board state');
     if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    await preserveBoardWriteFields(body, () => db.getDreamBoardColumnOrder(scopeId));
     await db.updateDreamBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
@@ -8660,6 +8696,18 @@ const WS_SLOW_CLIENT_BUFFER_BYTES = Math.max(
 );
 const WS_BACKPRESSURE_CHECK_MS = 5000;
 const WS_OPEN = 1;
+// Awareness is peer-controlled; cap each awareness frame so a single client
+// cannot force the server and every viewer to retain an unbounded payload.
+// Matches the client-side 512 KiB logo bound plus JSON/awareness overhead.
+const MAX_AWARENESS_MESSAGE_BYTES = 1024 * 1024;
+// Bound the transport itself so an oversized frame is rejected by `ws` before
+// it is buffered in memory. Sync updates may carry a whole board, so this is
+// larger than the awareness cap; override with P3FO_WS_MAX_PAYLOAD_BYTES.
+const WS_MAX_PAYLOAD_BYTES = Math.max(
+  MAX_AWARENESS_MESSAGE_BYTES,
+  Number.parseInt(process.env.P3FO_WS_MAX_PAYLOAD_BYTES || '', 10) ||
+    16 * 1024 * 1024,
+);
 
 /**
  * Stop accepting new HTTP connections and drain in-flight requests, but never
@@ -8859,7 +8907,7 @@ async function startServer() {
     })();
 
     // Attach WebSocket server
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
     wsServer = wss;
 
     server.on('upgrade', async (request, socket, head) => {
@@ -8975,39 +9023,52 @@ async function startServer() {
       };
       const canWrite = wsAuth.p3foCanWrite !== false;
       const allowAwareness = wsAuth.p3foAllowAwareness === true;
-      if (!canWrite) {
-        const originalEmit = ws.emit.bind(ws);
-        ws.emit = ((event: string | symbol, ...args: unknown[]) => {
-          if (event === 'message') {
-            const raw = args[0];
-            // `setupWSConnection` sets `ws.binaryType = 'arraybuffer'` after this
-            // override is installed, so binary frames arrive as an ArrayBuffer
-            // (not a Uint8Array). Normalize every binary payload before
-            // inspecting it, otherwise the `instanceof Uint8Array` check is
-            // always false and the read-only gate silently forwards updates.
-            let data: Uint8Array | null = null;
-            if (raw instanceof Uint8Array) {
-              data = raw;
-            } else if (raw instanceof ArrayBuffer) {
-              data = new Uint8Array(raw);
-            } else if (ArrayBuffer.isView(raw)) {
-              data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-            }
-            // Allow sync step 1 ([0,0], a read request that asks the server for
-            // the current document state). Block everything else that can
-            // mutate shared state: sync step 2 and sync updates ([0,1]/[0,2])
-            // carry Yjs updates, and awareness messages ([1,...]) write
-            // presence state. Presence rooms opt awareness back in
-            // (`p3foAllowAwareness`): the room carries no resource maps, so a
-            // scope reader may publish awareness without a content write.
-            if (data && data.length >= 2) {
-              if (data[0] === 0 && data[1] !== 0) return false;
-              if (data[0] === 1 && !allowAwareness) return false;
+      const originalEmit = ws.emit.bind(ws);
+      let boundAwarenessClientId: number | null = null;
+      ws.emit = ((event: string | symbol, ...args: unknown[]) => {
+        if (event === 'message') {
+          const raw = args[0];
+          // `setupWSConnection` sets `ws.binaryType = 'arraybuffer'` after this
+          // override is installed, so binary frames arrive as an ArrayBuffer
+          // (not a Uint8Array). Normalize every binary payload before
+          // inspecting it, otherwise the `instanceof Uint8Array` check is
+          // always false and the read-only gate silently forwards updates.
+          let data: Uint8Array | null = null;
+          if (raw instanceof Uint8Array) {
+            data = raw;
+          } else if (raw instanceof ArrayBuffer) {
+            data = new Uint8Array(raw);
+          } else if (ArrayBuffer.isView(raw)) {
+            data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+          }
+          // Awareness is peer-controlled: bound each frame, require it to
+          // carry exactly one client id, and bind that id to this connection
+          // so a peer cannot accumulate unbounded presence state through
+          // repeated or spoofed client ids.
+          if (data && data[0] === 1) {
+            if (data.length > MAX_AWARENESS_MESSAGE_BYTES) return false;
+            const update = parseSingleClientAwarenessFrame(data);
+            if (!update) return false;
+            if (boundAwarenessClientId === null) {
+              boundAwarenessClientId = update.clientId;
+            } else if (update.clientId !== boundAwarenessClientId) {
+              return false;
             }
           }
-          return originalEmit(event, ...args);
-        }) as typeof ws.emit;
-      }
+          // Allow sync step 1 ([0,0], a read request that asks the server for
+          // the current document state). Block everything else that can
+          // mutate shared state: sync step 2 and sync updates ([0,1]/[0,2])
+          // carry Yjs updates, and awareness messages ([1,...]) write
+          // presence state. Presence rooms opt awareness back in
+          // (`p3foAllowAwareness`): the room carries no resource maps, so a
+          // scope reader may publish awareness without a content write.
+          if (!canWrite && data && data.length >= 2) {
+            if (data[0] === 0 && data[1] !== 0) return false;
+            if (data[0] === 1 && !allowAwareness) return false;
+          }
+        }
+        return originalEmit(event, ...args);
+      }) as typeof ws.emit;
 
       // Vote rooms (circle-scoped and public) keep the blind-reveal and
       // legacy-token scrubs. Attach them before the client's first sync so the

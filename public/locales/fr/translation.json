@@ -1374,7 +1374,7 @@
     "printDescription": "Choisissez ce qu'il faut inclure dans la vue imprimable. Utilisez la boîte d'impression de votre navigateur pour enregistrer en PDF.",
     "printIncludeComments": "Inclure les commentaires",
     "printIncludeAuthors": "Inclure les noms des auteurs",
-    "printAnonymousNote": "Les cartes et commentaires anonymes ne révèlent jamais leur auteur.",
+    "printAnonymousNote": "Les cartes et commentaires anonymes masquent les noms d'auteurs uniquement dans l'interface et les impressions. La propriété interne est conservée pour l'édition et peut toujours être récupérée depuis les données partagées du tableau ou l'API des instantanés.",
     "printNow": "Imprimer"
   },
   "boardHistory": {
@@ -1862,6 +1862,7 @@
     "addCard": "Ajouter Carte",
     "addCardWithName": "Ajouter une carte avec votre nom",
     "addAnonymousCard": "Ajouter une carte anonyme",
+    "anonymousUiOnlyNote": "Nom masqué uniquement dans l'interface. La propriété interne est conservée pour l'édition et peut toujours être lue depuis les données partagées du tableau ou l'API.",
     "noCards": "Aucune carte dans cette colonne.",
     "noVotesCastYet": "Aucun vote pour l'instant",
     "voters": "votants",
@@ -1934,13 +1935,22 @@
       "online": "{{count}} en ligne",
       "online_one": "1 en ligne",
       "you": "vous",
-      "moderator": "Modérateur",
       "inactive": "Inactif",
       "cardsCount": "{{count}} cartes",
       "cardsCount_one": "1 carte"
     },
     "reorderColumn": "Glisser pour réordonner la colonne",
-    "changeColumnColor": "Changer la couleur de la colonne"
+    "changeColumnColor": "Changer la couleur de la colonne",
+    "filters": "Filtres",
+    "controls": "Contrôles",
+    "exitFocus": "Quitter le focus",
+    "exitFocusTitle": "Quitter le mode focus (F11 ou Échap)",
+    "lockColumn": "Verrouiller la colonne",
+    "unlockColumn": "Déverrouiller la colonne",
+    "vote": "Voter",
+    "changeAuthor": "Changer l'auteur",
+    "increasePoints": "Augmenter les points",
+    "decreasePoints": "Diminuer les points"
   },
   "storyboard": {
     "difficultyTitle": "Difficulté : {{level}}"

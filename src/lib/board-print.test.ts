@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildBoardPrintHtml, escapeHtml } from './board-print';
+import { buildBoardPrintHtml, escapeHtml, safeColumnColor } from './board-print';
 import type { FertilizationCard, FertilizationColumn } from './persistence-types';
 
 const columns: FertilizationColumn[] = [
@@ -58,6 +58,74 @@ describe('board print html', () => {
     const withComments = buildBoardPrintHtml({ ...base, includeComments: true, includeAuthors: false });
     expect(withComments).toContain('named note');
     expect(withComments).toContain('secret note');
+  });
+
+  it('omits hidden-edition cards the viewer cannot see', () => {
+    const withHidden = [
+      ...cards,
+      {
+        id: 'c3',
+        columnId: 'facts',
+        content: 'Unrevealed secret',
+        authorId: 'u3',
+        votes: {},
+        offlineVotes: {},
+        isRevealed: false,
+      },
+    ];
+    const otherViewer = buildBoardPrintHtml({
+      ...base,
+      cards: withHidden,
+      hiddenEdition: true,
+      viewerId: 'u2',
+      includeComments: true,
+      includeAuthors: true,
+    });
+    expect(otherViewer).not.toContain('Unrevealed secret');
+
+    const ownerViewer = buildBoardPrintHtml({
+      ...base,
+      cards: withHidden,
+      hiddenEdition: true,
+      viewerId: 'u3',
+      includeComments: true,
+      includeAuthors: true,
+    });
+    expect(ownerViewer).toContain('Unrevealed secret');
+  });
+
+  it('sanitizes column colors before embedding them in generated CSS', () => {
+    expect(safeColumnColor('#60A5FA')).toBe('#60A5FA');
+    expect(safeColumnColor('#fff')).toBe('#fff');
+    expect(safeColumnColor('red; background:url(https://attacker.example/x)')).toBe('#d1d5db');
+    expect(safeColumnColor('red')).toBe('#d1d5db');
+    const html = buildBoardPrintHtml({
+      ...base,
+      columns: [
+        { ...columns[0], color: 'red; background:url(https://attacker.example/x)' },
+        columns[1],
+      ],
+      includeComments: false,
+      includeAuthors: false,
+    });
+    expect(html).not.toContain('attacker.example');
+    expect(html).toContain('border-top: 4px solid #d1d5db');
+  });
+
+  it('counts negative and zero votes in modes that use them', () => {
+    const html = buildBoardPrintHtml({
+      ...base,
+      cards: [
+        {
+          ...cards[0],
+          votes: { u1: -1, u2: 0, u3: 1 },
+          offlineVotes: { offline_1: -1, offline_2: 0 },
+        },
+      ],
+      includeComments: false,
+      includeAuthors: false,
+    });
+    expect(html).toContain('<span>5 votes</span>');
   });
 
   it('shows names only when requested and never reveals anonymous authors', () => {

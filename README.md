@@ -88,7 +88,8 @@ P3Fo's navigation is shaped by [Dragon Dreaming](https://dragon-dreaming.com/), 
 The umbrella is the quick navigator that gathers all four faces — plus tools such as timetable, voting, metrics and settings — in one overlay. Open it **from anywhere** with `Ctrl+K` (`Cmd+K` on macOS) or with a **three-finger tap** on a touch device, then pick the face you need. It also includes a scratch bar to search or capture a task instantly.
 
 ### Advanced Features
-- **Fertilization Board**: Collaborative brainstorming board with anonymous (or not) contributions, card linking, voting (Thumbs Up, Up/Down/Neutral, Points, Majority Judgment), moderator controls, hidden edition mode, and promote-to-backlog
+- **Fertilization Board**: Collaborative brainstorming board with UI-level anonymous (or named) contributions, card linking, voting (Thumbs Up, Up/Down/Neutral, Points, Majority Judgment), moderator controls, hidden edition mode, and promote-to-backlog
+- **Anonymous contributions are UI-level only**: Anonymous cards and comments hide author names in the board UI and printouts. Internal ownership (`ownerId` for anonymous cards, `authorId` for anonymous comments) is retained for edit/delete rights and can still be recovered from shared board data, browser devtools, or the snapshot API.
 - **Dream Board**: Long-term vision board with time-frame horizons (3mo → 4y), timeline view, and the same voting/collaboration system as Fertilization
 - **Comparative Prioritization**: Pair-wise task comparison for intelligent priority ranking
 - **Circles**: Organizational structure visualization known as [Company as Code](https://blog.42futures.com/p/company-as-code) with D3.js — roles, circles, groups, and organizations with zoom/pan, descriptions, purpose, domains, and accountabilities

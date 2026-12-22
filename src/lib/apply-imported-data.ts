@@ -4,12 +4,6 @@ import { saveTemplates, type TaskTemplate } from '@/lib/task-templates';
 import {
   yTasks,
   yUserSettings,
-  yFertilizationState,
-  yFertilizationCards,
-  yFertilizationColumns,
-  yDreamState,
-  yDreamCards,
-  yDreamColumns,
   yCircles,
   yFrameworks,
   yAppSettings,
@@ -22,6 +16,12 @@ import { tasksToEntities, convertEntitiesToTasks } from '@/lib/task-conversions'
 import type { Task } from '@/hooks/useTasks';
 import { sanitizeCategories, sanitizeColorLabels } from '@/lib/workspace-taxonomy';
 import { migrateOfflineVotes } from '@/lib/board-migrations';
+import { resolveColumnOrder } from '@/lib/column-order';
+import { syncDreamBoardToYjs, syncFertilizationBoardToYjs } from '@/lib/board-yjs-sync';
+import type {
+  DreamBoardEntity,
+  FertilizationBoardEntity,
+} from '@/lib/persistence-types';
 import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
 import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 import type { ManualDrivingMetricsReport, SprintRetroContributionExport } from '@/lib/sprint-types';
@@ -71,64 +71,6 @@ export interface ImportedUserSettings {
   archived?: boolean;
   hasSeenProductTour?: boolean;
   productTourVersion?: number;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyBoard = Record<string, any>;
-
-interface SyncFertilizationArgs {
-  board: AnyBoard;
-}
-
-async function syncFertilizationToYjs({ board }: SyncFertilizationArgs) {
-  if (!isCollaborationEnabled()) return;
-  const migratedCards = migrateOfflineVotes(board.cards);
-  transactResource('fertilization', () => {
-    yFertilizationState.set('moderatorId', board.moderatorId ?? null);
-    yFertilizationState.set('isSessionActive', board.isSessionActive ?? false);
-    yFertilizationState.set('timer', board.timer ?? null);
-    yFertilizationState.set('hiddenEdition', board.hiddenEdition ?? true);
-    yFertilizationState.set('votingMode', board.votingMode ?? 'THUMBS_UP');
-    yFertilizationState.set('votingPhase', board.votingPhase ?? 'IDLE');
-    yFertilizationState.set('areCursorsVisible', board.areCursorsVisible ?? true);
-    yFertilizationState.set('showAllLinks', board.showAllLinks ?? false);
-    if (board.maxPointsPerUser !== undefined) yFertilizationState.set('maxPointsPerUser', board.maxPointsPerUser);
-    if (board.showOfflineVotesPanel !== undefined) yFertilizationState.set('showOfflineVotesPanel', board.showOfflineVotesPanel);
-    yFertilizationState.set('groups', board.groups ?? []);
-    yFertilizationColumns.clear();
-    board.columns?.forEach((col: AnyBoard) => yFertilizationColumns.set(col.id, col));
-    yFertilizationCards.clear();
-    migratedCards.forEach((card: AnyBoard) => yFertilizationCards.set(card.id, card));
-  });
-}
-
-interface SyncDreamArgs {
-  board: AnyBoard;
-}
-
-async function syncDreamToYjs({ board }: SyncDreamArgs) {
-  if (!isCollaborationEnabled()) return;
-  const migratedCards = migrateOfflineVotes(board.cards);
-  transactResource('dream', () => {
-    yDreamState.set('moderatorId', board.moderatorId ?? null);
-    yDreamState.set('isSessionActive', board.isSessionActive ?? false);
-    yDreamState.set('timer', board.timer ?? null);
-    yDreamState.set('hiddenEdition', board.hiddenEdition ?? true);
-    yDreamState.set('votingMode', board.votingMode ?? 'THUMBS_UP');
-    yDreamState.set('votingPhase', board.votingPhase ?? 'IDLE');
-    yDreamState.set('areCursorsVisible', board.areCursorsVisible ?? true);
-    yDreamState.set('showAllLinks', board.showAllLinks ?? false);
-    if (board.maxPointsPerUser !== undefined) yDreamState.set('maxPointsPerUser', board.maxPointsPerUser);
-    if (board.mjLabels !== undefined) yDreamState.set('mjLabels', board.mjLabels);
-    if (board.showOfflineVotesPanel !== undefined) yDreamState.set('showOfflineVotesPanel', board.showOfflineVotesPanel);
-    yDreamState.set('isTimelineExpanded', board.isTimelineExpanded ?? false);
-    yDreamState.set('timeSortDirection', board.timeSortDirection ?? 'nearest');
-    yDreamState.set('groups', board.groups ?? []);
-    yDreamColumns.clear();
-    board.columns?.forEach((col: AnyBoard) => yDreamColumns.set(col.id, col));
-    yDreamCards.clear();
-    migratedCards.forEach((card: AnyBoard) => yDreamCards.set(card.id, card));
-  });
 }
 
 /**
@@ -348,7 +290,17 @@ export async function applyImportedData(
   const fertilizationBoard = importedData.fertilizationBoard || importedData.celebrationBoard;
   if (fertilizationBoard) {
     const migratedCards = migrateOfflineVotes(fertilizationBoard.cards);
-    const migratedBoard = { ...fertilizationBoard, cards: migratedCards };
+    const migratedBoard = {
+      ...fertilizationBoard,
+      cards: migratedCards,
+      // The server preserves an existing custom order when an older backup
+      // omits `columnOrder`, so send the backup's column order explicitly to
+      // keep REST and the mirrored Yjs room consistent.
+      columnOrder: resolveColumnOrder(
+        fertilizationBoard.columns,
+        fertilizationBoard.columnOrder,
+      ),
+    };
     const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
     await adapter.updateFertilizationBoardState(migratedBoard, boardScope);
     // The live board room is bound to the active scope. Mirroring a board from
@@ -357,7 +309,7 @@ export async function applyImportedData(
     // mirror when the scopes agree; otherwise REST stays authoritative and the
     // target scope reloads its board on navigation.
     if (isActiveScope(boardScope)) {
-      await syncFertilizationToYjs({ board: fertilizationBoard });
+      syncFertilizationBoardToYjs(migratedBoard as Partial<FertilizationBoardEntity>);
     }
   }
 
@@ -365,11 +317,15 @@ export async function applyImportedData(
   if (importedData.dreamBoard) {
     const board = importedData.dreamBoard;
     const migratedCards = migrateOfflineVotes(board.cards);
-    const migratedBoard = { ...board, cards: migratedCards };
+    const migratedBoard = {
+      ...board,
+      cards: migratedCards,
+      columnOrder: resolveColumnOrder(board.columns, board.columnOrder),
+    };
     const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
     await adapter.updateDreamBoardState(migratedBoard, boardScope);
     if (isActiveScope(boardScope)) {
-      await syncDreamToYjs({ board });
+      syncDreamBoardToYjs(migratedBoard as Partial<DreamBoardEntity>);
     }
   }
 

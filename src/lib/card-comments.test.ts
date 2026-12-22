@@ -7,7 +7,10 @@ import {
   deleteCardComment,
   isCommentAnonymous,
   maskAnonymousComments,
+  readCommentAnonymousPreference,
+  subscribeCommentAnonymousPreference,
   updateCardComment,
+  writeCommentAnonymousPreference,
 } from './card-comments';
 
 const baseCard = { id: 'card-1', comments: [] as ReturnType<typeof createCardComment>[] };
@@ -56,6 +59,20 @@ describe('card comments', () => {
     expect(canMutateComment({ authorId: 'user-1' }, 'user-2', false)).toBe(false);
     expect(canMutateComment({ authorId: 'user-1' }, 'user-2', true)).toBe(true);
     expect(canMutateComment({ authorId: 'user-1' }, null, true)).toBe(false);
+  });
+
+  it('notifies mounted comment composers when the anonymous preference changes', () => {
+    const boardType = 'test-subscription-board';
+    const calls: boolean[] = [];
+    const unsubscribe = subscribeCommentAnonymousPreference(boardType, () => {
+      calls.push(readCommentAnonymousPreference(boardType));
+    });
+    writeCommentAnonymousPreference(boardType, true);
+    writeCommentAnonymousPreference(boardType, false);
+    unsubscribe();
+    writeCommentAnonymousPreference(boardType, true);
+    expect(calls).toEqual([true, false]);
+    expect(readCommentAnonymousPreference(boardType)).toBe(true);
   });
 
   it('masks anonymous comment authors without touching named comments', () => {

@@ -67,6 +67,27 @@ export const writeGroupDragData = (dataTransfer: DataTransfer, groupId: string):
   dataTransfer.setData('text/plain', groupId);
 };
 
+export const readGroupDragId = (dataTransfer: DataTransfer): string =>
+  dataTransfer.getData('groupId');
+
+/** MIME key for the JSON array of dragged card ids. */
+export const CARD_IDS_DRAG_MIME = 'cardIds';
+
+export const writeCardIdsDragData = (dataTransfer: DataTransfer, cardIds: string[]): void => {
+  dataTransfer.setData(CARD_IDS_DRAG_MIME, JSON.stringify(cardIds));
+};
+
+export const readCardIdsDragData = (dataTransfer: DataTransfer): string[] => {
+  const raw = dataTransfer.getData(CARD_IDS_DRAG_MIME);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every(id => typeof id === 'string') ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
 /**
  * Write the drag payload that identifies a card. Both board views and the
  * drop-on-card merge path read the same keys, so a card drag cannot be
@@ -79,6 +100,15 @@ export const writeCardDragData = (dataTransfer: DataTransfer, cardId: string): v
 
 export const readCardDragId = (dataTransfer: DataTransfer): string =>
   dataTransfer.getData('cardId') || dataTransfer.getData('text/plain');
+
+/** Index every group by its member card ids (used by effective-column resolution). */
+export const buildGroupByCardId = (groups: CardGroup[]): Map<string, CardGroup> => {
+  const byCardId = new Map<string, CardGroup>();
+  for (const group of groups) {
+    for (const id of group.cardIds) byCardId.set(id, group);
+  }
+  return byCardId;
+};
 
 export const resolveGroupCards = <T extends { id: string }>(
   group: CardGroup,
@@ -214,6 +244,60 @@ export const removeCardFromGroups = (groups: CardGroup[], cardId: string): CardG
   removeCardsFromGroups(groups, [cardId]);
 
 /**
+ * Remove cards and strip their ids from every remaining card's `linkedCardIds`.
+ * Shared by single-card deletion and group deletion so both clean links the same
+ * way.
+ */
+export const removeCardsAndCleanLinks = <
+  T extends { id: string; linkedCardIds?: string[] }
+>(
+  cards: T[],
+  cardIds: Iterable<string>
+): T[] => {
+  const deleted = new Set(cardIds);
+  if (deleted.size === 0) return cards;
+  return cards
+    .filter(card => !deleted.has(card.id))
+    .map(card => {
+      if (!card.linkedCardIds?.some(id => deleted.has(id))) return card;
+      return { ...card, linkedCardIds: card.linkedCardIds.filter(id => !deleted.has(id)) };
+    });
+};
+
+/**
+ * Cards from `cards` that are not currently in `columnId`. Shared by drag/drop
+ * and group actions so the arriving-card promotion rule cannot drift.
+ */
+export const cardsArrivingInColumn = <
+  T extends { id: string },
+  B
+>(
+  board: B,
+  cards: T[],
+  columnId: string,
+  getColumnId: (card: T, board: B) => string
+): T[] => cards.filter(card => getColumnId(card, board) !== columnId);
+
+/**
+ * Whether any of the given cards sits in a locked display column. Shared by
+ * drag/drop and group actions so lock rules cannot drift between entry points.
+ */
+export const hasLockedCardInSelection = <
+  T extends { id: string },
+  B extends { cards: T[] }
+>(
+  board: B,
+  cardIds: Iterable<string>,
+  getColumnId: (card: T, board: B) => string,
+  isColumnLocked: (columnId: string) => boolean
+): boolean => {
+  const ids = new Set(cardIds);
+  return board.cards.some(
+    card => ids.has(card.id) && isColumnLocked(getColumnId(card, board))
+  );
+};
+
+/**
  * Delete a group together with all of its member cards and clean up references
  * from the remaining board data. Used by the explicit "delete group" action so
  * cards, links and groups cannot be left dangling halfway through a delete.
@@ -229,16 +313,9 @@ export const deleteGroupWithCards = <
   if (!group) return { groups, cards, deletedCardIds: [] };
   const deleted = new Set(group.cardIds);
   const deletedCardIds = cards.filter(card => deleted.has(card.id)).map(card => card.id);
-  const deletedSet = new Set(deletedCardIds);
-  const remainingCards = cards
-    .filter(card => !deletedSet.has(card.id))
-    .map(card => {
-      if (!card.linkedCardIds?.some(id => deletedSet.has(id))) return card;
-      return { ...card, linkedCardIds: card.linkedCardIds.filter(id => !deletedSet.has(id)) };
-    });
   return {
     groups: groups.filter(entry => entry.id !== groupId),
-    cards: remainingCards,
+    cards: removeCardsAndCleanLinks(cards, deletedCardIds),
     deletedCardIds,
   };
 };

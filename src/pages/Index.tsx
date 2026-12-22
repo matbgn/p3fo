@@ -294,8 +294,10 @@ const Index: React.FC = () => {
   const timetableView = React.useMemo(() => <LazyWrapper><Timetable onJumpToTask={handleFocusOnTask} /></LazyWrapper>, [handleFocusOnTask]);
   const programView = React.useMemo(() => <LazyWrapper><ProgramTopView /></LazyWrapper>, []);
   const planView = React.useMemo(() => <LazyWrapper><PlanView onFocusOnTask={handleFocusOnTask} /></LazyWrapper>, [handleFocusOnTask]);
-  const celebrationView = React.useMemo(() => <LazyWrapper><CelebrationView onFocusOnTask={handleFocusOnTask} /></LazyWrapper>, [handleFocusOnTask]);
-  const dreamView = React.useMemo(() => <LazyWrapper><DreamTopView onFocusOnTask={handleFocusOnTask} /></LazyWrapper>, [handleFocusOnTask]);
+  const isCelebrationActive = view === "celebration";
+  const isDreamActive = view === "dream";
+  const celebrationView = React.useMemo(() => <LazyWrapper><CelebrationView onFocusOnTask={handleFocusOnTask} isActive={isCelebrationActive} /></LazyWrapper>, [handleFocusOnTask, isCelebrationActive]);
+  const dreamView = React.useMemo(() => <LazyWrapper><DreamTopView onFocusOnTask={handleFocusOnTask} isActive={isDreamActive} /></LazyWrapper>, [handleFocusOnTask, isDreamActive]);
   const metricsView = React.useMemo(() => <LazyWrapper><MetricsPage activeView={view} /></LazyWrapper>, [view]);
   const votingView = React.useMemo(() => <LazyWrapper><VotingPage /></LazyWrapper>, []);
   const settingsView = React.useMemo(() => <SettingsPage />, []);

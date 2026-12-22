@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Lock, Unlock, Plus, HatGlasses, ChevronDown, ChevronUp, GripVertical, Palette } from 'lucide-react';
+import { readColumnDragId } from '@/lib/column-order';
+import { useNestedDragDepth } from '@/hooks/useNestedDropTarget';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
     Select,
@@ -63,6 +65,7 @@ interface BoardColumnProps<T> {
     onColumnDragStart?: (e: React.DragEvent) => void;
     onColumnDragOver?: (e: React.DragEvent) => void;
     onColumnDragLeave?: () => void;
+    onColumnDragEnd?: () => void;
     onColumnDrop?: (e: React.DragEvent) => void;
     isColumnDropTarget?: boolean;
     columnDropPosition?: 'before' | 'after' | null;
@@ -98,6 +101,7 @@ export function BoardColumn<T extends { id: string }>({
     onColumnDragStart,
     onColumnDragOver,
     onColumnDragLeave,
+    onColumnDragEnd,
     onColumnDrop,
     isColumnDropTarget = false,
     columnDropPosition = null,
@@ -110,6 +114,16 @@ export function BoardColumn<T extends { id: string }>({
     const { t } = useTranslation();
     const [newCardContent, setNewCardContent] = useState('');
     const [isAnonymousMode, setIsAnonymousMode] = useState(false);
+    // dragenter/dragleave bubble from descendants; track nesting depth so
+    // leaving a child card/header does not cancel an in-progress column drag.
+    const columnDragDepth = useNestedDragDepth({
+        onLeaveAll: () => onColumnDragLeave?.(),
+    });
+    const finishColumnDrag = () => {
+        columnDragDepth.reset();
+        onColumnDragLeave?.();
+        onColumnDragEnd?.();
+    };
 
     // Initial sort button title
     const sortTitle = sortOrder === 'desc'
@@ -118,18 +132,23 @@ export function BoardColumn<T extends { id: string }>({
             ? t('board.sortedLowToHigh')
             : t('board.sortByVotes');
 
+    const count = cardCount ?? cards.length;
+
     return (
         <div
-            className={`relative flex flex-col border rounded-lg bg-background transition-shadow ${className} ${
+            className={`relative flex flex-col rounded-lg border bg-background transition-shadow ${className} ${
                 isColumnDropTarget ? 'ring-2 ring-primary/40' : ''
             }`}
             onDragOver={(e) => {
                 onDragOver(e);
                 onColumnDragOver?.(e);
             }}
-            onDragLeave={onColumnDragLeave}
+            onDragEnter={columnDragDepth.enter}
+            onDragLeave={columnDragDepth.leave}
+            onDropCapture={columnDragDepth.reset}
+            onDragEndCapture={columnDragDepth.reset}
             onDrop={(e) => {
-                if (e.dataTransfer.getData('columnId') && onColumnDrop) {
+                if (readColumnDragId(e.dataTransfer) && onColumnDrop) {
                     e.preventDefault();
                     onColumnDrop(e);
                 } else {
@@ -147,7 +166,7 @@ export function BoardColumn<T extends { id: string }>({
             )}
             {/* Column Header */}
             <div
-                className="p-3 font-bold flex justify-between items-center rounded-t-lg bg-background border-b"
+                className="flex items-center justify-between gap-2 rounded-t-lg border-b bg-background px-3 py-2.5"
                 style={{ borderTop: `4px solid ${column.color}` }}
             >
                 {isEditingTitle ? (
@@ -160,12 +179,12 @@ export function BoardColumn<T extends { id: string }>({
                             if (e.key === 'Enter') onEditingTitleCommit?.();
                             else if (e.key === 'Escape') onEditingTitleCancel?.();
                         }}
-                        className="h-6 px-1 py-0 text-sm font-bold"
+                        className="h-7 min-w-0 px-1 py-0 text-sm font-semibold"
                         onClick={(e) => e.stopPropagation()}
                     />
                 ) : (
                     <span
-                        className={isModerator && onTitleDoubleClick ? 'cursor-pointer' : ''}
+                        className={`min-w-0 truncate text-sm font-semibold leading-tight ${isModerator && onTitleDoubleClick ? 'cursor-pointer' : ''}`}
                         onDoubleClick={(e) => {
                             if (isModerator && onTitleDoubleClick) {
                                 e.stopPropagation();
@@ -177,7 +196,7 @@ export function BoardColumn<T extends { id: string }>({
                     </span>
                 )}
 
-                <div className="flex items-center space-x-1">
+                <div className="flex shrink-0 items-center gap-0.5">
                     {isModerator && onColumnDragStart && (
                         <div
                             draggable
@@ -185,8 +204,8 @@ export function BoardColumn<T extends { id: string }>({
                                 e.stopPropagation();
                                 onColumnDragStart(e);
                             }}
-                            onDragEnd={() => onColumnDragLeave?.()}
-                            className="cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground"
+                            onDragEnd={finishColumnDrag}
+                            className="flex h-7 w-7 cursor-grab items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:cursor-grabbing"
                             title={t('board.reorderColumn')}
                             aria-label={t('board.reorderColumn')}
                             onClick={(e) => e.stopPropagation()}
@@ -194,8 +213,8 @@ export function BoardColumn<T extends { id: string }>({
                             <GripVertical className="h-3.5 w-3.5" />
                         </div>
                     )}
-                    <span className="text-xs text-muted-foreground">
-                        {cardCount ?? cards.length}
+                    <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+                        {count}
                     </span>
 
                     {isModerator && onChangeColor && (
@@ -203,12 +222,12 @@ export function BoardColumn<T extends { id: string }>({
                             <PopoverTrigger asChild>
                                 <button
                                     type="button"
-                                    className="flex h-6 w-6 items-center justify-center rounded hover:bg-muted"
+                                    className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                                     title={t('board.changeColumnColor')}
                                     aria-label={t('board.changeColumnColor')}
                                     onClick={(e) => e.stopPropagation()}
                                 >
-                                    <Palette className="h-3 w-3" />
+                                    <Palette className="h-3.5 w-3.5" />
                                 </button>
                             </PopoverTrigger>
                             <PopoverContent className="w-auto p-2" align="end" onClick={(e) => e.stopPropagation()}>
@@ -217,10 +236,13 @@ export function BoardColumn<T extends { id: string }>({
                                         <button
                                             key={color}
                                             type="button"
-                                            className={`h-6 w-6 rounded border-2 ${column.color.toUpperCase() === color.toUpperCase() ? 'border-primary' : 'border-border'}`}
+                                            className={`h-6 w-6 rounded border-2 transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
+                                                column.color.toUpperCase() === color.toUpperCase() ? 'border-primary' : 'border-border'
+                                            }`}
                                             style={{ backgroundColor: color }}
                                             title={color}
                                             aria-label={color}
+                                            aria-pressed={column.color.toUpperCase() === color.toUpperCase()}
                                             onClick={() => onChangeColor(color)}
                                         />
                                     ))}
@@ -237,42 +259,58 @@ export function BoardColumn<T extends { id: string }>({
                         <Button
                             variant="ghost"
                             size="icon"
-                            className="h-6 w-6"
+                            className="h-7 w-7 text-muted-foreground hover:text-foreground"
                             onClick={onToggleSort}
                             title={sortTitle}
+                            aria-label={sortTitle}
                         >
                             {sortOrder === 'desc' ? (
-                                <ChevronDown className="h-3 w-3 text-primary" />
+                                <ChevronDown className="h-3.5 w-3.5 text-primary" />
                             ) : sortOrder === 'asc' ? (
-                                <ChevronUp className="h-3 w-3 text-primary" />
+                                <ChevronUp className="h-3.5 w-3.5 text-primary" />
                             ) : (
-                                <ChevronDown className="h-3 w-3 text-muted-foreground" />
+                                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
                             )}
                         </Button>
                     )}
 
                     {/* Lock Button */}
                     {isModerator && onToggleLock ? (
-                        <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onToggleLock}>
-                            {column.isLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                            onClick={onToggleLock}
+                            title={column.isLocked ? t('board.unlockColumn') : t('board.lockColumn')}
+                            aria-label={column.isLocked ? t('board.unlockColumn') : t('board.lockColumn')}
+                        >
+                            {column.isLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
                         </Button>
                     ) : (
-                        column.isLocked && <Lock className="h-3 w-3 text-muted-foreground" />
+                        column.isLocked && (
+                            <span
+                                className="flex h-7 w-7 items-center justify-center text-muted-foreground"
+                                title={t('board.columnLocked')}
+                            >
+                                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span className="sr-only">{t('board.columnLocked')}</span>
+                            </span>
+                        )
                     )}
                 </div>
             </div>
 
             {/* Column Voting Toolbar */}
             {votingToolbar && (
-                <div className="px-3 py-2 border-b bg-muted/30">
+                <div className="border-b bg-muted/25 px-3 py-2">
                     {votingToolbar}
                 </div>
             )}
 
             {/* Column Content */}
-            <div className="flex-grow p-2 space-y-2 overflow-y-auto">
+            <div className="board-scroll min-h-0 flex-grow space-y-2.5 overflow-y-auto p-2.5">
                 {!column.isLocked && (
-                    <div className="mb-2">
+                    <div className="mb-2.5">
                         {activeColumnId === column.id ? (
                             <div className="space-y-2">
                                 <div className="flex gap-1 items-center">
@@ -292,11 +330,11 @@ export function BoardColumn<T extends { id: string }>({
                                             }
                                         }}
                                         placeholder={t('board.typePlaceholder')}
-                                        className="flex-1"
+                                        className="h-9 flex-1"
                                     />
                                     {tagOptions && onTagChange && (
                                         <Select value={tagValue || ''} onValueChange={onTagChange}>
-                                            <SelectTrigger className="w-12 h-10 px-1 text-xs justify-center">
+                                            <SelectTrigger className="w-12 h-9 px-1 text-xs justify-center">
                                                 {(() => {
                                                     const selected = tagOptions.find(o => o.value === tagValue);
                                                     return selected ? (
@@ -333,28 +371,34 @@ export function BoardColumn<T extends { id: string }>({
                                         setIsAnonymousMode(false);
                                     }}>{t('common.cancel')}</Button>
                                 </div>
+                                {isAnonymousMode && (
+                                    <p className="text-[10px] text-muted-foreground">{t('board.anonymousUiOnlyNote')}</p>
+                                )}
                             </div>
                         ) : (
-                            <div className="flex w-full rounded-md border border-dashed overflow-hidden">
+                            <div className="flex w-full overflow-hidden rounded-md border border-dashed">
                                 <Button
                                     variant="ghost"
-                                    className="flex-1 rounded-none border-r border-dashed h-9"
+                                    className="h-9 flex-1 rounded-none border-r border-dashed px-2 text-sm font-medium text-muted-foreground hover:text-foreground"
                                     onClick={() => {
                                         onSetActiveColumnId(column.id);
                                         setIsAnonymousMode(false);
                                     }}
                                     title={t('board.addCardWithName')}
+                                    aria-label={t('board.addCardWithName')}
                                 >
                                     <Plus className="h-4 w-4" /> {t('board.addCard')}
                                 </Button>
                                 <Button
                                     variant="ghost"
-                                    className="flex-1 rounded-none h-9"
+                                    size="icon"
+                                    className="h-9 w-12 shrink-0 gap-0.5 rounded-none text-muted-foreground hover:text-foreground"
                                     onClick={() => {
                                         onSetActiveColumnId(column.id);
                                         setIsAnonymousMode(true);
                                     }}
                                     title={t('board.addAnonymousCard')}
+                                    aria-label={t('board.addAnonymousCard')}
                                 >
                                     <Plus className="h-3 w-3" />
                                     <HatGlasses className="h-4 w-4" />
@@ -366,7 +410,7 @@ export function BoardColumn<T extends { id: string }>({
 
                 {/* Render Cards */}
                 {cards.length === 0 && (cardCount ?? 0) === 0 && activeColumnId !== column.id && (
-                    <div className="text-center text-sm text-muted-foreground py-4">
+                    <div className="px-2 py-8 text-center text-xs leading-relaxed text-muted-foreground">
                         {t('board.noCards')}
                     </div>
                 )}

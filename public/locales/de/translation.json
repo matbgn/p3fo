@@ -1374,7 +1374,7 @@
     "printDescription": "Wählen Sie, was in der Druckansicht enthalten sein soll. Speichern Sie über den Druckdialog des Browsers als PDF.",
     "printIncludeComments": "Kommentare einschließen",
     "printIncludeAuthors": "Autorennamen einschließen",
-    "printAnonymousNote": "Anonyme Karten und Kommentare geben ihren Autor niemals preis.",
+    "printAnonymousNote": "Anonyme Karten und Kommentare verbergen Autorennamen nur in der Oberfläche und in Druckansichten. Interne Eigentümerschaft bleibt zum Bearbeiten gespeichert und kann weiterhin aus gemeinsamen Tafeldaten oder über die Snapshot-API ausgelesen werden.",
     "printNow": "Drucken"
   },
   "boardHistory": {
@@ -1862,6 +1862,7 @@
     "addCard": "Karte hinzufügen",
     "addCardWithName": "Karte mit Ihrem Namen hinzufügen",
     "addAnonymousCard": "Anonyme Karte hinzufügen",
+    "anonymousUiOnlyNote": "Name nur in der Oberfläche verborgen. Interne Eigentümerschaft bleibt zum Bearbeiten gespeichert und kann weiterhin aus gemeinsamen Tafeldaten oder über die API ausgelesen werden.",
     "noCards": "Noch keine Karten in dieser Spalte.",
     "noVotesCastYet": "Noch keine Stimmen abgegeben",
     "voters": "Abstimmende",
@@ -1934,13 +1935,22 @@
       "online": "{{count}} online",
       "online_one": "1 online",
       "you": "Sie",
-      "moderator": "Moderator",
       "inactive": "Inaktiv",
       "cardsCount": "{{count}} Karten",
       "cardsCount_one": "1 Karte"
     },
     "reorderColumn": "Zum Umordnen der Spalte ziehen",
-    "changeColumnColor": "Spaltenfarbe ändern"
+    "changeColumnColor": "Spaltenfarbe ändern",
+    "filters": "Filter",
+    "controls": "Steuerung",
+    "exitFocus": "Fokus verlassen",
+    "exitFocusTitle": "Fokusmodus verlassen (F11 oder Esc)",
+    "lockColumn": "Spalte sperren",
+    "unlockColumn": "Spalte entsperren",
+    "vote": "Abstimmen",
+    "changeAuthor": "Autor ändern",
+    "increasePoints": "Punkte erhöhen",
+    "decreasePoints": "Punkte verringern"
   },
   "storyboard": {
     "difficultyTitle": "Schwierigkeit: {{level}}"

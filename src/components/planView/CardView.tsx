@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
     DreamCard,
@@ -54,7 +54,6 @@ import {
     CheckCircle2,
     Circle,
     Layers,
-    GripVertical,
     MessageSquare,
     Send,
     Pencil,
@@ -62,11 +61,16 @@ import {
 import { MJ_SCALE } from './constants';
 import { shouldShowGroupHere } from '@/lib/board-groups';
 import { isCardHiddenFromViewer } from '@/lib/board-snapshots';
-import { isCardAnonymous } from '@/lib/board-cards';
+import { isCardAnonymous, isCardOwner } from '@/lib/board-cards';
+import { useItemDragAndDrop } from '@/hooks/useItemDragAndDrop';
+import { DragHandle } from './DragHandle';
 import {
     canMutateComment,
     cleanCommentContent,
     isCommentAnonymous,
+    readCommentAnonymousPreference,
+    subscribeCommentAnonymousPreference,
+    writeCommentAnonymousPreference,
 } from '@/lib/card-comments';
 import { Switch } from '@/components/ui/switch';
 import { UserWithTrigram } from '@/context/UsersContext';
@@ -119,17 +123,17 @@ export interface CardViewProps {
 
     onDragStart: (e: React.DragEvent) => void;
     isDraggable: boolean;
-    /** Drop target events used to merge cards/groups by dropping onto a card. */
+    /** Drop handler used to merge cards/groups by dropping onto a card. */
     onDropOnCard?: (e: React.DragEvent) => void;
-    onDragEnterCard?: (e: React.DragEvent) => void;
-    onDragLeaveCard?: (e: React.DragEvent) => void;
-    isDropTarget?: boolean;
     /** When true the card is in a locked column and mutations are blocked. */
     isLocked?: boolean;
 
     tags?: { label: string; color?: string; icon?: React.ReactNode; className?: string }[];
     columnMaxScore?: number;
 }
+
+const mjTextClass = (value: number) => ([0, 1, 2, 3].includes(value) ? 'text-black' : 'text-white');
+const mjBarTextClass = (value: number) => ([0, 1, 2, 3].includes(value) ? 'text-black/80' : 'text-white/90');
 
 export const CardView: React.FC<CardViewProps> = ({
     card,
@@ -168,9 +172,6 @@ export const CardView: React.FC<CardViewProps> = ({
     onDragStart,
     isDraggable,
     onDropOnCard,
-    onDragEnterCard,
-    onDragLeaveCard,
-    isDropTarget = false,
     isLocked = false,
     tags = [],
     columnMaxScore,
@@ -183,29 +184,27 @@ export const CardView: React.FC<CardViewProps> = ({
     const [editContent, setEditContent] = useState(card.content);
     const [offlineVotesOpen, setOfflineVotesOpen] = useState(false);
     const [localOfflineVotes, setLocalOfflineVotes] = useState<Record<string, number>>(card.offlineVotes || {});
-    const [dragArmed, setDragArmed] = useState(false);
+    const { armDrag, isDropTarget, dragProps, dropProps } = useItemDragAndDrop({
+        enabled: isDraggable,
+        onDragStart,
+        onDrop: onDropOnCard,
+    });
     const [commentsOpen, setCommentsOpen] = useState(false);
     const [newComment, setNewComment] = useState('');
-    const [commentAnonymous, setCommentAnonymous] = useState<boolean>(() => {
-        try {
-            return sessionStorage.getItem(`p3fo-comment-anonymous-${boardType}`) === '1';
-        } catch {
-            return false;
-        }
-    });
+    const subscribeCommentPreference = useCallback(
+        (onStoreChange: () => void) =>
+            subscribeCommentAnonymousPreference(boardType, onStoreChange),
+        [boardType]
+    );
+    const commentAnonymous = useSyncExternalStore(
+        subscribeCommentPreference,
+        () => readCommentAnonymousPreference(boardType),
+        () => false
+    );
+    const setCommentAnonymous = (value: boolean) =>
+        writeCommentAnonymousPreference(boardType, value);
     const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
     const [editingCommentContent, setEditingCommentContent] = useState('');
-
-    useEffect(() => {
-        try {
-            sessionStorage.setItem(
-                `p3fo-comment-anonymous-${boardType}`,
-                commentAnonymous ? '1' : '0',
-            );
-        } catch {
-            // sessionStorage can be unavailable in private browsing.
-        }
-    }, [boardType, commentAnonymous]);
 
     const comments = card.comments ?? [];
     const commentCount = comments.length;
@@ -228,13 +227,6 @@ export const CardView: React.FC<CardViewProps> = ({
         setEditingCommentId(null);
         setEditingCommentContent('');
     };
-
-    useEffect(() => {
-        if (!dragArmed) return;
-        const disarm = () => setDragArmed(false);
-        window.addEventListener('mouseup', disarm);
-        return () => window.removeEventListener('mouseup', disarm);
-    }, [dragArmed]);
 
     useEffect(() => {
         setEditContent(card.content);
@@ -310,7 +302,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                     title={`${g.label}: ${count} votes (${percent.toFixed(1)}%) ${isMedian ? '(Median)' : ''}`}
                                 >
                                     {percent > 8 && (
-                                        <span className={`text-[10px] font-bold px-1 truncate ${[1, 2].includes(grade.value) ? 'text-black/80' : 'text-white/90'}`}>
+                                        <span className={`text-[10px] font-bold px-1 truncate ${mjBarTextClass(grade.value)}`}>
                                             {percent.toFixed(1)}%
                                         </span>
                                     )}
@@ -332,9 +324,9 @@ export const CardView: React.FC<CardViewProps> = ({
         const medianValue = getMJMedian(votes);
 
         const scale = [
-            { value: -1, label: '-1', color: 'bg-red-500' },
-            { value: 0, label: '0', color: 'bg-gray-500' },
-            { value: 1, label: '+1', color: 'bg-green-500' }
+            { value: -1, label: '-1', color: 'bg-red-700' },
+            { value: 0, label: '0', color: 'bg-gray-600' },
+            { value: 1, label: '+1', color: 'bg-emerald-700' }
         ];
 
         return (
@@ -456,7 +448,7 @@ export const CardView: React.FC<CardViewProps> = ({
 
     const voteBadgeFill = voteIntensity > 0 ? (
         <div
-            className="absolute inset-y-0 left-0 bg-green-600 rounded-md transition-all"
+            className="absolute inset-y-0 left-0 rounded-md bg-emerald-500/20 transition-all dark:bg-emerald-400/20"
             style={{ width: `${Math.round(voteIntensity * 100)}%` }}
         />
     ) : null;
@@ -464,10 +456,10 @@ export const CardView: React.FC<CardViewProps> = ({
     const showSelectControls = !!onToggleSelect && isModerator && isDraggable && !isHiddenFromUser;
     const showGroupHere = !!onGroupHere && showSelectControls && shouldShowGroupHere(isSelected, selectedCardCount);
     const isAnonymousCard = isCardAnonymous(card);
-    const canEditAuthor = !isHiddenFromUser && (isModerator || card.authorId === currentUserId);
+    const canEditAuthor = !isHiddenFromUser && (isModerator || isCardOwner(card, currentUserId));
     const authorUser = card.authorId ? users.find(u => u.userId === card.authorId) : undefined;
     const authorAvatar = isAnonymousCard ? (
-        <div className="h-5 w-5 rounded-full bg-muted flex items-center justify-center text-muted-foreground mr-1" title={t('board.anonymous')}>
+        <div className="flex h-5 w-5 items-center justify-center rounded-full bg-muted text-muted-foreground" title={t('board.anonymous')}>
             <HatGlasses className="h-3 w-3" />
         </div>
     ) : (
@@ -475,7 +467,7 @@ export const CardView: React.FC<CardViewProps> = ({
             username={authorUser?.username || t('board.unknown')}
             logo={authorUser?.logo}
             size="sm"
-            className="h-5 w-5 mr-1 transition-all"
+            className="h-5 w-5 transition-all"
             trigram={authorUser?.trigram}
         />
     );
@@ -483,32 +475,14 @@ export const CardView: React.FC<CardViewProps> = ({
     return (
         <div
             data-card-id={card.id}
-            draggable={isDraggable && dragArmed}
-            onDragStart={(e) => {
-                onDragStart(e);
-                setDragArmed(false);
-            }}
-            onDragEnd={() => setDragArmed(false)}
-            onDragEnter={onDragEnterCard}
-            onDragOver={(e) => {
-                if (!onDropOnCard) return;
-                e.preventDefault();
-                e.stopPropagation();
-                e.dataTransfer.dropEffect = 'move';
-            }}
-            onDragLeave={onDragLeaveCard}
-            onDrop={(e) => {
-                if (!onDropOnCard) return;
-                e.preventDefault();
-                e.stopPropagation();
-                onDropOnCard(e);
-            }}
+            {...dragProps}
+            {...dropProps}
             onClick={(e) => {
                 if (linkingCardId && card.id !== linkingCardId && !isHiddenFromUser) {
                     onToggleLink();
                 }
             }}
-            className={`relative p-3 rounded border bg-card shadow-sm transition-all duration-200 
+            className={`relative min-w-0 rounded-md border bg-card p-3 shadow-sm transition-[box-shadow,border-color] duration-200 hover:border-border/80 hover:shadow-md 
                 ${isHiddenFromUser ? 'blur-sm select-none pointer-events-none' : ''} 
                 ${isLinkingSource ? 'ring-2 ring-blue-500 bg-blue-50 dark:bg-blue-900/20' : ''} 
                 ${isLinkedToLinkingCard ? 'ring-2 ring-yellow-400 bg-yellow-50 dark:bg-yellow-900/20' : ''} 
@@ -518,18 +492,7 @@ export const CardView: React.FC<CardViewProps> = ({
             `}
         >
             {isDraggable && (
-                <div
-                    className="absolute -top-3 left-1/2 -translate-x-1/2 z-20 cursor-grab active:cursor-grabbing rounded-full border bg-background px-1 text-muted-foreground shadow-sm hover:text-foreground"
-                    title={t('board.dragCard')}
-                    aria-label={t('board.dragCard')}
-                    onMouseDown={(e) => {
-                        e.stopPropagation();
-                        setDragArmed(true);
-                    }}
-                    onClick={(e) => e.stopPropagation()}
-                >
-                    <GripVertical className="h-3 w-3" />
-                </div>
+                <DragHandle title={t('board.dragCard')} onArm={armDrag} />
             )}
             {showSelectControls && (
                 <div
@@ -564,172 +527,197 @@ export const CardView: React.FC<CardViewProps> = ({
                     )}
                 </div>
             )}
-            <div className="flex justify-between items-start">
-                {isEditing ? (
-                    <Input
-                        autoFocus
-                        value={editContent}
-                        onChange={(e) => setEditContent(e.target.value)}
-                        onBlur={handleCommitEdit}
-                        onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleCommitEdit();
-                            else if (e.key === 'Escape') onEditEnd();
-                        }}
-                        className="flex-1 text-sm"
-                        onClick={(e) => e.stopPropagation()}
-                    />
-                ) : (
-                    <div
-                        className={`text-sm whitespace-pre-wrap flex-1 ${!isLocked && !isHiddenFromUser && (card.authorId === currentUserId || (isModerator && !isHiddenFromUser)) ? 'cursor-pointer' : ''}`}
-                        onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            if (!isLocked && !isHiddenFromUser && (card.authorId === currentUserId || isModerator)) {
-                                onEditStart();
-                            }
-                        }}
+            {isEditing ? (
+                <Input
+                    autoFocus
+                    value={editContent}
+                    onChange={(e) => setEditContent(e.target.value)}
+                    onBlur={handleCommitEdit}
+                    onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleCommitEdit();
+                        else if (e.key === 'Escape') onEditEnd();
+                    }}
+                    className="h-8 w-full text-sm"
+                    onClick={(e) => e.stopPropagation()}
+                />
+            ) : (
+                <div
+                    className={`min-w-0 flex-1 whitespace-pre-wrap break-words text-sm leading-snug ${!isLocked && !isHiddenFromUser && (isCardOwner(card, currentUserId) || (isModerator && !isHiddenFromUser)) ? 'cursor-pointer' : ''}`}
+                    onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        if (!isLocked && !isHiddenFromUser && (isCardOwner(card, currentUserId) || isModerator)) {
+                            onEditStart();
+                        }
+                    }}
+                >
+                    {isHiddenFromUser ? t('board.hiddenContent') : card.content}
+                </div>
+            )}
+
+            {/* Footer: author, tags, and card actions */}
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5">
+                {!isHiddenFromUser && (
+                    <div className="flex min-w-0 flex-wrap items-center gap-1">
+                {tags && tags.length > 0 && !factTagOptions && tags.map((tag, i) => (
+                    <span key={i} className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${tag.className || 'bg-secondary text-secondary-foreground'}`}>
+                        {tag.icon}
+                        {tag.label}
+                    </span>
+                ))}
+                {factTagOptions && onUpdateFactTag && (
+                    <Select
+                        value={(card as FertilizationCard).factTag || ''}
+                        onValueChange={(val) => { if (!isLocked) onUpdateFactTag(val); }}
+                        disabled={isLocked}
                     >
-                        {isHiddenFromUser ? t('board.hiddenContent') : card.content}
+                        <SelectTrigger className="h-6 w-auto gap-1 rounded-md border-0 bg-transparent px-1.5 text-[11px] hover:bg-muted focus-visible:ring-2"
+                        >
+                            {(() => {
+                                const opt = factTagOptions.find(o => o.value === (card as FertilizationCard).factTag);
+                                return opt ? (
+                                    <>
+                                        <span className={opt.className}>{opt.letter}</span>
+                                        <span className="text-[11px] font-medium">{opt.label}</span>
+                                    </>
+                                ) : (
+                                     <span className="text-muted-foreground">{t('board.tag')}</span>
+                                );
+                            })()}
+                        </SelectTrigger>
+                        <SelectContent>
+                            {factTagOptions.map(opt => (
+                                <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                                    <span className={opt.className}>{opt.letter}</span> {opt.label}
+                                </SelectItem>
+                            ))}
+                        </SelectContent>
+                    </Select>
+                )}
                     </div>
                 )}
-
-                <div className="flex flex-row gap-1 ml-2 items-center">
-                    {/* Author Avatar */}
-                    {canEditAuthor && !isLocked ? (
-                        <DropdownMenu>
-                            <DropdownMenuTrigger className="focus:outline-none" title={isAnonymousCard ? t('board.anonymous') : undefined}>
-                                {authorAvatar}
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="start">
-                                <DropdownMenuLabel>{t('board.msgAuthor')}</DropdownMenuLabel>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(null); }}>
-                                    <div className="h-4 w-4 rounded-full bg-muted flex items-center justify-center mr-2">
-                                        <Minus className="h-3 w-3" />
-                                    </div>
-                                    {t('common.unassigned')}
-                                </DropdownMenuItem>
-                                <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(currentUserId); }}>
-                                    <UserAvatar
-                                        username={userSettings.username}
-                                        logo={userSettings.logo}
-                                        size="sm"
-                                        className="h-4 w-4 mr-2"
-                                        trigram={users.find(u => u.userId === currentUserId)?.trigram}
-                                    />
-                                    {t('board.myself', { name: userSettings.username })}
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                {users.filter(u => u.userId !== currentUserId && (!u.archived || u.userId === card.authorId)).map(user => (
-                                    <DropdownMenuItem key={user.userId} onClick={(e) => { e.stopPropagation(); onUpdateAuthor(user.userId); }}>
-                                        <UserAvatar
-                                            username={user.username}
-                                            logo={user.logo}
-                                            size="sm"
-                                            className="h-4 w-4 mr-2"
-                                            trigram={(user as UserWithTrigram).trigram}
-                                        />
-                                        {user.username}
-                                    </DropdownMenuItem>
-                                ))}
-                            </DropdownMenuContent>
-                        </DropdownMenu>
-                    ) : (
-                        authorAvatar
-                    )}
-
-                    {!isHiddenFromUser && (
-                        <>
-                            {onAddComment && (
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    className={`h-4 w-4 ${commentsOpen || commentCount > 0 ? 'text-sky-500' : 'text-muted-foreground'} hover:text-sky-600`}
-                                    onClick={(e) => { e.stopPropagation(); setCommentsOpen(prev => !prev); }}
-                                    title={t('board.comments.toggle')}
-                                >
-                                    <MessageSquare className="h-3 w-3" />
-                                    {commentCount > 0 && (
-                                        <span className="text-[9px] font-bold leading-none">{commentCount}</span>
-                                    )}
-                                </Button>
-                            )}
+                <div className="flex-1" aria-hidden="true" />
+                <div className="flex shrink-0 items-center gap-1.5">
+                {!isHiddenFromUser && (
+                    <div className="flex items-center gap-0.5">
+                        {onAddComment && (
+                            <Button
+                                variant="ghost"
+                                size="icon"
+                                className={`h-6 min-w-6 w-auto gap-0.5 px-1 ${commentsOpen || commentCount > 0 ? 'text-sky-600 dark:text-sky-400' : 'text-muted-foreground'} hover:text-sky-700 dark:hover:text-sky-300`}
+                                onClick={(e) => { e.stopPropagation(); setCommentsOpen(prev => !prev); }}
+                                title={t('board.comments.toggle')}
+                                aria-label={t('board.comments.toggle')}
+                                aria-expanded={commentsOpen}
+                            >
+                                <MessageSquare className="h-3.5 w-3.5" />
+                                {commentCount > 0 && (
+                                    <span className="text-[10px] font-semibold leading-none tabular-nums">{commentCount}</span>
+                                )}
+                            </Button>
+                        )}
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={isLocked}
+                            className={`h-6 w-6 ${hasLinkedCards || isLinkingSource || isLinkedToLinkingCard ? 'text-blue-600 dark:text-blue-400' : 'text-muted-foreground'} hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-40`}
+                            onClick={(e) => { e.stopPropagation(); if (!isLocked) onToggleLink(); }}
+                            title={isLocked ? t('board.columnLocked') : (isLinkingSource ? t('board.cancelLinking') : t('board.linkCards'))}
+                            aria-label={isLocked ? t('board.columnLocked') : (isLinkingSource ? t('board.cancelLinking') : t('board.linkCards'))}
+                        >
+                            {isLinkingSource ? <Unlink className="h-3.5 w-3.5" /> : <LinkIcon className="h-3.5 w-3.5" />}
+                        </Button>
+                        {onPromote && !card.promotedTaskId && (
+                             <Button
+                                variant="ghost"
+                                size="icon"
+                                disabled={isLocked}
+                                className="h-6 w-6 text-muted-foreground hover:text-emerald-700 disabled:opacity-40 dark:hover:text-emerald-400"
+                                onClick={(e) => { e.stopPropagation(); if (!isLocked) onPromote(); }}
+                                title={isLocked ? t('board.columnLocked') : t('board.promoteToBacklog')}
+                                aria-label={isLocked ? t('board.columnLocked') : t('board.promoteToBacklog')}
+                             >
+                                <ArrowUpRight className="h-3.5 w-3.5" />
+                            </Button>
+                        )}
+                        {onTogglePin && isModerator && (
                             <Button
                                 variant="ghost"
                                 size="icon"
                                 disabled={isLocked}
-                                className={`h-4 w-4 ${hasLinkedCards || isLinkingSource || isLinkedToLinkingCard ? 'text-blue-500' : 'text-muted-foreground'} hover:text-blue-600 disabled:opacity-40`}
-                                onClick={(e) => { e.stopPropagation(); if (!isLocked) onToggleLink(); }}
-                                title={isLocked ? t('board.columnLocked') : (isLinkingSource ? t('board.cancelLinking') : t('board.linkCards'))}
+                                className={`h-6 w-6 disabled:opacity-40 ${card.pinnedAt != null ? 'text-amber-600 hover:text-amber-700 dark:text-amber-400' : 'text-muted-foreground hover:text-amber-700 dark:hover:text-amber-400'}`}
+                                onClick={(e) => { e.stopPropagation(); if (!isLocked) onTogglePin(); }}
+                                title={isLocked ? t('board.columnLocked') : (card.pinnedAt != null ? t('board.unpinCard') : t('board.pinCard'))}
+                                aria-label={isLocked ? t('board.columnLocked') : (card.pinnedAt != null ? t('board.unpinCard') : t('board.pinCard'))}
                             >
-                                {isLinkingSource ? <Unlink className="h-3 w-3" /> : <LinkIcon className="h-3 w-3" />}
+                                {card.pinnedAt != null ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                             </Button>
-                            {onPromote && !card.promotedTaskId && (
-                                 <Button variant="ghost" size="icon" disabled={isLocked} className="h-4 w-4 text-muted-foreground hover:text-green-600 disabled:opacity-40" onClick={(e) => { e.stopPropagation(); if (!isLocked) onPromote(); }} title={isLocked ? t('board.columnLocked') : t('board.promoteToBacklog')}>
-                                    <ArrowUpRight className="h-3 w-3" />
-                                </Button>
-                            )}
-                            {onTogglePin && isModerator && (
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    disabled={isLocked}
-                                    className={`h-4 w-4 disabled:opacity-40 ${card.pinnedAt != null ? 'text-amber-500 hover:text-amber-600' : 'text-muted-foreground hover:text-amber-500'}`}
-                                    onClick={(e) => { e.stopPropagation(); if (!isLocked) onTogglePin(); }}
-                                    title={isLocked ? t('board.columnLocked') : (card.pinnedAt != null ? t('board.unpinCard') : t('board.pinCard'))}
-                                >
-                                    {card.pinnedAt != null ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                                </Button>
-                            )}
-                            {(card.authorId === currentUserId || isModerator) && (
-                                <Button variant="ghost" size="icon" disabled={isLocked} className="h-4 w-4 text-muted-foreground hover:text-destructive disabled:opacity-40" onClick={(e) => { e.stopPropagation(); if (!isLocked) onDelete(); }} title={isLocked ? t('board.columnLocked') : t('common.delete')}>
-                                    <Trash2 className="h-3 w-3" />
-                                </Button>
-                            )}
-                        </>
-                    )}
+                        )}
+                        {(isCardOwner(card, currentUserId) || isModerator) && (
+                            <Button
+                                variant="ghost"
+                                size="icon"
+                                disabled={isLocked}
+                                className="h-6 w-6 text-muted-foreground hover:text-red-700 disabled:opacity-40 dark:hover:text-red-400"
+                                onClick={(e) => { e.stopPropagation(); if (!isLocked) onDelete(); }}
+                                title={isLocked ? t('board.columnLocked') : t('common.delete')}
+                                aria-label={isLocked ? t('board.columnLocked') : t('common.delete')}
+                            >
+                                <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                        )}
+                    </div>
+                )}
+                <div className="flex shrink-0 items-center">
+                {/* Author Avatar */}
+                {canEditAuthor && !isLocked ? (
+                    <DropdownMenu>
+                        <DropdownMenuTrigger
+                            className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                            title={isAnonymousCard ? t('board.anonymous') : undefined}
+                            aria-label={t('board.changeAuthor')}
+                        >
+                            {authorAvatar}
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start">
+                            <DropdownMenuLabel>{t('board.msgAuthor')}</DropdownMenuLabel>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(null); }}>
+                                <div className="h-4 w-4 rounded-full bg-muted flex items-center justify-center mr-2">
+                                    <Minus className="h-3 w-3" />
+                                </div>
+                                {t('common.unassigned')}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onUpdateAuthor(currentUserId); }}>
+                                <UserAvatar
+                                    username={userSettings.username}
+                                    logo={userSettings.logo}
+                                    size="sm"
+                                    className="h-4 w-4 mr-2"
+                                    trigram={users.find(u => u.userId === currentUserId)?.trigram}
+                                />
+                                {t('board.myself', { name: userSettings.username })}
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            {users.filter(u => u.userId !== currentUserId && (!u.archived || u.userId === card.authorId || u.userId === card.ownerId)).map(user => (
+                                <DropdownMenuItem key={user.userId} onClick={(e) => { e.stopPropagation(); onUpdateAuthor(user.userId); }}>
+                                    <UserAvatar
+                                        username={user.username}
+                                        logo={user.logo}
+                                        size="sm"
+                                        className="h-4 w-4 mr-2"
+                                        trigram={(user as UserWithTrigram).trigram}
+                                    />
+                                    {user.username}
+                                </DropdownMenuItem>
+                            ))}
+                        </DropdownMenuContent>
+                    </DropdownMenu>
+                ) : (
+                    authorAvatar
+                )}
+                </div>
                 </div>
             </div>
-
-            {/* Tags */}
-            {!isHiddenFromUser && (
-                <div className="flex flex-wrap gap-1 mt-2 mb-1">
-                    {tags && tags.length > 0 && !factTagOptions && tags.map((tag, i) => (
-                        <span key={i} className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium flex items-center gap-1 ${tag.className || 'bg-secondary text-secondary-foreground'}`}>
-                            {tag.icon}
-                            {tag.label}
-                        </span>
-                    ))}
-                    {factTagOptions && onUpdateFactTag && (
-                        <Select
-                            value={(card as FertilizationCard).factTag || ''}
-                            onValueChange={(val) => { if (!isLocked) onUpdateFactTag(val); }}
-                            disabled={isLocked}
-                        >
-                            <SelectTrigger className="h-5 px-1.5 text-[10px] w-auto border-0 bg-transparent hover:bg-muted rounded-md gap-1"
-                            >
-                                {(() => {
-                                    const opt = factTagOptions.find(o => o.value === (card as FertilizationCard).factTag);
-                                    return opt ? (
-                                        <>
-                                            <span className={opt.className}>{opt.letter}</span>
-                                            <span className="text-[10px] font-medium">{opt.label}</span>
-                                        </>
-                                    ) : (
-                                         <span className="text-muted-foreground">{t('board.tag')}</span>
-                                    );
-                                })()}
-                            </SelectTrigger>
-                            <SelectContent>
-                                {factTagOptions.map(opt => (
-                                    <SelectItem key={opt.value} value={opt.value} className="text-xs">
-                                        <span className={opt.className}>{opt.letter}</span> {opt.label}
-                                    </SelectItem>
-                                ))}
-                            </SelectContent>
-                        </Select>
-                    )}
-                </div>
-            )}
 
             {/* Card comments */}
             {commentsOpen && onAddComment && !isHiddenFromUser && (
@@ -744,7 +732,7 @@ export const CardView: React.FC<CardViewProps> = ({
                         </span>
                         <button
                             type="button"
-                            className="text-[10px] text-muted-foreground hover:text-foreground"
+                            className="rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             onClick={() => setCommentsOpen(false)}
                         >
                             {t('common.close')}
@@ -784,7 +772,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                             <div className="ml-auto flex items-center gap-0.5">
                                                 <button
                                                     type="button"
-                                                    className="flex h-4 w-4 items-center justify-center text-muted-foreground hover:text-foreground"
+                                                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                                     title={t('board.comments.edit')}
                                                     aria-label={t('board.comments.edit')}
                                                     onClick={() => {
@@ -792,16 +780,16 @@ export const CardView: React.FC<CardViewProps> = ({
                                                         setEditingCommentContent(comment.content);
                                                     }}
                                                 >
-                                                    <Pencil className="h-2.5 w-2.5" />
+                                                    <Pencil className="h-3 w-3" />
                                                 </button>
                                                 <button
                                                     type="button"
-                                                    className="flex h-4 w-4 items-center justify-center text-muted-foreground hover:text-destructive"
+                                                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-red-700 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                                     title={t('board.comments.delete')}
                                                     aria-label={t('board.comments.delete')}
                                                     onClick={() => onDeleteComment?.(comment.id)}
                                                 >
-                                                    <Trash2 className="h-2.5 w-2.5" />
+                                                    <Trash2 className="h-3 w-3" />
                                                 </button>
                                             </div>
                                         )}
@@ -835,7 +823,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                     value={newComment}
                                     onChange={(e) => setNewComment(e.target.value)}
                                     placeholder={t('board.comments.placeholder')}
-                                    className="h-7 text-xs flex-1"
+                                    className="h-8 flex-1 text-xs"
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') {
                                             e.preventDefault();
@@ -846,13 +834,13 @@ export const CardView: React.FC<CardViewProps> = ({
                                 <Button
                                     variant="ghost"
                                     size="icon"
-                                    className="h-7 w-7"
+                                    className="h-8 w-8"
                                     disabled={!cleanCommentContent(newComment)}
                                     onClick={submitComment}
                                     title={t('board.comments.add')}
                                     aria-label={t('board.comments.add')}
                                 >
-                                    <Send className="h-3 w-3" />
+                                    <Send className="h-3.5 w-3.5" />
                                 </Button>
                             </div>
                             <label className="flex items-center gap-2 text-[10px] text-muted-foreground cursor-pointer select-none">
@@ -863,6 +851,9 @@ export const CardView: React.FC<CardViewProps> = ({
                                 />
                                 {t('board.comments.anonymous')}
                             </label>
+                            {commentAnonymous && (
+                                <p className="text-[10px] text-muted-foreground">{t('board.anonymousUiOnlyNote')}</p>
+                            )}
                         </div>
                     )}
                     {isLocked && (
@@ -878,7 +869,7 @@ export const CardView: React.FC<CardViewProps> = ({
                         <PopoverTrigger asChild>
                             <Button variant="outline" size="sm" className="h-6 px-2 text-xs gap-1">
                                 <UsersRound className="h-3 w-3" />
-                                <span className="text-yellow-600 font-bold">{offlineVoterCount}</span>
+                                <span className="font-bold tabular-nums text-amber-700 dark:text-amber-300">{offlineVoterCount}</span>
                                 {t('board.offline')}
                             </Button>
                         </PopoverTrigger>
@@ -932,7 +923,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                 <Button
                                                     variant={value === -1 ? 'default' : 'outline'}
                                                     size="sm"
-                                                    className={`h-6 px-2 text-xs ${value === -1 ? 'bg-red-500 hover:bg-red-600 text-white border-red-500' : 'text-red-500 border-red-200'}`}
+                                                    className={`h-6 px-2 text-xs ${value === -1 ? 'border-red-700 bg-red-700 text-white hover:bg-red-800' : 'border-red-200 text-red-700 dark:border-red-900/60 dark:text-red-400'}`}
                                                     onClick={() => {
                                                         const updated = { ...localOfflineVotes, [voterId]: -1 };
                                                         setLocalOfflineVotes(updated);
@@ -944,7 +935,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                 <Button
                                                     variant={value === 0 ? 'default' : 'outline'}
                                                     size="sm"
-                                                    className={`h-6 px-2 text-xs ${value === 0 ? 'bg-gray-500 hover:bg-gray-600 text-white border-gray-500' : 'border-gray-200'}`}
+                                                    className={`h-6 px-2 text-xs ${value === 0 ? 'border-gray-600 bg-gray-600 text-white hover:bg-gray-700' : 'border-border'}`}
                                                     onClick={() => {
                                                         const updated = { ...localOfflineVotes, [voterId]: 0 };
                                                         setLocalOfflineVotes(updated);
@@ -956,7 +947,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                 <Button
                                                     variant={value === 1 ? 'default' : 'outline'}
                                                     size="sm"
-                                                    className={`h-6 px-2 text-xs ${value === 1 ? 'bg-green-600 hover:bg-green-700 text-white border-green-600' : 'text-green-600 border-green-200'}`}
+                                                    className={`h-6 px-2 text-xs ${value === 1 ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800' : 'border-emerald-200 text-emerald-700 dark:border-emerald-900/60 dark:text-emerald-400'}`}
                                                     onClick={() => {
                                                         const updated = { ...localOfflineVotes, [voterId]: 1 };
                                                         setLocalOfflineVotes(updated);
@@ -980,6 +971,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                         onOfflineVotesChange?.(card.id, updated);
                                                     }}
                                                     disabled={value <= 0}
+                                                    aria-label={t('board.decreasePoints')}
                                                 >
                                                     <Minus className="h-3 w-3" />
                                                 </Button>
@@ -994,6 +986,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                         setLocalOfflineVotes(updated);
                                                         onOfflineVotesChange?.(card.id, updated);
                                                     }}
+                                                    aria-label={t('board.increasePoints')}
                                                 >
                                                     <Plus className="h-3 w-3" />
                                                 </Button>
@@ -1006,7 +999,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                         key={grade.value}
                                                         variant={value === grade.value ? 'default' : 'outline'}
                                                         size="sm"
-                                                        className={`h-6 px-1.5 text-[10px] ${value === grade.value ? grade.color : ''}`}
+                                                        className={`h-6 px-1.5 text-[10px] ${value === grade.value ? `${grade.color} ${mjTextClass(grade.value)}` : ''}`}
                                                         onClick={() => {
                                                             const updated = { ...localOfflineVotes, [voterId]: grade.value };
                                                             setLocalOfflineVotes(updated);
@@ -1022,13 +1015,14 @@ export const CardView: React.FC<CardViewProps> = ({
                                         <Button
                                             variant="ghost"
                                             size="icon"
-                                            className="h-6 w-6 text-destructive hover:text-destructive ml-auto"
+                                            className="ml-auto h-6 w-6 text-muted-foreground hover:text-red-700 dark:hover:text-red-400"
                                             onClick={() => {
                                                 const updated = { ...localOfflineVotes };
                                                 delete updated[voterId];
                                                 setLocalOfflineVotes(updated);
                                                 onOfflineVotesChange?.(card.id, updated);
                                             }}
+                                            aria-label={t('common.delete')}
                                         >
                                             <Trash2 className="h-3 w-3" />
                                         </Button>
@@ -1038,7 +1032,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                     <Button
                                         variant="ghost"
                                         size="sm"
-                                        className="w-full text-xs text-destructive hover:text-destructive"
+                                        className="w-full text-xs text-red-700 hover:bg-red-50 hover:text-red-700 dark:text-red-400 dark:hover:bg-red-950/40"
                                         onClick={() => {
                                             setLocalOfflineVotes({});
                                             onOfflineVotesChange?.(card.id, {});
@@ -1055,7 +1049,7 @@ export const CardView: React.FC<CardViewProps> = ({
                         <Button
                             variant="ghost"
                             size="icon"
-                            className={`h-6 w-6 ${commentsOpen || commentCount > 0 ? 'text-sky-500 hover:text-sky-600' : 'text-muted-foreground hover:text-foreground'}`}
+                            className={`h-6 w-6 ${commentsOpen || commentCount > 0 ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400' : 'text-muted-foreground hover:text-foreground'}`}
                             onClick={(e) => { e.stopPropagation(); setCommentsOpen(prev => !prev); }}
                             title={t('board.comments.toggle')}
                             aria-label={t('board.comments.toggle')}
@@ -1068,7 +1062,7 @@ export const CardView: React.FC<CardViewProps> = ({
             )}
             {showOfflineVotesPanel && !isModerator && !isHiddenFromUser && offlineVoterCount > 0 && (
                 <div className="mt-1 flex items-center gap-1">
-                    <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300 font-medium">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 dark:bg-amber-900/30 dark:text-amber-200">
                         <UsersRound className="h-3 w-3" />
                         {t('board.offlineCount', { count: offlineVoterCount })}
                     </span>
@@ -1117,16 +1111,16 @@ export const CardView: React.FC<CardViewProps> = ({
                                         const totalVotes = onlineVotes + offlineThumbsUp;
                                         const hasVotes = totalVotes > 0;
                                         return (
-                                            <div className={`w-full relative flex items-center justify-start gap-2 p-1.5 rounded-md text-sm font-medium cursor-help overflow-hidden ${hasVotes ? 'bg-gray-400 border border-gray-400 text-white' : 'bg-muted/50 border text-primary'}`}>
+                                            <div className={`w-full relative flex items-center justify-start gap-2 p-1.5 rounded-md border text-sm font-medium cursor-help overflow-hidden ${hasVotes ? 'border-emerald-600/25 bg-emerald-50/60 dark:border-emerald-400/25 dark:bg-emerald-950/30' : 'border-border bg-muted/40'}`}>
                                                 {voteBadgeFill}
-                                                <ThumbsUp className="h-4 w-4 relative z-10" />
-                                                <span className="relative z-10">
+                                                <ThumbsUp className={`h-4 w-4 relative z-10 ${hasVotes ? 'text-emerald-700 dark:text-emerald-300' : 'text-muted-foreground'}`} />
+                                                <span className="relative z-10 tabular-nums">
                                                     {totalVotes}
                                                 </span>
-                                                 <span className={`text-xs relative z-10 ${hasVotes ? 'text-white/80' : 'text-muted-foreground'}`}>{t('board.votes')}</span>
-                                                 {offlineThumbsUp > 0 && (
-                                                     <span className="text-xs relative z-10 text-yellow-300 ml-auto">
-                                                         {t('board.offlineThumbsUp', { count: offlineThumbsUp })}
+                                                <span className="text-xs relative z-10 text-muted-foreground">{t('board.votes')}</span>
+                                                {offlineThumbsUp > 0 && (
+                                                    <span className="text-xs relative z-10 ml-auto text-amber-700 dark:text-amber-300">
+                                                        {t('board.offlineThumbsUp', { count: offlineThumbsUp })}
                                                     </span>
                                                 )}
                                             </div>
@@ -1137,11 +1131,14 @@ export const CardView: React.FC<CardViewProps> = ({
                                 <Button
                                     variant={card.votes[currentUserId] === 1 ? 'default' : 'outline'}
                                     size="sm"
-                                    className="w-full h-8"
+                                    className="h-8 w-full"
                                     onClick={(e) => { e.stopPropagation(); handleVote(1); }}
                                     disabled={votingPhase !== 'VOTING'}
+                                    title={t('board.vote')}
+                                    aria-label={t('board.vote')}
+                                    aria-pressed={card.votes[currentUserId] === 1}
                                 >
-                                    <ThumbsUp className="h-3 w-3 mr-2" />
+                                    <ThumbsUp className="mr-2 h-3.5 w-3.5" />
                                     {card.votes[currentUserId] === 1 ? 1 : ""}
                                 </Button>
                             )}
@@ -1164,19 +1161,19 @@ export const CardView: React.FC<CardViewProps> = ({
                                         const isPositive = netScore >= 0;
                                         const widthPct = Math.round(intensity * 100) / 2;
                                         return (
-                                            <div className={`w-full relative flex items-center justify-start gap-2 p-1.5 rounded-md text-sm font-medium cursor-help overflow-hidden ${hasVotes ? 'bg-gray-400 border border-gray-400 text-white' : 'bg-muted/50 border text-primary'}`}>
+                                            <div className="relative flex w-full items-center justify-start gap-2 overflow-hidden rounded-md border border-border bg-muted/40 p-1.5 text-sm font-medium cursor-help">
                                                 {intensity > 0 && (
                                                     <div
-                                                        className={`absolute inset-y-0 ${isPositive ? 'left-1/2 bg-green-600 rounded-r-md' : 'right-1/2 bg-red-600 rounded-l-md'} transition-all`}
+                                                        className={`absolute inset-y-0 transition-all ${isPositive ? 'left-1/2 rounded-r-md bg-emerald-500/20 dark:bg-emerald-400/20' : 'right-1/2 rounded-l-md bg-red-500/20 dark:bg-red-400/20'}`}
                                                         style={{ width: `${widthPct}%` }}
                                                     />
                                                 )}
-                                                <span className="relative z-10 inline-flex items-center justify-center rounded-bl-sm border-l-2 border-b-2 border-current h-4 min-w-[1.25rem] px-0.5 text-[10px] font-bold">+/-</span>
-                                                <span className="relative z-10">
+                                                <span className="relative z-10 inline-flex h-4 min-w-[1.25rem] items-center justify-center border-b-2 border-l-2 border-current px-0.5 text-[10px] font-bold">+/-</span>
+                                                <span className="relative z-10 tabular-nums">
                                                  {hasVotes ? `${netScore > 0 ? '+' : ''}${netScore}` : `${voteCount} ${t('board.votes')}`}
                                                 </span>
                                                 {hasVotes && (
-                                                    <span className={`text-xs relative z-10 ${hasVotes ? 'text-white/80' : 'text-muted-foreground'}`}>{t('board.pts')}</span>
+                                                    <span className="relative z-10 text-xs text-muted-foreground">{t('board.pts')}</span>
                                                 )}
                                             </div>
                                         );
@@ -1188,9 +1185,9 @@ export const CardView: React.FC<CardViewProps> = ({
                                         <Button
                                             variant={card.votes[currentUserId] === -1 ? 'default' : 'outline'}
                                             size="sm"
-                                            className={`flex-1 h-8 ${card.votes[currentUserId] === -1
-                                                ? 'bg-red-500 hover:bg-red-600 text-white border-red-500'
-                                                : 'text-red-500 border-red-200 hover:bg-red-50 dark:hover:bg-red-950/30'
+                                            className={`h-8 flex-1 ${card.votes[currentUserId] === -1
+                                                ? 'border-red-700 bg-red-700 text-white hover:bg-red-800'
+                                                : 'border-red-200 text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/30'
                                                 }`}
                                             onClick={(e) => { e.stopPropagation(); handleVote(-1); }}
                                             disabled={votingPhase !== 'VOTING'}
@@ -1200,9 +1197,9 @@ export const CardView: React.FC<CardViewProps> = ({
                                         <Button
                                             variant={card.votes[currentUserId] === 0 ? 'default' : 'outline'}
                                             size="sm"
-                                            className={`flex-1 h-8 ${card.votes[currentUserId] === 0
-                                                ? 'bg-gray-500 hover:bg-gray-600 text-white border-gray-500'
-                                                : 'text-black border-gray-200 hover:bg-gray-50 dark:hover:bg-gray-900/30'
+                                            className={`h-8 flex-1 ${card.votes[currentUserId] === 0
+                                                ? 'border-gray-600 bg-gray-600 text-white hover:bg-gray-700'
+                                                : 'border-border text-foreground hover:bg-muted'
                                                 }`}
                                             onClick={(e) => { e.stopPropagation(); handleVote(0); }}
                                             disabled={votingPhase !== 'VOTING'}
@@ -1212,9 +1209,9 @@ export const CardView: React.FC<CardViewProps> = ({
                                         <Button
                                             variant={card.votes[currentUserId] === 1 ? 'default' : 'outline'}
                                             size="sm"
-                                            className={`flex-1 h-8 ${card.votes[currentUserId] === 1
-                                                ? 'bg-green-600 hover:bg-green-700 text-white border-green-600'
-                                                : 'text-green-600 border-green-200 hover:bg-green-50 dark:hover:bg-green-950/30'
+                                            className={`h-8 flex-1 ${card.votes[currentUserId] === 1
+                                                ? 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800'
+                                                : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-900/60 dark:text-emerald-400 dark:hover:bg-emerald-950/30'
                                                 }`}
                                             onClick={(e) => { e.stopPropagation(); handleVote(1); }}
                                             disabled={votingPhase !== 'VOTING'}
@@ -1233,7 +1230,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                      const median = getMJMedian(mergedVotes);
                                                      if (median === null) return <span className="text-xs text-muted-foreground">{t('board.noVotesCast')}</span>;
                                                      const label = median > 0 ? '+1' : (median < 0 ? '-1' : '0');
-                                                     const color = median > 0 ? 'text-green-600' : (median < 0 ? 'text-red-600' : 'text-black');
+                                                     const color = median > 0 ? 'text-emerald-700 dark:text-emerald-400' : (median < 0 ? 'text-red-700 dark:text-red-400' : 'text-foreground');
                                                      return <span className={`text-xs font-bold ${color}`}>{t('board.medianLabel', { label })} <span className="text-muted-foreground font-normal">{t('board.votesCount', { count: Object.keys(mergedVotes).length })}</span></span>
                                                  })()}
                                             </div>
@@ -1255,13 +1252,13 @@ export const CardView: React.FC<CardViewProps> = ({
                                          const totalPoints = Object.values(mergedVotes).reduce((a, b) => a + b, 0);
                                         const hasPoints = totalPoints > 0;
                                         return (
-                                            <div className={`w-full relative flex items-center justify-start gap-2 p-1.5 rounded-md text-sm font-medium cursor-help overflow-hidden ${hasPoints ? 'bg-gray-400 border border-gray-400 text-white' : 'bg-muted/50 border text-primary'}`}>
+                                            <div className={`relative flex w-full items-center justify-start gap-2 overflow-hidden rounded-md border p-1.5 text-sm font-medium cursor-help ${hasPoints ? 'border-emerald-600/25 bg-emerald-50/60 dark:border-emerald-400/25 dark:bg-emerald-950/30' : 'border-border bg-muted/40'}`}>
                                                 {voteBadgeFill}
-                                                <BarChart3 className="h-4 w-4 relative z-10" />
-                                                <span className="relative z-10">
+                                                <BarChart3 className={`relative z-10 h-4 w-4 ${hasPoints ? 'text-emerald-700 dark:text-emerald-300' : 'text-muted-foreground'}`} />
+                                                <span className="relative z-10 tabular-nums">
                                                     {totalPoints}
                                                 </span>
-                                                <span className={`text-xs relative z-10 ${hasPoints ? 'text-white/80' : 'text-muted-foreground'}`}>{t('board.pts')}</span>
+                                                <span className="relative z-10 text-xs text-muted-foreground">{t('board.pts')}</span>
                                             </div>
                                         );
                                     })()}
@@ -1269,9 +1266,9 @@ export const CardView: React.FC<CardViewProps> = ({
                             ) : (
                                 <div className="flex items-center justify-between">
                                     <div className="flex items-center gap-1">
-                                        <Button variant="outline" size="icon" className="h-6 w-6" onClick={(e) => { e.stopPropagation(); handleVote(-1); }} disabled={votingPhase !== 'VOTING'}><Minus className="h-3 w-3" /></Button>
-                                        <span className="text-sm font-bold w-6 text-center">{card.votes[currentUserId] || 0}</span>
-                                        <Button variant="outline" size="icon" className="h-6 w-6" onClick={(e) => { e.stopPropagation(); handleVote(1); }} disabled={votingPhase !== 'VOTING'}><Plus className="h-3 w-3" /></Button>
+                                        <Button variant="outline" size="icon" className="h-7 w-7" onClick={(e) => { e.stopPropagation(); handleVote(-1); }} disabled={votingPhase !== 'VOTING'} aria-label={t('board.decreasePoints')}><Minus className="h-3.5 w-3.5" /></Button>
+                                        <span className="w-7 text-center text-sm font-bold tabular-nums">{card.votes[currentUserId] || 0}</span>
+                                        <Button variant="outline" size="icon" className="h-7 w-7" onClick={(e) => { e.stopPropagation(); handleVote(1); }} disabled={votingPhase !== 'VOTING'} aria-label={t('board.increasePoints')}><Plus className="h-3.5 w-3.5" /></Button>
                                     </div>
                                     <div className="text-xs text-muted-foreground">
                                         {t('board.unspent', { remaining: (maxPoints || 10) - (userPointsUsed || 0) })}
@@ -1298,7 +1295,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                         })()}
                                         ${(() => {
                                             const median = getMJMedian(mergedVotes);
-                                            return [1, 2].includes(median || 0) ? 'text-black' : 'text-white';
+                                            return median === null ? 'text-foreground' : mjTextClass(median);
                                         })()}
                                     `}>
                                         {(() => {
@@ -1339,7 +1336,7 @@ export const CardView: React.FC<CardViewProps> = ({
                                                     onClick={(e) => { e.stopPropagation(); handleVote(grade.value); }}
                                                     className="flex items-center gap-2 cursor-pointer"
                                                 >
-                                                    <span className={`flex items-center justify-center w-5 h-5 rounded ${grade.color} text-[10px]`}>
+                                                    <span className={`flex h-5 w-5 items-center justify-center rounded text-[10px] ${grade.color} ${mjTextClass(grade.value)}`}>
                                                         {grade.icon}
                                                     </span>
                                                     <span>{getMJLabel(grade.value)}</span>

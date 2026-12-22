@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { moveColumn, orderColumns } from './column-order';
+import { moveColumn, orderColumns, resolveColumnOrder } from './column-order';
 
 const defaults = [
   { id: 'a', title: 'A' },
@@ -28,5 +28,11 @@ describe('column order', () => {
 
   it('leaves the order untouched for an unknown target', () => {
     expect(moveColumn(defaults, 'a', 'missing', 'before')).toBe(defaults);
+  });
+
+  it('resolves explicit order, falling back to the column array order', () => {
+    expect(resolveColumnOrder(defaults, ['c', 'a'])).toEqual(['c', 'a']);
+    expect(resolveColumnOrder(defaults, undefined)).toEqual(['a', 'b', 'c']);
+    expect(resolveColumnOrder(undefined, undefined)).toEqual([]);
   });
 });

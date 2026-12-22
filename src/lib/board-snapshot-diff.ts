@@ -7,6 +7,7 @@ import type {
   FertilizationColumn,
 } from './persistence-types';
 import type { BoardSnapshotContent } from './board-snapshots';
+import { resolveColumnOrder } from './column-order';
 
 export interface CardDelta {
   id: string;
@@ -66,6 +67,13 @@ export interface BoardSnapshotDiff {
 export interface DiffOptions {
   /** Shown instead of a card's text when the card is masked for this viewer. */
   hiddenPlaceholder?: string;
+  /**
+   * Unmasked per-card ownership lookups used when the compared card arrays
+   * were masked for display (masking strips `ownerId` from anonymous cards).
+   * The diff only reports the field name, never the id.
+   */
+  currentOwnerIds?: ReadonlyMap<string, string | null | undefined>;
+  snapshotOwnerIds?: ReadonlyMap<string, string | null | undefined>;
 }
 
 const SETTING_FIELD_ORDER = [
@@ -127,6 +135,7 @@ function cardChangedFields(
   currentMembership: Map<string, string>,
   snapshotMembership: Map<string, string>,
   boardType: BoardSnapshotType,
+  opts: DiffOptions,
 ): string[] {
   const fields: string[] = [];
   if (!sameValue(current.content, snapshot.content)) fields.push('content');
@@ -143,6 +152,13 @@ function cardChangedFields(
   if (!sameStringSet(current.linkedCardIds, snapshot.linkedCardIds)) fields.push('linkedCardIds');
   if (!sameValue(current.promotedTaskId, snapshot.promotedTaskId)) fields.push('promotedTaskId');
   if (!sameValue(current.isAnonymous, snapshot.isAnonymous)) fields.push('isAnonymous');
+  const currentOwnerId = opts.currentOwnerIds?.has(current.id)
+    ? opts.currentOwnerIds.get(current.id)
+    : current.ownerId;
+  const snapshotOwnerId = opts.snapshotOwnerIds?.has(snapshot.id)
+    ? opts.snapshotOwnerIds.get(snapshot.id)
+    : snapshot.ownerId;
+  if (!sameValue(currentOwnerId ?? null, snapshotOwnerId ?? null)) fields.push('ownerId');
   if (!sameValue(current.comments, snapshot.comments)) fields.push('comments');
   if (currentMembership.get(current.id) !== snapshotMembership.get(snapshot.id)) {
     fields.push('group');
@@ -225,6 +241,7 @@ export function diffBoardContent(
       currentMembership,
       snapshotMembership,
       boardType,
+      opts,
     );
     if (changedFields.length > 0) {
       changed.push({
@@ -339,6 +356,26 @@ export function diffBoardContent(
     if (!sameValue(currentRecord[field], snapshotRecord[field])) {
       settings.push({ field, from: currentRecord[field], to: snapshotRecord[field] });
     }
+  }
+  // Restoring a snapshot reorders columns, so a reorder-only difference must
+  // not be reported as an empty diff. Compare the effective order (explicit
+  // order, else column array order) restricted to columns present on both
+  // sides so adding/removing a column is not also reported as a reorder.
+  const sharedColumnIds = new Set(
+    currentColumns.map(column => column.id).filter(id => snapshotColumnsById.has(id)),
+  );
+  const currentColumnOrder = resolveColumnOrder(currentBoard.columns, currentBoard.columnOrder)
+    .filter(id => sharedColumnIds.has(id));
+  const snapshotColumnOrder = resolveColumnOrder(
+    snapshotContent.columns,
+    snapshotContent.columnOrder,
+  ).filter(id => sharedColumnIds.has(id));
+  if (!sameValue(currentColumnOrder, snapshotColumnOrder)) {
+    settings.push({
+      field: 'columnOrder',
+      from: currentColumnOrder,
+      to: snapshotColumnOrder,
+    });
   }
 
   return {

@@ -11,6 +11,8 @@ import type {
 } from './persistence-types';
 import { migrateOfflineVotes } from './board-migrations.js';
 import { maskAnonymousComments } from './card-comments.js';
+import { isCardAnonymous } from './board-cards.js';
+import { resolveColumnOrder } from './column-order.js';
 import { CURRENT_SCHEMA_VERSION } from './schema-version.js';
 
 export const MAX_SNAPSHOTS_PER_BOARD = 25;
@@ -153,6 +155,7 @@ export function mergeSnapshotContentIntoBoard(
     const dreamContent = content as DreamSnapshotContent;
     return {
       ...dreamContent,
+      columnOrder: resolveColumnOrder(dreamContent.columns, dreamContent.columnOrder),
       groups: dreamContent.groups ?? [],
       moderatorId: current.moderatorId,
       isSessionActive: current.isSessionActive,
@@ -164,6 +167,7 @@ export function mergeSnapshotContentIntoBoard(
   const fertilizationContent = content as FertilizationSnapshotContent;
   return {
     ...fertilizationContent,
+    columnOrder: resolveColumnOrder(fertilizationContent.columns, fertilizationContent.columnOrder),
     groups: fertilizationContent.groups ?? [],
     moderatorId: current.moderatorId,
     isSessionActive: current.isSessionActive,
@@ -212,12 +216,13 @@ export function defaultSnapshotTitle(
  */
 export function isCardHiddenFromViewer(
   hiddenEdition: boolean,
-  card: Pick<FertilizationCard, 'authorId' | 'isRevealed'>,
+  card: Pick<FertilizationCard, 'authorId' | 'isRevealed' | 'ownerId'>,
   viewerId: string | null,
 ): boolean {
   if (!hiddenEdition || card.isRevealed) return false;
-  if (card.authorId == null) return true;
-  return card.authorId !== viewerId;
+  const ownerId = card.authorId ?? card.ownerId ?? null;
+  if (ownerId == null) return true;
+  return ownerId !== viewerId;
 }
 
 /**
@@ -263,36 +268,36 @@ export function maskSnapshotContentForViewer(
   viewerId: string | null,
 ): BoardSnapshotContent {
   const cloned = cloneContent(content) as BoardSnapshotContent;
-  if (isSnapshotModerator(currentBoard, viewerId)) {
-    // Even the moderator must not see anonymous comment authors in shared
-    // snapshot content previews/export paths.
-    const cards = cloned.cards as FertilizationCard[];
-    return {
-      ...cloned,
-      cards: cards.map(card =>
-        card.comments?.length ? { ...card, comments: maskAnonymousComments(card.comments) } : card
-      ),
-    } as BoardSnapshotContent;
-  }
+  const maskVisibleCard = (card: FertilizationCard): FertilizationCard => {
+    const withMaskedComments = card.comments?.length
+      ? { ...card, comments: maskAnonymousComments(card.comments) }
+      : card;
+    if (isCardAnonymous(withMaskedComments)) {
+      // Anonymous cards keep internal ownership in shared/raw board data for
+      // editing; masked preview/export content hides it for display.
+      return { ...withMaskedComments, authorId: null, ownerId: null, isAnonymous: true };
+    }
+    return withMaskedComments;
+  };
 
-  const hiddenMode = snapshotHiddenMode(cloned, currentBoard);
-  if (!hiddenMode) {
-    const cards = cloned.cards as FertilizationCard[];
-    return {
-      ...cloned,
-      cards: cards.map(card =>
-        card.comments?.length ? { ...card, comments: maskAnonymousComments(card.comments) } : card
-      ),
-    } as BoardSnapshotContent;
-  }
-
+  // Moderators and visible-mode snapshots only need anonymous ownership hidden.
+  const hiddenMode =
+    !isSnapshotModerator(currentBoard, viewerId) && snapshotHiddenMode(cloned, currentBoard);
   const cards = cloned.cards as FertilizationCard[];
+  if (!hiddenMode) {
+    return {
+      ...cloned,
+      cards: cards.map(maskVisibleCard),
+    } as BoardSnapshotContent;
+  }
+
   const maskedCards = cards.map(card => {
     if (isCardHiddenFromViewer(hiddenMode, card, viewerId)) {
       return {
         ...card,
         content: '',
         authorId: null,
+        ownerId: null,
         isAnonymous: true,
         votes: {},
         offlineVotes: {},
@@ -302,10 +307,7 @@ export function maskSnapshotContentForViewer(
         comments: [],
       };
     }
-    if (card.comments?.length) {
-      return { ...card, comments: maskAnonymousComments(card.comments) };
-    }
-    return card;
+    return maskVisibleCard(card);
   });
   return { ...cloned, cards: maskedCards } as BoardSnapshotContent;
 }

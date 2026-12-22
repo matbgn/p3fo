@@ -2,17 +2,24 @@ import { describe, expect, it } from 'vitest';
 import type { CardGroup } from './persistence-types';
 import {
   buildColumnItems,
+  cardsArrivingInColumn,
   createGroup,
   deleteGroupWithCards,
   groupedCardIds,
+  hasLockedCardInSelection,
   mergeIntoGroup,
   moveGroupToColumn,
   popCardFromGroup,
   readCardDragId,
+  readCardIdsDragData,
+  readGroupDragId,
   removeCardFromGroups,
+  removeCardsAndCleanLinks,
   toggleGroupPin,
   ungroup,
   writeCardDragData,
+  writeCardIdsDragData,
+  writeGroupDragData,
 } from './board-groups';
 
 const group = (overrides: Partial<CardGroup> = {}): CardGroup => ({
@@ -27,6 +34,22 @@ const group = (overrides: Partial<CardGroup> = {}): CardGroup => ({
 describe('board groups', () => {
   it('reports grouped card ids', () => {
     expect(groupedCardIds([group()])).toEqual(new Set(['a', 'b']));
+  });
+
+  it('returns only cards arriving from another display column', () => {
+    const board = {
+      cards: [
+        { id: 'a', columnId: 'from' },
+        { id: 'b', columnId: 'to' },
+      ],
+    };
+    const getColumnId = (
+      card: { id: string; columnId: string },
+      _board: typeof board,
+    ) => card.columnId;
+    expect(
+      cardsArrivingInColumn(board, board.cards, 'to', getColumnId).map(card => card.id),
+    ).toEqual(['a']);
   });
 
   it('dissolves other groups when cards are regrouped', () => {
@@ -56,6 +79,41 @@ describe('board groups', () => {
 
   it('ungroups without touching cards', () => {
     expect(ungroup([group()], 'g1')).toEqual([]);
+  });
+
+  it('cleans links when deleting single cards through the shared helper', () => {
+    const cards = [
+      { id: 'a', linkedCardIds: ['b'] },
+      { id: 'b', linkedCardIds: ['a'] },
+    ];
+    expect(removeCardsAndCleanLinks(cards, ['a'])).toEqual([{ id: 'b', linkedCardIds: [] }]);
+  });
+
+  it('detects selected cards in locked columns', () => {
+    const board = {
+      cards: [
+        { id: 'a', columnId: 'open' },
+        { id: 'b', columnId: 'locked' },
+      ],
+    };
+    const getColumnId = (card: { columnId: string }) => card.columnId;
+    const isColumnLocked = (columnId: string) => columnId === 'locked';
+    expect(
+      hasLockedCardInSelection<{ id: string; columnId: string }, typeof board>(
+        board,
+        ['a'],
+        getColumnId,
+        isColumnLocked,
+      ),
+    ).toBe(false);
+    expect(
+      hasLockedCardInSelection<{ id: string; columnId: string }, typeof board>(
+        board,
+        ['a', 'b'],
+        getColumnId,
+        isColumnLocked,
+      ),
+    ).toBe(true);
   });
 
   it('deletes a group with its cards and cleans card links', () => {
@@ -167,6 +225,20 @@ describe('board groups', () => {
       return value(b) - value(a);
     });
     expect(items[0].kind).toBe('group');
+  });
+
+  it('writes and reads consistent group and multi-card drag payloads', () => {
+    const store: Record<string, string> = {};
+    const transfer = {
+      setData: (key: string, value: string) => {
+        store[key] = value;
+      },
+      getData: (key: string) => store[key] || '',
+    } as unknown as DataTransfer;
+    writeGroupDragData(transfer, 'group-1');
+    expect(readGroupDragId(transfer)).toBe('group-1');
+    writeCardIdsDragData(transfer, ['a', 'b']);
+    expect(readCardIdsDragData(transfer)).toEqual(['a', 'b']);
   });
 
   it('writes and reads a consistent card drag payload', () => {

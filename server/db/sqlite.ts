@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
@@ -2338,6 +2338,13 @@ class SqliteClient implements DbClient {
     return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
   }
 
+  async getFertilizationBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const row = this.db
+      .prepare(`SELECT json_extract("data", '$.columnOrder') AS "columnOrder" FROM "fertilizationBoard" WHERE "scopeCircleId" = ?`)
+      .get(scopeCircleId) as { columnOrder?: unknown } | undefined;
+    return parseStoredColumnOrder(row?.columnOrder);
+  }
+
   async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
       INSERT INTO "fertilizationBoard"("id", "scopeCircleId", "data")
@@ -2350,6 +2357,13 @@ class SqliteClient implements DbClient {
   async getDreamBoardState(scopeCircleId = 'root'): Promise<DreamBoardEntity | null> {
     const row = this.db.prepare('SELECT data FROM "dreamBoard" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
     return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
+  }
+
+  async getDreamBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const row = this.db
+      .prepare(`SELECT json_extract("data", '$.columnOrder') AS "columnOrder" FROM "dreamBoard" WHERE "scopeCircleId" = ?`)
+      .get(scopeCircleId) as { columnOrder?: unknown } | undefined;
+    return parseStoredColumnOrder(row?.columnOrder);
   }
 
   async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {

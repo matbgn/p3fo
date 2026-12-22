@@ -1374,7 +1374,7 @@
     "printDescription": "Choose what to include in the printable view. Use your browser print dialog to save as PDF.",
     "printIncludeComments": "Include comments",
     "printIncludeAuthors": "Include author names",
-    "printAnonymousNote": "Anonymous cards and comments never reveal their author.",
+    "printAnonymousNote": "Anonymous cards and comments hide author names in the UI and printouts only. Internal ownership is retained for editing and can still be recovered from shared board data or the snapshot API.",
     "printNow": "Print"
   },
   "boardHistory": {
@@ -1862,6 +1862,7 @@
     "addCard": "Add Card",
     "addCardWithName": "Add card with your name",
     "addAnonymousCard": "Add anonymous card",
+    "anonymousUiOnlyNote": "Name hidden in the UI only. Internal ownership is retained for editing and can still be read from shared board data or the API.",
     "noCards": "No cards in this column yet.",
     "noVotesCastYet": "No votes cast yet",
     "voters": "voters",
@@ -1934,13 +1935,22 @@
       "online": "{{count}} online",
       "online_one": "1 online",
       "you": "you",
-      "moderator": "Moderator",
       "inactive": "Inactive",
       "cardsCount": "{{count}} cards",
       "cardsCount_one": "1 card"
     },
     "reorderColumn": "Drag to reorder column",
-    "changeColumnColor": "Change column color"
+    "changeColumnColor": "Change column color",
+    "filters": "Filters",
+    "controls": "Controls",
+    "exitFocus": "Exit Focus",
+    "exitFocusTitle": "Exit focus mode (F11 or Esc)",
+    "lockColumn": "Lock column",
+    "unlockColumn": "Unlock column",
+    "vote": "Vote",
+    "changeAuthor": "Change author",
+    "increasePoints": "Increase points",
+    "decreasePoints": "Decrease points"
   },
   "storyboard": {
     "difficultyTitle": "Difficulty: {{level}}"

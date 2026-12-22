@@ -176,6 +176,25 @@ export interface VoteResponseUpsert {
 }
 
 // Define the database client interface
+/**
+ * Validate a stored board `columnOrder` value returned either parsed (Postgres
+ * jsonb) or as JSON text (SQLite json_extract). Returns undefined unless it is
+ * an array of column id strings.
+ */
+export function parseStoredColumnOrder(value: unknown): string[] | undefined {
+  let candidate = value;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return undefined;
+    }
+  }
+  return Array.isArray(candidate) && candidate.every(entry => typeof entry === 'string')
+    ? (candidate as string[])
+    : undefined;
+}
+
 export interface DbClient {
   initialize(): Promise<void>;
   /**
@@ -255,10 +274,12 @@ export interface DbClient {
 
   // Fertilization Board
   getFertilizationBoardState(scopeCircleId?: string): Promise<FertilizationBoardEntity | null>;
+  getFertilizationBoardColumnOrder(scopeCircleId?: string): Promise<string[] | undefined>;
   updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Dream Board
   getDreamBoardState(scopeCircleId?: string): Promise<DreamBoardEntity | null>;
+  getDreamBoardColumnOrder(scopeCircleId?: string): Promise<string[] | undefined>;
   updateDreamBoardState(state: DreamBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Salary Board

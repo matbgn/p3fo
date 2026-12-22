@@ -120,6 +120,72 @@ describe('board snapshot diff', () => {
     expect(diff.columns.changed[0].changedFields).toContain('title');
   });
 
+  it('reports column reorder-only differences', () => {
+    const columns = [
+      { id: 'a', title: 'A', color: '#fff', isLocked: false },
+      { id: 'b', title: 'B', color: '#fff', isLocked: false },
+    ];
+    const current = baseBoard({ columns, cards: [], columnOrder: ['a', 'b'] });
+    const snapshot = baseContent({ columns, cards: [], columnOrder: ['b', 'a'] });
+    const diff = diffBoardContent('dream', current, snapshot);
+    expect(isDiffEmpty(diff)).toBe(false);
+    expect(diff.settings).toContainEqual({
+      field: 'columnOrder',
+      from: ['a', 'b'],
+      to: ['b', 'a'],
+    });
+  });
+
+  it('treats explicit columnOrder and array order with the same order as equal', () => {
+    const columns = [
+      { id: 'a', title: 'A', color: '#fff', isLocked: false },
+      { id: 'b', title: 'B', color: '#fff', isLocked: false },
+    ];
+    const current = baseBoard({ columns, cards: [] });
+    const snapshot = baseContent({ columns, cards: [], columnOrder: ['a', 'b'] });
+    expect(isDiffEmpty(diffBoardContent('dream', current, snapshot))).toBe(true);
+  });
+
+
+  it('reports anonymous-card ownership changes even when the preview masks owner ids', () => {
+    const current = baseBoard({
+      cards: [
+        {
+          ...baseContent().cards[0],
+          authorId: null,
+          isAnonymous: true,
+          ownerId: 'u1',
+        },
+      ],
+    });
+    const snapshot = baseContent({
+      cards: [
+        {
+          ...baseContent().cards[0],
+          authorId: null,
+          isAnonymous: true,
+          ownerId: 'u2',
+        },
+      ],
+    });
+    const rawDiff = diffBoardContent('dream', current, snapshot);
+    expect(rawDiff.cards.changed[0]?.changedFields).toContain('ownerId');
+
+    const maskedCurrent = {
+      ...current,
+      cards: current.cards.map(card => ({ ...card, ownerId: null })),
+    };
+    const maskedSnapshot = {
+      ...snapshot,
+      cards: snapshot.cards.map(card => ({ ...card, ownerId: null })),
+    };
+    const maskedDiff = diffBoardContent('dream', maskedCurrent, maskedSnapshot, {
+      currentOwnerIds: new Map([['a', 'u1']]),
+      snapshotOwnerIds: new Map([['a', 'u2']]),
+    });
+    expect(maskedDiff.cards.changed[0]?.changedFields).toContain('ownerId');
+  });
+
   it('uses the hidden placeholder for masked labels', () => {
     const snapshot = baseContent({
       cards: [{ ...baseContent().cards[0], content: '' }],

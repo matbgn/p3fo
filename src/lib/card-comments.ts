@@ -26,7 +26,8 @@ export const createCardComment = (
 /**
  * Comments are anonymous when explicitly marked or when they are legacy rows
  * with no stored author. Ownership (`authorId`) is retained for edit/delete
- * rights; only display uses this predicate.
+ * rights; only display uses this predicate. This is UI-level anonymity:
+ * shared board data and snapshot APIs still contain `authorId`.
  */
 export const isCommentAnonymous = (comment: Pick<CardComment, 'authorId' | 'isAnonymous'>): boolean =>
   Boolean(comment.isAnonymous) || !comment.authorId;
@@ -66,10 +67,63 @@ export const deleteCardComment = <T extends Pick<FertilizationCard, 'comments'>>
   comments: (card.comments ?? []).filter(comment => comment.id !== commentId),
 });
 
-/** Strip author ids from anonymous comments so a shared snapshot cannot reveal them. */
+/** Strip author ids from anonymous comments in masked preview/export content. */
 export const maskAnonymousComments = (comments: CardComment[] | undefined): CardComment[] | undefined => {
   if (!comments) return comments;
   return comments.map(comment =>
     isCommentAnonymous(comment) ? { ...comment, authorId: null, isAnonymous: true } : comment
   );
 };
+
+const commentAnonymousPreferenceCache = new Map<string, boolean>();
+const commentAnonymousPreferenceListeners = new Map<string, Set<() => void>>();
+const commentAnonymousStorageKey = (boardType: string): string =>
+  `p3fo-comment-anonymous-${boardType}`;
+
+/** Subscribe to preference updates so every mounted card stays in sync. */
+export function subscribeCommentAnonymousPreference(
+  boardType: string,
+  listener: () => void,
+): () => void {
+  let listeners = commentAnonymousPreferenceListeners.get(boardType);
+  if (!listeners) {
+    listeners = new Set();
+    commentAnonymousPreferenceListeners.set(boardType, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = commentAnonymousPreferenceListeners.get(boardType);
+    current?.delete(listener);
+    if (current && current.size === 0) {
+      commentAnonymousPreferenceListeners.delete(boardType);
+    }
+  };
+}
+
+/**
+ * Read the per-board "post comments anonymously" toggle once per page session
+ * instead of hitting sessionStorage synchronously for every mounted card.
+ */
+export function readCommentAnonymousPreference(boardType: string): boolean {
+  const cached = commentAnonymousPreferenceCache.get(boardType);
+  if (cached !== undefined) return cached;
+  let value = false;
+  try {
+    value = sessionStorage.getItem(commentAnonymousStorageKey(boardType)) === '1';
+  } catch {
+    // sessionStorage can be unavailable in private browsing.
+  }
+  commentAnonymousPreferenceCache.set(boardType, value);
+  return value;
+}
+
+/** Persist the toggle only when the user changes it, and keep the cache in sync. */
+export function writeCommentAnonymousPreference(boardType: string, value: boolean): void {
+  commentAnonymousPreferenceCache.set(boardType, value);
+  try {
+    sessionStorage.setItem(commentAnonymousStorageKey(boardType), value ? '1' : '0');
+  } catch {
+    // sessionStorage can be unavailable in private browsing.
+  }
+  commentAnonymousPreferenceListeners.get(boardType)?.forEach(listener => listener());
+}

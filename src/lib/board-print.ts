@@ -1,7 +1,9 @@
 import type { CardGroup, FertilizationCard, FertilizationColumn } from './persistence-types';
-import { buildColumnItems } from './board-groups';
+import { buildBoardGroupIndex, buildColumnItems, buildGroupByCardId } from './board-groups';
 import { isCardAnonymous } from './board-cards';
 import { isCommentAnonymous } from './card-comments';
+import { isCardHiddenFromViewer } from './board-snapshots';
+import { resolveEffectiveColumn } from './dream-timeframes';
 
 export interface BoardPrintOptions {
   includeComments: boolean;
@@ -16,16 +18,11 @@ export interface BoardPrintInput extends BoardPrintOptions {
   groups?: CardGroup[];
   usersById?: Record<string, string>;
   isTimelineExpanded?: boolean;
+  /** When the board is in hidden edition, cards hidden from the viewer are omitted. */
+  hiddenEdition?: boolean;
+  viewerId?: string | null;
   generatedAt?: Date;
 }
-
-const DREAM_TIMEFRAME_TO_COLUMN: Record<string, string> = {
-  '3mo': 'dreams',
-  '6mo': 'strengths',
-  '1y': 'threats',
-  '2y': 'levers',
-  '4y': 'priorities',
-};
 
 export const escapeHtml = (value: string): string =>
   value
@@ -34,6 +31,17 @@ export const escapeHtml = (value: string): string =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+
+/**
+ * Column colors come from shared board data, so only allow plain hex values
+ * before interpolating them into generated CSS. Anything else falls back to a
+ * neutral border color instead of allowing extra CSS declarations.
+ */
+export const safeColumnColor = (value: unknown): string =>
+  typeof value === 'string' &&
+  /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value.trim())
+    ? value.trim()
+    : '#d1d5db';
 
 function authorLabel(
   authorId: string | null,
@@ -47,9 +55,9 @@ function authorLabel(
 }
 
 function voteCount(card: FertilizationCard): number {
-  const online = Object.values(card.votes || {}).filter(v => v > 0).length;
-  const offline = Object.values(card.offlineVotes || {}).filter(v => v > 0).length;
-  return online + offline;
+  // Votes are not always positive: Up/Down/Neutral stores -1 and 0, and
+  // Majority Judgment stores -1 and 0 grades. Count every cast ballot entry.
+  return Object.keys(card.votes || {}).length + Object.keys(card.offlineVotes || {}).length;
 }
 
 function renderCard(card: FertilizationCard, input: BoardPrintInput): string {
@@ -84,28 +92,28 @@ function renderCard(card: FertilizationCard, input: BoardPrintInput): string {
 
 export function buildBoardPrintHtml(input: BoardPrintInput): string {
   const generatedAt = input.generatedAt ?? new Date();
-  const groupByCardId = new Map<string, CardGroup>();
-  for (const group of input.groups ?? []) {
-    for (const id of group.cardIds) groupByCardId.set(id, group);
-  }
-  const effectiveColumnId = (card: FertilizationCard): string => {
-    const group = groupByCardId.get(card.id);
-    if (group) return group.columnId;
-    if (input.boardType === 'dream' && input.isTimelineExpanded) {
-      const timeFrame = (card as { timeFrame?: string }).timeFrame ?? '';
-      return DREAM_TIMEFRAME_TO_COLUMN[timeFrame] ?? card.columnId;
-    }
-    return card.columnId;
-  };
+  // Never print content the viewer cannot see on screen (hidden edition).
+  const hiddenEdition = Boolean(input.hiddenEdition);
+  const cards = input.cards.filter(
+    card => !isCardHiddenFromViewer(hiddenEdition, card, input.viewerId ?? null),
+  );
+  const groups = input.groups ?? [];
+  const groupIndex = buildBoardGroupIndex(cards, groups);
+  const groupByCardId = buildGroupByCardId(groups);
+  const isTimelineExpanded = input.boardType === 'dream' && Boolean(input.isTimelineExpanded);
+  const effectiveColumnId = (card: FertilizationCard): string =>
+    resolveEffectiveColumn(card as FertilizationCard & { timeFrame?: string }, groupByCardId, isTimelineExpanded);
 
   const columnsHtml = input.columns
     .map(column => {
-      const cardsForColumn = input.cards.filter(card => effectiveColumnId(card) === column.id);
+      const cardsForColumn = cards.filter(card => effectiveColumnId(card) === column.id);
       const items = buildColumnItems(
-        input.cards,
+        cards,
         cardsForColumn,
-        input.groups ?? [],
+        groups,
         column.id,
+        undefined,
+        groupIndex,
       );
       const body =
         items.length === 0
@@ -121,7 +129,7 @@ export function buildBoardPrintHtml(input: BoardPrintInput): string {
               })
               .join('');
       return `<section class="column">
-        <h2 style="border-top: 4px solid ${escapeHtml(column.color)}">${escapeHtml(column.title)} <span class="count">${items.length}</span></h2>
+        <h2 style="border-top: 4px solid ${safeColumnColor(column.color)}">${escapeHtml(column.title)} <span class="count">${items.length}</span></h2>
         ${body}
       </section>`;
     })
@@ -162,6 +170,38 @@ export function buildBoardPrintHtml(input: BoardPrintInput): string {
   <div class="columns">${columnsHtml}</div>
 </body>
 </html>`;
+}
+
+export interface BoardPrintRequest extends BoardPrintOptions {
+  boardType: BoardPrintInput['boardType'];
+  title: string;
+  columns: FertilizationColumn[];
+  board: Pick<BoardPrintInput, 'cards' | 'groups' | 'hiddenEdition'>;
+  users: ReadonlyArray<{ userId: string; username: string }>;
+  viewerId: string | null;
+  isTimelineExpanded?: boolean;
+}
+
+/**
+ * Assemble print input from a live board and open the print dialog. Shared by
+ * both board views so hidden-edition masking and author/comment options cannot
+ * drift between them.
+ */
+export function printBoardFromState(request: BoardPrintRequest): void {
+  const html = buildBoardPrintHtml({
+    boardType: request.boardType,
+    title: request.title,
+    columns: request.columns,
+    cards: request.board.cards,
+    groups: request.board.groups,
+    usersById: Object.fromEntries(request.users.map(user => [user.userId, user.username])),
+    isTimelineExpanded: request.isTimelineExpanded,
+    hiddenEdition: request.board.hiddenEdition,
+    viewerId: request.viewerId,
+    includeComments: request.includeComments,
+    includeAuthors: request.includeAuthors,
+  });
+  printBoardHtml(html, request.title);
 }
 
 /** Open the browser print dialog for the rendered board HTML without popups. */

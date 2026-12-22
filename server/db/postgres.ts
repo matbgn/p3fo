@@ -1,6 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
@@ -2273,6 +2273,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return null;
   }
 
+  async getFertilizationBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const result = await this.pool.query(
+      `SELECT "data"->'columnOrder' AS "columnOrder" FROM "fertilizationBoard" WHERE "scopeCircleId" = $1`,
+      [scopeCircleId],
+    );
+    return parseStoredColumnOrder(result.rows[0]?.columnOrder);
+  }
+
   async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
     await this.pool.query(`
       INSERT INTO "fertilizationBoard" ("scopeCircleId", "data")
@@ -2288,6 +2296,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       return { ...result.rows[0].data, scopeCircleId };
     }
     return null;
+  }
+
+  async getDreamBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const result = await this.pool.query(
+      `SELECT "data"->'columnOrder' AS "columnOrder" FROM "dreamBoard" WHERE "scopeCircleId" = $1`,
+      [scopeCircleId],
+    );
+    return parseStoredColumnOrder(result.rows[0]?.columnOrder);
   }
 
   async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
