@@ -2,7 +2,7 @@ import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
+import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isPostgresForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
@@ -646,14 +646,55 @@ class PostgresClient implements DbClient {
       )
     `);
 
-    // Anonymous WHO-5 responses: one row per user per sprint, never exposed raw.
+    // Anonymous WHO-5 responses: one row per user per sprint, editable until the
+    // sprint closes and only ever returned to the contributing user. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key.
+    //
+    // Older databases created the table keyed only by (sprintId, userId). Those
+    // responses shipped before scopes existed and belong to the legacy root
+    // scope. Boot performs only the additive, mixed-version-safe part of the
+    // upgrade: add `scopeCircleId` (existing rows and pre-upgrade-replica writes
+    // default to `'root'`) and a unique index on the scoped triple so upgraded
+    // replicas can upsert with ON CONFLICT ("scopeCircleId","sprintId","userId").
+    // The legacy (sprintId, userId) primary key is intentionally kept so a
+    // pre-upgrade replica's ON CONFLICT ("sprintId","userId") keeps working
+    // during a rolling deploy. The destructive key swap happens only in the
+    // operator-triggered migrateLegacyScopes() path, after every replica runs
+    // the new version.
+    const wellbeingColumns = await this.pool.query(
+      `SELECT "column_name" FROM "information_schema"."columns"
+       WHERE "table_schema" = current_schema() AND "table_name" = 'sprintWellbeing'`,
+    );
+    if (wellbeingColumns.rowCount > 0) {
+      const wellbeingPk = await this.pool.query(
+        `SELECT a."attname" AS "column" FROM pg_constraint con
+         JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
+         WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'`,
+      );
+      const hasScopedWellbeingPk = isScopedWellbeingKey(
+        wellbeingPk.rows.map((row) => row.column as string),
+      );
+      if (!hasScopedWellbeingPk) {
+        await this.pool.query(
+          `ALTER TABLE "sprintWellbeing" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
+        );
+        await this.pool.query(
+          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_sprintWellbeing_scoped_key"
+             ON "sprintWellbeing" ("scopeCircleId", "sprintId", "userId")`,
+        );
+        console.warn(
+          '[db] sprintWellbeing scoped key prepared; run POST /api/migrate-legacy-scopes after all replicas are upgraded to finalize the primary key.',
+        );
+      }
+    }
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintWellbeing" (
+        "scopeCircleId" TEXT NOT NULL,
         "sprintId" TEXT NOT NULL,
         "userId" TEXT NOT NULL,
         "answers" JSONB NOT NULL,
         "submittedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY ("sprintId", "userId")
+        PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
       )
     `);
 
@@ -2118,7 +2159,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
   async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
     if (rootScopeId === 'root') return false;
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
+    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
     const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
     return pending.rows.length > 0;
   }
@@ -2149,15 +2190,91 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       [rootScopeId],
     );
     if (legacySprint.rows.length > 0) stranded.push('sprintState');
+    // Pre-scope well-being rows keyed by (sprintId, userId) cannot move under a
+    // real-root row for the same sprint and user without violating the key, so
+    // those conflicts are preserved for manual reconciliation.
+    const shadowedWellbeing = await this.pool.query(
+      buildWellbeingStrandedSql((index) => `$${index}`),
+      [rootScopeId],
+    );
+    if (shadowedWellbeing.rows.length > 0) stranded.push('sprintWellbeing');
     return stranded;
   }
 
+  /**
+   * Finalize the scoped `sprintWellbeing` primary key. Boot only adds the scope
+   * column and the scoped unique index so a rolling deploy keeps pre-upgrade
+   * replicas working; this operator-triggered step drops the legacy
+   * (sprintId, userId) key and installs the scoped primary key once every
+   * replica runs the new version.
+   */
+  private async finalizeSprintWellbeingKey(): Promise<void> {
+    const columns = await this.pool.query(
+      `SELECT "column_name" FROM "information_schema"."columns"
+       WHERE "table_schema" = current_schema() AND "table_name" = 'sprintWellbeing'`,
+    );
+    if (columns.rowCount === 0) return;
+    const pk = await this.pool.query(
+      `SELECT a."attname" AS "column" FROM pg_constraint con
+       JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
+       WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'`,
+    );
+    if (isScopedWellbeingKey(pk.rows.map((row) => row.column as string))) return;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `ALTER TABLE "sprintWellbeing" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
+      );
+      // Existing legacy rows keep the backfilled 'root' value, but new rows
+      // must supply the scope explicitly: fresh databases and SQLite define the
+      // column without a default, so drop it to keep migrated schemas aligned.
+      await client.query(
+        `ALTER TABLE "sprintWellbeing" ALTER COLUMN "scopeCircleId" DROP DEFAULT`,
+      );
+      const currentPkResult = await client.query(
+        `SELECT quote_ident(con."conname") AS "quoted_name",
+                array_agg(a."attname" ORDER BY a."attnum") AS "columns"
+         FROM pg_constraint con
+         JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
+         WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'
+         GROUP BY con."conname"
+         LIMIT 1`,
+      );
+      const currentPk = currentPkResult.rows[0] as
+        | { quoted_name: string; columns: string[] }
+        | undefined;
+      if (!currentPk || !isScopedWellbeingKey(currentPk.columns)) {
+        if (currentPk) {
+          await client.query(
+            `ALTER TABLE "sprintWellbeing" DROP CONSTRAINT ${currentPk.quoted_name}`,
+          );
+        }
+        await client.query(
+          `ALTER TABLE "sprintWellbeing" ADD PRIMARY KEY ("scopeCircleId", "sprintId", "userId")`,
+        );
+      }
+      // The scoped primary key's index now covers the same columns as the
+      // temporary unique index created at boot; drop the duplicate.
+      await client.query(`DROP INDEX IF EXISTS "idx_sprintWellbeing_scoped_key"`);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async migrateLegacyScopes(rootScopeId: string): Promise<void> {
+    // Finalize the scoped key before any early return: the additive boot
+    // migration defers this destructive swap until the operator runs it.
+    await this.finalizeSprintWellbeingKey();
     if (rootScopeId === 'root') return;
     // Cheap idempotency guard: after the first successful migration there is
     // nothing left under 'root' (or NULL for tasks), so skip the full-table
     // UPDATEs and the per-role placement on every subsequent boot.
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
+    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
     const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
     if (pending.rows.length === 0) return;
     // Do NOT wrap the whole rewrite in one BEGIN/COMMIT: after the DEFAULT
@@ -2262,6 +2379,23 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         }
       }
     });
+
+    // Phase 5: move pre-scope well-being rows to the real root scope in bounded
+    // batches, matching Phase 3 so a large table does not hold every row lock
+    // until the whole rewrite finishes. Skip a row that already has a real-root
+    // counterpart so the composite primary key is never violated and no response
+    // is discarded; findStrandedLegacyScopes reports those conflicts for manual
+    // reconciliation.
+    for (;;) {
+      const updated = await runInTransaction(async (client) => {
+        const result = await client.query(
+          buildWellbeingMoveSql((index) => `$${index}`),
+          [rootScopeId, rootScopeId, rootScopeId, LEGACY_MIGRATION_BATCH_SIZE],
+        );
+        return result.rowCount ?? 0;
+      });
+      if (updated === 0) break;
+    }
   }
 
   // Fertilization Board
@@ -2602,10 +2736,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return (result.rowCount ?? 0) > 0;
   }
 
-  async getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]> {
+  async getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]> {
     const result = await this.pool.query(
-      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "sprintId" = $1',
-      [sprintId],
+      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "scopeCircleId" = $1 AND "sprintId" = $2',
+      [scopeCircleId, sprintId],
     );
     return result.rows.map((row) => ({
       userId: row.userId,
@@ -2614,12 +2748,31 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     }));
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void> {
+  async hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const result = await this.pool.query(
+      'SELECT 1 FROM "sprintWellbeing" WHERE "scopeCircleId" = $1 AND "sprintId" = $2 AND "userId" = $3 LIMIT 1',
+      [scopeCircleId, sprintId, userId],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void> {
     await this.pool.query(`
-        INSERT INTO "sprintWellbeing" ("sprintId", "userId", "answers")
-        VALUES ($1, $2, $3)
-        ON CONFLICT ("sprintId", "userId") DO NOTHING
-      `, [sprintId, userId, JSON.stringify(answers)]);
+        INSERT INTO "sprintWellbeing" ("scopeCircleId", "sprintId", "userId", "answers")
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT ("scopeCircleId", "sprintId", "userId") DO UPDATE SET
+          "answers" = EXCLUDED."answers",
+          "submittedAt" = NOW()
+      `, [scopeCircleId, sprintId, userId, JSON.stringify(answers)]);
   }
 
   async getSprintRetroContributions(

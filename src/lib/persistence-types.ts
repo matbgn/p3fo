@@ -8,18 +8,13 @@ import { PomodoroConfig, FocusModeConfig, PomodoroSession } from './pomodoro-typ
 import { TravelerConfig } from './traveler-types.js';
 import type { PokerConfig } from './poker.js';
 import type { BudgetConfig } from './budget.js';
-import type { ManualDrivingMetricsReport, SprintRetroContributionExport, SprintRetroContributionFields, SprintRetroStatus, SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
+import type { ManualDrivingMetricsReport, SprintRetroContributionExport, SprintRetroContributionFields, SprintRetroStatus, SprintStateEntity, SprintWellbeingStatus, SprintOutcome } from './sprint-types.js';
 import type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 import type { QliAggregate } from './qol-scoring.js';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics.js';
-export type { SprintStateEntity, SprintRetroStatus, SprintRetroContributionExport } from './sprint-types.js';
+export type { SprintStateEntity, SprintRetroStatus, SprintRetroContributionExport, SprintWellbeingStatus } from './sprint-types.js';
 export type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 export type { QliAggregate } from './qol-scoring.js';
-
-export interface SprintWellbeingStatus {
-  answered: boolean;
-  aggregate: SprintWellbeingAggregate | null;
-}
 
 export type { PomodoroConfig, FocusModeConfig, PomodoroSession } from './pomodoro-types.js';
 export { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-types.js';
@@ -316,8 +311,8 @@ export interface PersistenceAdapter {
   reopenSprint(sprintId: string, timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
 
   // Sprint well-being (anonymous, one response per user per sprint)
-  getSprintWellbeing(sprintId: string, userId: string): Promise<SprintWellbeingStatus>;
-  submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<SprintWellbeingStatus>;
+  getSprintWellbeing(sprintId: string, userId: string, scopeCircleId?: string): Promise<SprintWellbeingStatus>;
+  submitSprintWellbeing(sprintId: string, userId: string, answers: number[], scopeCircleId?: string): Promise<SprintWellbeingStatus>;
 
   // Per-user attributed retrospective contributions (revealed at close)
   getSprintRetro(sprintId: string, userId: string, scopeCircleId?: string): Promise<SprintRetroStatus>;

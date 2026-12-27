@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
+import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
@@ -47,6 +47,22 @@ import {
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import { mergeAttendeeDisplayName } from '../../src/lib/attendance.js';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy, sanitizeCategories, sanitizeColorLabels } from '../../src/lib/workspace-taxonomy.js';
+
+/**
+ * SQLite `sprintWellbeing` table definition shared by the fresh-install create
+ * and the migration rebuild (`_new` then rename), so a column change applied to
+ * only one path cannot make migrated and new databases diverge.
+ */
+function sprintWellbeingTableSql(tableName: string, ifNotExists = false): string {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}"${tableName}" (
+      "scopeCircleId" TEXT NOT NULL,
+      "sprintId" TEXT NOT NULL,
+      "userId" TEXT NOT NULL,
+      "answers" TEXT NOT NULL, -- JSON number[5]
+      "submittedAt" TEXT NOT NULL,
+      PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
+    )`;
+}
 
 // Raw database row types (SQLite stores booleans as 0/1 integers and JSON as strings)
 interface TaskDbRow {
@@ -678,16 +694,40 @@ class SqliteClient implements DbClient {
         )
         `);
 
-    // Anonymous WHO-5 responses: one row per user per sprint, never exposed raw.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "sprintWellbeing" (
-          "sprintId" TEXT NOT NULL,
-          "userId" TEXT NOT NULL,
-          "answers" TEXT NOT NULL, -- JSON number[5]
-          "submittedAt" TEXT NOT NULL,
-          PRIMARY KEY ("sprintId", "userId")
-        )
-        `);
+    // Anonymous WHO-5 responses: one row per user per sprint, editable until the
+    // sprint closes and only ever returned to the contributing user. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key.
+    //
+    // Older databases keyed this table only by (sprintId, userId). Those
+    // responses shipped before scopes existed and belong to the legacy root
+    // scope. Boot performs only the additive, mixed-version-safe part of the
+    // upgrade: add `scopeCircleId` (existing rows and pre-upgrade-replica writes
+    // default to `'root'`) and a unique index on the scoped triple so upgraded
+    // replicas can upsert with ON CONFLICT ("scopeCircleId","sprintId","userId").
+    // The legacy primary key is intentionally kept so a pre-upgrade replica
+    // keeps working; the destructive rebuild into the scoped primary key
+    // happens only in the operator-triggered migrateLegacyScopes() path.
+    const wellbeingColumns = this.db
+      .prepare('PRAGMA table_info("sprintWellbeing")')
+      .all() as { name: string; pk: number }[];
+    const wellbeingPkColumns = wellbeingColumns.filter((column) => column.pk > 0);
+    const hasScopedWellbeingPk = isScopedWellbeingKey(
+      wellbeingPkColumns.map((column) => column.name),
+    );
+    if (wellbeingColumns.length > 0 && !hasScopedWellbeingPk) {
+      if (!wellbeingColumns.some((column) => column.name === 'scopeCircleId')) {
+        this.db.exec(
+          `ALTER TABLE "sprintWellbeing" ADD COLUMN "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
+        );
+      }
+      this.db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "idx_sprintWellbeing_scoped_key" ON "sprintWellbeing" ("scopeCircleId", "sprintId", "userId")`,
+      );
+      console.warn(
+        '[db] sprintWellbeing scoped key prepared; run POST /api/migrate-legacy-scopes after all replicas are upgraded to finalize the primary key.',
+      );
+    }
+    this.db.exec(sprintWellbeingTableSql('sprintWellbeing', true));
 
     // Attributed retrospective contributions: one row per user per sprint,
     // revealed in the closing report only once the sprint is closed. Sprint ids
@@ -2214,7 +2254,7 @@ class SqliteClient implements DbClient {
     return Boolean(
       this.db
         .prepare(LEGACY_SCOPES_PENDING_SQL)
-        .get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId),
+        .get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId),
     );
   }
 
@@ -2245,14 +2285,66 @@ class SqliteClient implements DbClient {
       )
       .get(rootScopeId);
     if (legacySprint) stranded.push('sprintState');
+    // Pre-scope well-being rows keyed by (sprintId, userId) cannot move under a
+    // real-root row for the same sprint and user without violating the key, so
+    // those conflicts are preserved for manual reconciliation.
+    const shadowedWellbeing = this.db
+      .prepare(buildWellbeingStrandedSql(() => '?'))
+      .get(rootScopeId);
+    if (shadowedWellbeing) stranded.push('sprintWellbeing');
     return stranded;
   }
 
+  /**
+   * Finalize the scoped `sprintWellbeing` primary key. Boot only adds the scope
+   * column and the scoped unique index so a mixed-version deploy keeps
+   * pre-upgrade replicas working; this operator-triggered step rebuilds the
+   * table with the scoped primary key once every replica runs the new version.
+   */
+  private finalizeSprintWellbeingKey(): void {
+    const columns = this.db
+      .prepare('PRAGMA table_info("sprintWellbeing")')
+      .all() as { name: string; pk: number }[];
+    if (columns.length === 0) return;
+    const pkColumns = columns.filter((column) => column.pk > 0);
+    if (isScopedWellbeingKey(pkColumns.map((column) => column.name))) return;
+    // SQLite DDL is transactional, so wrapping the rebuild (and dropping any
+    // stale temp table from an interrupted attempt) keeps a crash from losing
+    // shipped responses or blocking the next run on CREATE TABLE.
+    this.db.exec('BEGIN');
+    try {
+      if (!columns.some((column) => column.name === 'scopeCircleId')) {
+        this.db.exec(
+          `ALTER TABLE "sprintWellbeing" ADD COLUMN "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
+        );
+      }
+      this.db.exec(`
+        DROP TABLE IF EXISTS "sprintWellbeing_new";
+        ${sprintWellbeingTableSql('sprintWellbeing_new')};
+        INSERT INTO "sprintWellbeing_new"("scopeCircleId", "sprintId", "userId", "answers", "submittedAt")
+          SELECT "scopeCircleId", "sprintId", "userId", "answers", "submittedAt" FROM "sprintWellbeing";
+        DROP TABLE "sprintWellbeing";
+        ALTER TABLE "sprintWellbeing_new" RENAME TO "sprintWellbeing";
+        `);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already be closed; the original error is what matters.
+      }
+      throw error;
+    }
+  }
+
   async migrateLegacyScopes(rootScopeId: string): Promise<void> {
+    // Finalize the scoped key before any early return: the additive boot
+    // migration defers this destructive rebuild until the operator runs it.
+    this.finalizeSprintWellbeingKey();
     if (rootScopeId === 'root') return;
     // Cheap idempotency guard: skip the full-table rewrite once nothing is left
     // under the legacy 'root' sentinel (or NULL for tasks).
-    if (!this.db.prepare(LEGACY_SCOPES_PENDING_SQL).get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId)) return;
+    if (!this.db.prepare(LEGACY_SCOPES_PENDING_SQL).get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId)) return;
     // `node:sqlite` is synchronous, so a single full-table transaction blocks the
     // event loop (and every other request) for the whole rewrite. Split it into
     // short per-phase transactions and yield between them; every phase is
@@ -2330,6 +2422,22 @@ class SqliteClient implements DbClient {
         if (!target) this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
       }
     });
+
+    // Phase 5: move pre-scope well-being rows to the real root scope in bounded
+    // batches. `node:sqlite` is synchronous, so a single full-table UPDATE would
+    // block the event loop; each batch commits separately and yields before the
+    // next. Skip a row that already has a real-root counterpart so the composite
+    // primary key is never violated and no response is discarded;
+    // findStrandedLegacyScopes reports those conflicts for manual reconciliation.
+    for (;;) {
+      const changes = runInTransaction(() =>
+        this.db
+          .prepare(buildWellbeingMoveSql(() => '?'))
+          .run(rootScopeId, rootScopeId, rootScopeId, LEGACY_MIGRATION_BATCH_SIZE).changes,
+      );
+      if (Number(changes) === 0) break;
+      await yieldToEventLoop();
+    }
   }
 
   // Fertilization Board
@@ -2632,10 +2740,10 @@ class SqliteClient implements DbClient {
     }
   }
 
-  async getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]> {
+  async getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]> {
     const rows = this.db.prepare(
-      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "sprintId" = ?',
-    ).all(sprintId) as { userId: string; answers: string; submittedAt: string }[];
+      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "scopeCircleId" = ? AND "sprintId" = ?',
+    ).all(scopeCircleId, sprintId) as { userId: string; answers: string; submittedAt: string }[];
     return rows.map((row) => ({
       userId: row.userId,
       answers: JSON.parse(row.answers) as number[],
@@ -2643,12 +2751,32 @@ class SqliteClient implements DbClient {
     }));
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void> {
+  async hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const row = this.db
+      .prepare(
+        'SELECT 1 FROM "sprintWellbeing" WHERE "scopeCircleId" = ? AND "sprintId" = ? AND "userId" = ? LIMIT 1',
+      )
+      .get(scopeCircleId, sprintId, userId);
+    return Boolean(row);
+  }
+
+  async submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "sprintWellbeing"("sprintId", "userId", "answers", "submittedAt")
-      VALUES(?, ?, ?, ?)
-      ON CONFLICT("sprintId", "userId") DO NOTHING
-        `).run(sprintId, userId, JSON.stringify(answers), new Date().toISOString());
+      INSERT INTO "sprintWellbeing"("scopeCircleId", "sprintId", "userId", "answers", "submittedAt")
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT("scopeCircleId", "sprintId", "userId") DO UPDATE SET
+        "answers" = excluded."answers",
+        "submittedAt" = excluded."submittedAt"
+        `).run(scopeCircleId, sprintId, userId, JSON.stringify(answers), new Date().toISOString());
   }
 
   async getSprintRetroContributions(

@@ -89,6 +89,8 @@ import {
   buildScopeSnapshot,
   buildSprintRetroStatus,
   buildWellbeingAggregate,
+  buildWellbeingStatus,
+  canEditWellbeingResponse,
   createEmptySprintState,
   isRetroRevealed,
   isTerminalTask,
@@ -3757,7 +3759,7 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
     }
     const incoming = parsed.data as unknown as SprintStateEntity;
 
-    await withSprintStateLock(async () => {
+    await withSprintStateLock(scopeId, async () => {
       const current = await db.getSprintState(scopeId);
       if (current && !force) {
         if (current.updatedAt && baseUpdatedAt !== current.updatedAt) {
@@ -3933,7 +3935,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
           return Boolean(entity.sprintTarget) !== update.sprintTarget;
         });
       if (repairUpdates.length > 0) {
-        await withSprintStateLock(async () => {
+        await withSprintStateLock(scopeId, async () => {
           await db.bulkUpdateSprintTargets(repairUpdates);
           for (const update of repairUpdates) {
             const entity = repairById.get(update.id);
@@ -3950,10 +3952,10 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
       return;
     }
     // Gather the close inputs and the heavyweight analytics reads *before*
-    // acquiring the process-wide sprint-state lock. The critical section must
-    // only cover the state read-modify-write; running `listUsers`,
+    // acquiring this scope's sprint-state lock. The critical section must only
+    // cover the state read-modify-write; running `listUsers`,
     // `getAllQolSurveyResponses` or the per-sprint WHO-5 read inside it
-    // serializes every other sprint-state writer behind those scans.
+    // serializes the scope's other sprint-state writers behind those scans.
     const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
     const tasks = toSprintTasks(entities);
     const metricTasks = toMetricTasks(entities);
@@ -3973,18 +3975,18 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
       // record it, so gating capture here would make the stored numbers depend
       // on who closed.
       const { users, qli } = await resolveCloseAnalytics(db);
-      const who5 = await resolveSprintWho5(db, sprint.id);
+      const who5 = await resolveSprintWho5(db, scopeId, sprint.id);
       analytics = { users, qli, who5 };
     } catch (metricsError: unknown) {
       console.error('Error gathering sprint close analytics:', metricsError);
     }
-    // Compute the entire closed sprint before acquiring the process-wide lock:
+    // Compute the entire closed sprint before acquiring this scope's lock:
     // `applyClose` builds the burndown and curation snapshot (a per-day walk over
     // every task) and `captureSprintDrivingMetrics` builds task/ancestor/timer
-    // maps. Both are CPU work that must not serialize every other sprint-state
-    // writer. This mirrors the scheduler's compute-outside / write-inside split:
-    // only the compare-and-update and the dependent task-flag writes run under
-    // the lock.
+    // maps. Both are CPU work that must not serialize the scope's other
+    // sprint-state writers. This mirrors the scheduler's compute-outside /
+    // write-inside split: only the compare-and-update and the dependent
+    // task-flag writes run under the lock.
     const closed = applyClose(
       sprint,
       tasks,
@@ -4038,7 +4040,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
     // writer closed (or otherwise changed) between our read and here is not
     // re-closed from a stale snapshot. Only after the state write lands do we
     // touch the derived task flags, matching the scheduler's ordering.
-    const applied = await withSprintStateLock(async () => {
+    const applied = await withSprintStateLock(scopeId, async () => {
       const written = await db.compareAndUpdateSprintState(
         { ...next, scopeCircleId: scopeId },
         state.updatedAt ?? null,
@@ -4145,7 +4147,7 @@ app.post('/api/sprint-state/reopen', async (req: Request, res: Response) => {
     // `compareAndUpdateSprintState` writes the artifact mirror verbatim (unlike
     // the merged `updateSprintState`), so clearing drivingMetrics/snapshot in
     // the reopened sprint also clears its `serverArtifacts` mirror.
-    const applied = await withSprintStateLock(async () => {
+    const applied = await withSprintStateLock(scopeId, async () => {
       const written = await db.compareAndUpdateSprintState(
         { ...next, scopeCircleId: scopeId },
         state.updatedAt ?? null,
@@ -4182,6 +4184,11 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
   try {
     const access = await requireRequestState(req, res);
     if (!access) return;
+    // The response now includes the caller's own raw answers for the queried
+    // userId, so its body depends on who is authenticated even though the URL
+    // does not. A shared cache must never reuse one contributor's answers for
+    // another caller requesting the same URL.
+    res.setHeader('Cache-Control', 'private, no-store');
     const { sprintId } = req.params;
     const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
     if (!userId) {
@@ -4194,17 +4201,22 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
     const scopeId = authorizeScopedRead(access, 'sprints', req, res);
     if (!scopeId) return;
     const state = await db.getSprintState(scopeId);
-    if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
+    const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
       res.status(404).json({ error: 'Sprint not found' });
       return;
     }
-    const answers = await db.getSprintWellbeing(sprintId);
-    const answered = answers.some((entry) => entry.userId === userId);
-    res.json({
-      answered,
-      // The aggregate is team-level; individual answers are never returned.
-      aggregate: buildWellbeingAggregate(answers.map((entry) => entry.answers)),
-    });
+    const answers = await db.getSprintWellbeing(scopeId, sprintId);
+    const own = answers.find((entry) => entry.userId === userId);
+    res.json(
+      buildWellbeingStatus({
+        status: sprint.status,
+        hasResponse: Boolean(own),
+        // Never expose answers to anyone but the contributing user themselves.
+        ownAnswers: userId === access.userId ? own?.answers : undefined,
+        allAnswers: answers.map((entry) => entry.answers),
+      }),
+    );
   } catch (error: unknown) {
     console.error('Error reading sprint well-being:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -4228,17 +4240,45 @@ app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) 
     }
     const scopeId = authorizeScopedRead(access, 'sprints', req, res, req.body as Record<string, unknown>);
     if (!scopeId) return;
-    const state = await db.getSprintState(scopeId);
-    if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
+    // Serialize with this scope's sprint close/reopen writes so the open-status
+    // check and the upsert observe one consistent sprint state, without blocking
+    // other scopes behind a process-wide lock. Only the status read and the
+    // write run inside the lock; the aggregate read below runs after it.
+    const outcome = await withSprintStateLock(scopeId, async () => {
+      const state = await db.getSprintState(scopeId);
+      const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+      if (!sprint) return { kind: 'not_found' as const };
+      // Check only whether the caller already has a response (narrow probe
+      // rather than reading every contributor's answers) and delegate to the
+      // shared predicate, so the editability rule has one source of truth.
+      const hasExisting = await db.hasSprintWellbeing(scopeId, sprintId, access.userId);
+      if (!canEditWellbeingResponse(sprint.status, hasExisting)) {
+        return { kind: 'closed' as const };
+      }
+      await db.submitSprintWellbeing(scopeId, sprintId, access.userId, answers as number[]);
+      return { kind: 'ok' as const, status: sprint.status };
+    });
+    if (outcome.kind === 'not_found') {
       res.status(404).json({ error: 'Sprint not found' });
       return;
     }
-    await db.submitSprintWellbeing(sprintId, access.userId, answers as number[]);
-    const stored = await db.getSprintWellbeing(sprintId);
-    res.json({
-      answered: true,
-      aggregate: buildWellbeingAggregate(stored.map((entry) => entry.answers)),
-    });
+    if (outcome.kind === 'closed') {
+      res.status(409).json({
+        error: 'Sprint is closed; well-being responses can no longer be edited',
+      });
+      return;
+    }
+    // Build the aggregate from the persisted rows rather than re-deriving the
+    // upsert merge in memory, so this response cannot drift from storage.
+    const stored = await db.getSprintWellbeing(scopeId, sprintId);
+    res.json(
+      buildWellbeingStatus({
+        status: outcome.status,
+        hasResponse: true,
+        ownAnswers: answers as number[],
+        allAnswers: stored.map((entry) => entry.answers),
+      }),
+    );
   } catch (error: unknown) {
     console.error('Error submitting sprint well-being:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -4454,7 +4494,7 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
       'Invalid scope for sprint start',
     );
     if (!scopeId) return;
-    await withSprintStateLock(async () => {
+    await withSprintStateLock(scopeId, async () => {
       const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
       const { sprintId, taskIds } = req.body as { sprintId?: string; taskIds?: string[] };
       const sprint = state.sprints.find((candidate) => candidate.id === sprintId);

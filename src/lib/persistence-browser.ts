@@ -1,4 +1,4 @@
-import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate, SprintRetroStatus, SprintRetroContributionExport } from './persistence-types';
+import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, QolSurveyResponseEntity, FilterStateEntity, StorageMetadata, FertilizationBoardEntity, DreamBoardEntity, SalaryBoardEntity, ReminderEntity, CircleEntity, FrameworkEntity, FrameworkType, VoteEntity, VoteResponseEntity, VoteDraftEntity, VotePresenceEntity, VoteRankingSubmission, VoteLoop, VoteModerator, VoteKind, PomodoroSession, BoardSnapshot, BoardSnapshotSummary, BoardSnapshotType, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, QliAggregate, SprintRetroStatus, SprintRetroContributionExport, SprintWellbeingStatus } from './persistence-types';
 import { computeQliAggregate } from './qol-scoring';
 import { captureSprintDrivingMetrics, resolveClientCloseAnalytics, who5CaptureFields } from './driving-metrics';
 import { toMetricTasks } from './metrics';
@@ -12,7 +12,7 @@ import {
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from './board-snapshots';
-import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintWellbeingAggregate, SprintRetroAuthor, SprintRetroContributionFields } from './sprint-types';
+import type { SprintStateEntity, SprintEntity, SprintOutcome, SprintRetroAuthor, SprintRetroContributionFields } from './sprint-types';
 import { computeIndividualMetrics, findMetricUser, resolveUserTaskRefs } from './individual-metrics';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import {
@@ -21,7 +21,8 @@ import {
   buildScopeSnapshot,
   buildSprintRetroStatus,
   buildSprintTasks,
-  buildWellbeingAggregate,
+  buildWellbeingStatus,
+  canEditWellbeingResponse,
   createEmptySprintState,
   isRetroRevealed,
   isTerminalTask,
@@ -56,6 +57,15 @@ const SPRINT_RETRO_STORAGE_KEY = 'p3fo_sprint_retro_contributions_v1';
  * per scope, so a bare `sprintId` would let two circles overwrite each other.
  */
 function retroStoreKey(scopeCircleId: string, sprintId: string): string {
+  return `${scopeCircleId}::${sprintId}`;
+}
+
+/**
+ * Namespace the browser well-being store by scope and sprint to match the
+ * server's `(scopeCircleId, sprintId, userId)` primary key. A bare `sprintId`
+ * would let two circles sharing an id read or overwrite each other's answers.
+ */
+function wellbeingStoreKey(scopeCircleId: string, sprintId: string): string {
   return `${scopeCircleId}::${sprintId}`;
 }
 const CIRCLES_STORAGE_KEY = 'p3fo_circles_v1';
@@ -769,6 +779,19 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
   }
 
   /**
+   * Whether `scopeCircleId` resolves to the workspace root. Pre-scope
+   * workspace-global data may only be adopted by the resolved root scope; before
+   * the root is known, only the literal `'root'` sentinel qualifies, so a child
+   * scope can never steal the data.
+   */
+  private isResolvedRootScope(scopeCircleId: string): boolean {
+    const rootScopeId = getActiveRootScopeId();
+    return rootScopeId
+      ? normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(rootScopeId)
+      : scopeCircleId === 'root';
+  }
+
+  /**
    * Read a per-scope board/sprint state value, adopting the pre-upgrade bare key.
    *
    * Before scoping, boards and sprint state were stored under `baseKey`. They are
@@ -794,13 +817,8 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       if (rawScoped) return { ...(JSON.parse(rawScoped) as object), scopeCircleId } as T;
     }
     // The legacy value is workspace-global: only the resolved root scope may
-    // adopt it. Before the root is known, only the literal `'root'` sentinel
-    // qualifies, so a child scope can never steal the data.
-    const rootScopeId = getActiveRootScopeId();
-    const isRootScope = rootScopeId
-      ? normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(rootScopeId)
-      : scopeCircleId === 'root';
-    if (isRootScope) {
+    // adopt it.
+    if (this.isResolvedRootScope(scopeCircleId)) {
       // A board/sprint write that happened before the workspace root was
       // resolved (e.g. during an import, or by the browser bootstrap) is stored
       // under the literal `'root'` sentinel key. The sentinel and the real root
@@ -1120,7 +1138,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     let closedWithMetrics: SprintEntity = closed;
     try {
       const { appSettings, users, qli } = await resolveClientCloseAnalytics(this);
-      const who5 = await this.getSprintWellbeing(sprint.id, '');
+      const who5 = await this.getSprintWellbeing(sprint.id, '', scopeCircleId);
       closedWithMetrics = {
         ...closed,
         drivingMetrics: captureSprintDrivingMetrics({
@@ -1244,6 +1262,22 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     return next;
   }
 
+  /**
+   * Resolve the canonical scope and sprint for a ceremony read/write. Normalizing
+   * the legacy `'root'`/null sentinel here keeps sprint state, store keys and
+   * server queries on the same scope for well-being and retro alike.
+   */
+  private async resolveSprintScope(
+    sprintId: string,
+    scopeCircleId?: string,
+  ): Promise<{ scope: string; sprint: SprintEntity }> {
+    const scope = normalizeActiveScopeId(scopeCircleId ?? getActiveScopeId());
+    const state = await this.getSprintState(scope);
+    const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) throw new Error('Sprint not found');
+    return { scope, sprint };
+  }
+
   private readWellbeingStore(): Record<string, Record<string, { answers: number[]; submittedAt: string }>> {
     if (typeof window === 'undefined') return {};
     try {
@@ -1254,23 +1288,98 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
   }
 
-  async getSprintWellbeing(sprintId: string, userId: string): Promise<{ answered: boolean; aggregate: SprintWellbeingAggregate | null }> {
-    const sprint = this.readWellbeingStore()[sprintId] ?? {};
-    const responses = Object.values(sprint);
-    return {
-      answered: Boolean(sprint[userId]),
-      aggregate: buildWellbeingAggregate(responses.map((entry) => entry.answers)),
-    };
+  /**
+   * Adopt a pre-scope workspace-global bucket under the resolved root scope's
+   * key. Legacy data may live under a bare key or the literal `'root'` sentinel
+   * (before the root id resolved); only the resolved root scope may adopt it,
+   * and the adoption is persisted best-effort so normalizing the sentinel cannot
+   * hide existing data or let a child scope steal it.
+   */
+  private adoptLegacyBucket<T>(
+    store: Record<string, T>,
+    scopedKey: string,
+    storageKey: string,
+    scopeCircleId: string,
+    legacyKeys: string[],
+  ): T | undefined {
+    const existing = store[scopedKey];
+    if (existing) return existing;
+    if (!this.isResolvedRootScope(scopeCircleId)) return undefined;
+    const legacyKey = legacyKeys.find((key) => key !== scopedKey && store[key]);
+    if (!legacyKey) return undefined;
+    store[scopedKey] = store[legacyKey];
+    delete store[legacyKey];
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(store));
+    } catch {
+      // Persisting the adoption is best-effort; the returned bucket is still correct.
+    }
+    return store[scopedKey];
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<{ answered: boolean; aggregate: SprintWellbeingAggregate | null }> {
+  /**
+   * Get the well-being bucket for one (scope, sprint), adopting a pre-scope
+   * bare `sprintId` bucket under the resolved root scope so legacy browser data
+   * stays visible instead of being silently dropped or stolen by a child scope.
+   */
+  private resolveWellbeingBucket(
+    store: Record<string, Record<string, { answers: number[]; submittedAt: string }>>,
+    scopeCircleId: string,
+    sprintId: string,
+  ): Record<string, { answers: number[]; submittedAt: string }> {
+    // A pre-scope bare `sprintId` bucket belongs to the workspace root, and a
+    // bucket written under the literal `'root'` key before the root id resolved
+    // is the same logical scope; adopt either so it stays visible.
+    return (
+      this.adoptLegacyBucket(
+        store,
+        wellbeingStoreKey(scopeCircleId, sprintId),
+        SPRINT_WELLBEING_STORAGE_KEY,
+        scopeCircleId,
+        [wellbeingStoreKey('root', sprintId), sprintId],
+      ) ?? {}
+    );
+  }
+
+  async getSprintWellbeing(
+    sprintId: string,
+    userId: string,
+    scopeCircleId?: string,
+  ): Promise<SprintWellbeingStatus> {
+    const { scope, sprint } = await this.resolveSprintScope(sprintId, scopeCircleId);
     const store = this.readWellbeingStore();
-    store[sprintId] = store[sprintId] ?? {};
-    if (!store[sprintId][userId]) {
-      store[sprintId][userId] = { answers, submittedAt: new Date().toISOString() };
-      localStorage.setItem(SPRINT_WELLBEING_STORAGE_KEY, JSON.stringify(store));
+    const bucket = this.resolveWellbeingBucket(store, scope, sprintId);
+    const own = userId ? bucket[userId] : undefined;
+    return buildWellbeingStatus({
+      status: sprint.status,
+      hasResponse: Boolean(own),
+      ownAnswers: own?.answers,
+      allAnswers: Object.values(bucket).map((entry) => entry.answers),
+    });
+  }
+
+  async submitSprintWellbeing(
+    sprintId: string,
+    userId: string,
+    answers: number[],
+    scopeCircleId?: string,
+  ): Promise<SprintWellbeingStatus> {
+    const { scope, sprint } = await this.resolveSprintScope(sprintId, scopeCircleId);
+    const store = this.readWellbeingStore();
+    const bucket = this.resolveWellbeingBucket(store, scope, sprintId);
+    const hadExisting = Boolean(bucket[userId]);
+    if (!canEditWellbeingResponse(sprint.status, hadExisting)) {
+      throw new Error('Sprint is closed; well-being responses can no longer be edited');
     }
-    return this.getSprintWellbeing(sprintId, userId);
+    bucket[userId] = { answers: [...answers], submittedAt: new Date().toISOString() };
+    store[wellbeingStoreKey(scope, sprintId)] = bucket;
+    localStorage.setItem(SPRINT_WELLBEING_STORAGE_KEY, JSON.stringify(store));
+    return buildWellbeingStatus({
+      status: sprint.status,
+      hasResponse: true,
+      ownAnswers: answers,
+      allAnswers: Object.values(bucket).map((entry) => entry.answers),
+    });
   }
 
   private readRetroContributionStore(): Record<
@@ -1306,19 +1415,38 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     }
   }
 
+  /**
+   * Resolve the retro bucket for one (scope, sprint), adopting a pre-scope
+   * `root` bucket under the resolved root so normalizing the sentinel cannot
+   * hide contributions written before the root id resolved.
+   */
+  private resolveRetroBucket(
+    store: Record<string, Record<string, { fields: SprintRetroContributionFields; updatedAt: string }>>,
+    scopeCircleId: string,
+    sprintId: string,
+  ): Record<string, { fields: SprintRetroContributionFields; updatedAt: string }> {
+    return (
+      this.adoptLegacyBucket(
+        store,
+        retroStoreKey(scopeCircleId, sprintId),
+        SPRINT_RETRO_STORAGE_KEY,
+        scopeCircleId,
+        [retroStoreKey('root', sprintId)],
+      ) ?? {}
+    );
+  }
+
   async getSprintRetro(
     sprintId: string,
     userId: string,
     scopeCircleId?: string,
   ): Promise<SprintRetroStatus> {
-    const scope = scopeCircleId ?? getActiveScopeId();
-    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
-    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
-    if (!sprint) throw new Error('Sprint not found');
+    const { scope, sprint } = await this.resolveSprintScope(sprintId, scopeCircleId);
     // Mirror the server's (scope, sprint, user) key: sprint ids are only unique
     // per scope, so the store is namespaced by both to avoid colliding across
     // circles that share an id (e.g. restored/imported state).
-    const store = this.readRetroContributionStore()[retroStoreKey(scope, sprintId)] ?? {};
+    const retroStore = this.readRetroContributionStore();
+    const store = this.resolveRetroBucket(retroStore, scope, sprintId);
     const contributionsByUser = Object.entries(store);
     const records = contributionsByUser.map(([recordUserId, record]) => ({
       userId: recordUserId,
@@ -1351,15 +1479,12 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     fields: SprintRetroContributionFields,
     scopeCircleId?: string,
   ): Promise<SprintRetroStatus> {
-    const scope = scopeCircleId ?? getActiveScopeId();
-    const state = (await this.getSprintState(scope)) ?? createEmptySprintState(scope);
-    const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
-    if (!sprint) throw new Error('Sprint not found');
+    const { scope } = await this.resolveSprintScope(sprintId, scopeCircleId);
     if (!userId) throw new Error('userId is required');
     if (typeof window === 'undefined') return this.getSprintRetro(sprintId, userId, scope);
     const store = this.readRetroContributionStore();
     const storeKey = retroStoreKey(scope, sprintId);
-    const bySprint = store[storeKey] ?? {};
+    const bySprint = this.resolveRetroBucket(store, scope, sprintId);
     bySprint[userId] = {
       fields: normalizeRetroContribution(fields as Record<string, unknown>),
       updatedAt: new Date().toISOString(),

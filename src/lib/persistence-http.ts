@@ -435,15 +435,20 @@ export class HttpApiPersistence implements PersistenceAdapter {
     });
   }
 
-  async getSprintWellbeing(sprintId: string, userId: string) {
-    const scopeId = getActiveScopeId();
+  async getSprintWellbeing(sprintId: string, userId: string, scopeCircleId?: string) {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
     return this.makeRequest(
       `/api/sprint-wellbeing/${encodeURIComponent(sprintId)}?userId=${encodeURIComponent(userId)}&scope=${encodeURIComponent(scopeId)}`,
     );
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]) {
-    const scopeId = getActiveScopeId();
+  async submitSprintWellbeing(
+    sprintId: string,
+    userId: string,
+    answers: number[],
+    scopeCircleId?: string,
+  ) {
+    const scopeId = scopeCircleId ?? getActiveScopeId();
     return this.makeRequest(
       `/api/sprint-wellbeing/${encodeURIComponent(sprintId)}?scope=${encodeURIComponent(scopeId)}`,
       {

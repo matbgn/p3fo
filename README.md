@@ -249,19 +249,6 @@ rooms are read-only. The server prunes Yjs map entries whose `scopeCircleId` doe
 the room and drops sync updates from read-only connections. REST remains authoritative for
 persistence; Yjs is not a field-level authorization boundary for writable collaborators.
 
-#### Upgrading from the single-scope layout
-
-Older builds stored rows under the legacy `'root'` scope. The server no longer backfills
-at startup. Finish the rolling deploy first: every replica must run the new version before
-you migrate, because a pre-upgrade replica still writes `'root'` rows that the new
-per-scope board routes do not serve. Then run `POST /api/migrate-legacy-scopes` once
-(workspace `access` manage) **before** writing scoped boards or sprints: a scoped write
-first can leave a historical `'root'` row shadowed by the new real-root row. The migration
-runs in short per-phase, per-batch transactions (not one transaction) so a large table does
-not hold row locks for the whole rewrite; it is idempotent and safely resumes if interrupted.
-If the endpoint returns `409` with `conflicts`, reconcile the listed rows manually; they are
-preserved for rollback but are not served.
-
 #### Bootstrapping an owner on an upgraded OIDC workspace
 
 Upgrading to RBAC starts with an empty `accessGrants` table. A first login is **not**

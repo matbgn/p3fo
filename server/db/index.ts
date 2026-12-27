@@ -322,9 +322,20 @@ export interface DbClient {
     scopeCircleId?: string,
   ): Promise<boolean>;
 
-  // Sprint well-being (raw answers stay on the server; only aggregates leave)
-  getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]>;
-  submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void>;
+  // Sprint well-being (scoped by `scopeCircleId`: sprint ids are only unique per scope)
+  getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]>;
+  /** Whether `userId` already has a response for (scope, sprint). */
+  hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean>;
+  submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void>;
 
   // Per-user attributed retrospective contributions (revealed when the sprint closes).
   // Scoped by `scopeCircleId`: sprint ids are only unique per scope, so the

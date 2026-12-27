@@ -34,11 +34,11 @@ export function startSprintScheduler(
     if (running) return;
     running = true;
     try {
-      // Read + compute phase runs OUTSIDE the process-wide sprint-state lock.
-      // The heavyweight analytics queries (users, QoL responses, WHO-5) and the
+      // Read + compute phase runs OUTSIDE the per-scope sprint-state lock. The
+      // heavyweight analytics queries (users, QoL responses, WHO-5) and the
       // close computation must never extend the serialized section, otherwise
-      // every other sprint-state writer blocks behind them. Only the
-      // compare-and-update and task-flag writes below take the lock.
+      // the scope's other sprint-state writers block behind them. Only the
+      // compare-and-update and task-flag writes below take the scope's lock.
       const circles = await db.getCircles();
       // Deterministic root shared with REST, the WS gate and the client so the
       // scheduler never writes auto-close state to a different scope than the
@@ -137,7 +137,7 @@ export function startSprintScheduler(
               async (sprint) => {
                 const { users, qli } = await getCaptureContext();
                 metricTasks ??= toMetricTasks(entities);
-                const who5 = await resolveSprintWho5(db, sprint.id);
+                const who5 = await resolveSprintWho5(db, scopeId, sprint.id);
                 return captureSprintDrivingMetrics({
                   tasks: metricTasks,
                   users,
@@ -165,10 +165,10 @@ export function startSprintScheduler(
 
       if (work.length === 0) return;
 
-      // Write phase: the lock now only covers the compare-and-update and the
-      // dependent task-flag writes, never the reads above.
-      await withSprintStateLock(async () => {
-        for (const item of work) {
+      // Write phase: each scope's lock only covers the compare-and-update and
+      // its dependent task-flag writes, never the reads above.
+      for (const item of work) {
+        await withSprintStateLock(item.scopeId, async () => {
           const applied = await db.compareAndUpdateSprintState(
             item.nextState,
             item.stateUpdatedAt,
@@ -176,7 +176,7 @@ export function startSprintScheduler(
           );
           if (!applied) {
             console.warn(`[sprint] auto-close skipped for ${item.scopeId}: state changed by another writer`);
-            continue;
+            return;
           }
 
           const updates = Object.entries(item.taskFlagUpdates).map(([id, sprintTarget]) => ({
@@ -203,8 +203,8 @@ export function startSprintScheduler(
           }
 
           item.notifications.forEach((message) => console.log(`[sprint] ${message}`));
-        }
-      });
+        });
+      }
     } catch (error) {
       console.error('[sprint] auto-close sweep failed:', error);
     } finally {
