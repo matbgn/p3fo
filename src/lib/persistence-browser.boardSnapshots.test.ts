@@ -185,6 +185,36 @@ describe('BrowserJsonPersistence board snapshots', () => {
     expect((await persistence.listBoardSnapshots('dream', 'circle-a')).map(s => s.id)).toEqual(['child-1']);
   });
 
+  it('clears named scopes with an empty payload when replaceScopes is provided', async () => {
+    const persistence = new BrowserJsonPersistence();
+    await persistence.importBoardSnapshots('dream', [
+      { ...input('Root'), id: 'root-1', scopeCircleId: 'root', createdAt: '2026-01-01T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+      { ...input('Child'), id: 'child-1', scopeCircleId: 'circle-a', createdAt: '2026-01-02T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+    ]);
+
+    await persistence.importBoardSnapshots('dream', [], { replaceScopes: ['circle-a'] });
+
+    expect(await persistence.listBoardSnapshots('dream', 'root')).toHaveLength(1);
+    expect(await persistence.listBoardSnapshots('dream', 'circle-a')).toHaveLength(0);
+  });
+
+  it('appends snapshots when replaceScopes is an explicit empty list', async () => {
+    const persistence = new BrowserJsonPersistence();
+    await persistence.importBoardSnapshots('dream', [
+      { ...input('First'), id: 'first', scopeCircleId: 'root', createdAt: '2026-01-01T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+    ]);
+
+    await persistence.importBoardSnapshots(
+      'dream',
+      [
+        { ...input('Second'), id: 'second', scopeCircleId: 'root', createdAt: '2026-01-02T00:00:00.000Z', cardCount: 1, groupCount: 0, sizeBytes: 1 },
+      ],
+      { replaceScopes: [] },
+    );
+
+    expect((await persistence.listBoardSnapshots('dream', 'root')).map(s => s.id)).toEqual(['second', 'first']);
+  });
+
   it('rejects an oversized imported snapshot without deleting existing history', async () => {
     const persistence = new BrowserJsonPersistence();
     await persistence.createBoardSnapshot(input('Keep me'));

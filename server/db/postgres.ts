@@ -40,9 +40,19 @@ import type {
   AccessGrantEntity,
 } from '../../src/lib/persistence-types.js';
 import {
+  accumulateSnapshotImportScopes,
+  assertSnapshotImportBatchWithinLimits,
   BoardSnapshotNotFoundError,
+  BOARD_SNAPSHOT_SELECT_COLUMNS,
+  isSnapshotImportSessionActive,
   MAX_SNAPSHOTS_PER_BOARD,
+  mergeSnapshotImportBatches,
+  parseSnapshotImportSessionScopes,
+  SNAPSHOT_IMPORT_SESSION_TTL_MS,
+  SnapshotImportSessionNotFoundError,
   nextSnapshotCreatedAt,
+  resolveSnapshotImportScopes,
+  snapshotRowToSnapshot,
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from '../../src/lib/board-snapshots.js';
@@ -608,6 +618,27 @@ class PostgresClient implements DbClient {
         "groupCount" INTEGER NOT NULL,
         "sizeBytes" INTEGER NOT NULL,
         "data" JSONB NOT NULL
+      )
+    `);
+
+    // Staged snapshot imports: batches live here until an atomic commit applies
+    // every touched scope in one transaction.
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportSessions" (
+        "id" TEXT PRIMARY KEY,
+        "userId" TEXT NOT NULL,
+        "createdAt" BIGINT NOT NULL,
+        "totalBytes" BIGINT NOT NULL DEFAULT 0,
+        "scopes" JSONB NOT NULL DEFAULT '[]'
+      )
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportBatches" (
+        "sessionId" TEXT NOT NULL,
+        "seq" INTEGER NOT NULL,
+        "boardType" TEXT NOT NULL,
+        "payload" JSONB NOT NULL,
+        PRIMARY KEY ("sessionId", "seq")
       )
     `);
 
@@ -2449,27 +2480,42 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+  private async queryBoardSnapshots(
+    boardType: BoardSnapshotType,
+    scopeCircleId: string,
+    includeContent: boolean,
+  ): Promise<Record<string, unknown>[]> {
+    const columns = includeContent
+      ? `${BOARD_SNAPSHOT_SELECT_COLUMNS}, "data"`
+      : BOARD_SNAPSHOT_SELECT_COLUMNS;
     const result = await this.pool.query(
-      `SELECT "id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
-              "schemaVersion", "cardCount", "groupCount", "sizeBytes"
+      `SELECT ${columns}
        FROM "boardSnapshots"
        WHERE "boardType" = $1 AND COALESCE("scopeCircleId", 'root') = $2
        ORDER BY "createdAt" DESC, "id" DESC`,
       [boardType, scopeCircleId],
     );
-    return result.rows.map(row => snapshotRowToSummary(row));
+    return result.rows as Record<string, unknown>[];
+  }
+
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+    const rows = await this.queryBoardSnapshots(boardType, scopeCircleId, false);
+    return rows.map(row => snapshotRowToSummary(row));
+  }
+
+  async listBoardSnapshotsWithContent(
+    boardType: BoardSnapshotType,
+    scopeCircleId = 'root',
+  ): Promise<BoardSnapshot[]> {
+    const rows = await this.queryBoardSnapshots(boardType, scopeCircleId, true);
+    return rows.map(row => snapshotRowToSnapshot(row, row.data as BoardSnapshot['content']));
   }
 
   async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
     const result = await this.pool.query('SELECT * FROM "boardSnapshots" WHERE "id" = $1', [id]);
     if (result.rows.length === 0) return null;
     const row = result.rows[0];
-    return {
-      ...snapshotRowToSummary(row),
-      boardType: row.boardType as BoardSnapshotType,
-      content: row.data,
-    } as BoardSnapshot;
+    return snapshotRowToSnapshot(row, row.data as BoardSnapshot['content']);
   }
 
   private async pruneBoardSnapshots(
@@ -2574,22 +2620,183 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     }
   }
 
+  private async applyBoardSnapshotImportRows(
+    executor: Pick<PoolClient, 'query'>,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
+  ): Promise<void> {
+    const { replaceScopes: scopes, pruneScopes } = resolveSnapshotImportScopes(snapshots, replaceScopes);
+    for (const scope of scopes) {
+      await executor.query('DELETE FROM "boardSnapshots" WHERE "boardType" = $1 AND COALESCE("scopeCircleId", \'root\') = $2', [boardType, scope]);
+    }
+    for (const snapshot of snapshots) {
+      if (snapshot.boardType !== boardType) continue;
+      await this.insertBoardSnapshot(executor, withSnapshotMetrics(snapshot));
+    }
+    for (const scope of pruneScopes) {
+      await this.pruneBoardSnapshots(executor, boardType, scope);
+    }
+  }
+
   async importBoardSnapshots(
     boardType: BoardSnapshotType,
     snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
   ): Promise<void> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const scopes = new Set(snapshots.map((snapshot) => snapshot.scopeCircleId ?? 'root'));
-      for (const scope of scopes) {
-        await client.query('DELETE FROM "boardSnapshots" WHERE "boardType" = $1 AND COALESCE("scopeCircleId", \'root\') = $2', [boardType, scope]);
+      await this.applyBoardSnapshotImportRows(client, boardType, snapshots, replaceScopes);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async createBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cutoff = now - SNAPSHOT_IMPORT_SESSION_TTL_MS;
+      await client.query(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "createdAt" < $1)',
+        [cutoff],
+      );
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "createdAt" < $1', [cutoff]);
+      await client.query(
+        'INSERT INTO "boardSnapshotImportSessions" ("id", "userId", "createdAt", "totalBytes", "scopes") VALUES ($1, $2, $3, 0, $4)',
+        [sessionId, userId, now, '[]'],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async stageBoardSnapshotImportBatch(
+    sessionId: string,
+    userId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes: string[] | undefined,
+    now = Date.now(),
+  ): Promise<void> {
+    const payload = JSON.stringify({ snapshots, replaceScopes });
+    const payloadBytes = Buffer.byteLength(payload, 'utf8');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const sessionResult = await client.query(
+        'SELECT "userId", "createdAt", "totalBytes", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = $1 FOR UPDATE',
+        [sessionId],
+      );
+      const session = sessionResult.rows[0] as
+        | { userId: string; createdAt: string; totalBytes: string; scopes: unknown }
+        | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const snapshot of snapshots) {
-        if (snapshot.boardType !== boardType) continue;
-        await this.insertBoardSnapshot(client, withSnapshotMetrics(snapshot));
+      const countResult = await client.query(
+        'SELECT COUNT(*)::int AS "count" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1',
+        [sessionId],
+      );
+      const nextTotalBytes = assertSnapshotImportBatchWithinLimits(
+        Number(countResult.rows[0]?.count ?? 0),
+        Number(session.totalBytes),
+        payloadBytes,
+      );
+      const seqResult = await client.query(
+        'SELECT COALESCE(MAX("seq"), -1) + 1 AS "next" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1',
+        [sessionId],
+      );
+      const nextSeq = Number(seqResult.rows[0]?.next ?? 0);
+      await client.query(
+        'INSERT INTO "boardSnapshotImportBatches" ("sessionId", "seq", "boardType", "payload") VALUES ($1, $2, $3, $4)',
+        [sessionId, nextSeq, boardType, payload],
+      );
+      const scopes = accumulateSnapshotImportScopes(
+        parseSnapshotImportSessionScopes(session.scopes),
+        snapshots,
+        replaceScopes,
+      );
+      await client.query(
+        'UPDATE "boardSnapshotImportSessions" SET "totalBytes" = $1, "scopes" = $2 WHERE "id" = $3',
+        [nextTotalBytes, JSON.stringify(scopes), sessionId],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getBoardSnapshotImportSession(
+    sessionId: string,
+    userId: string,
+    now = Date.now(),
+  ): Promise<{ scopes: string[] } | null> {
+    const result = await this.pool.query(
+      'SELECT "userId", "createdAt", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = $1',
+      [sessionId],
+    );
+    const session = result.rows[0] as { userId: string; createdAt: string; scopes: unknown } | undefined;
+    if (!isSnapshotImportSessionActive(session, userId, now)) {
+      return null;
+    }
+    return { scopes: parseSnapshotImportSessionScopes(session.scopes) };
+  }
+
+  async commitBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const sessionResult = await client.query(
+        'SELECT "userId", "createdAt" FROM "boardSnapshotImportSessions" WHERE "id" = $1 FOR UPDATE',
+        [sessionId],
+      );
+      const session = sessionResult.rows[0] as { userId: string; createdAt: string } | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const scope of scopes) await this.pruneBoardSnapshots(client, boardType, scope);
+      const batchResult = await client.query(
+        'SELECT "boardType", "payload" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1 ORDER BY "seq" ASC',
+        [sessionId],
+      );
+      const byBoard = mergeSnapshotImportBatches(
+        batchResult.rows as Array<{ boardType: BoardSnapshotType; payload: unknown }>,
+      );
+      for (const [boardType, entry] of byBoard) {
+        await this.applyBoardSnapshotImportRows(client, boardType, entry.snapshots, [...entry.replaceScopes]);
+      }
+      await client.query('DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1', [sessionId]);
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = $1', [sessionId]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async abortBoardSnapshotImportSession(sessionId: string, userId: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "id" = $1 AND "userId" = $2)',
+        [sessionId, userId],
+      );
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = $1 AND "userId" = $2', [sessionId, userId]);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

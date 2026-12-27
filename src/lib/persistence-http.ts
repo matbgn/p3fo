@@ -3,9 +3,10 @@ import { PersistenceAdapter, TaskEntity, UserSettingsEntity, AppSettingsEntity, 
 import type { SprintRetroContributionExport, SprintRetroContributionFields, SprintStateEntity, SprintOutcome } from './sprint-types';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics';
 import { DEFAULT_TASKS_INITIALIZED_KEY } from '@/hooks/useTasks';
-import { getActiveScopeId } from './scope-state';
+import { getActiveScopeId, normalizeActiveScopeId } from './scope-state';
 import { isPublicVoteRoute } from './public-vote-route';
 import { probeAuthSession, redirectToLoginIfOidc } from './auth/login-redirect';
+import { createConcurrencyLimiter, forEachWithConcurrency } from './concurrency';
 
 let authRedirectPending = false;
 function handleAuthRedirect() {
@@ -13,6 +14,13 @@ function handleAuthRedirect() {
   authRedirectPending = true;
   window.location.reload();
 }
+
+const SNAPSHOT_FETCH_CONCURRENCY = 4;
+// Shared by every `getBoardSnapshots` call in this module. The exporter fans
+// out over scopes and board types concurrently, so a per-call bound would
+// multiply across those callers; a single limiter bounds total in-flight
+// snapshot content fetches, both the inline listing and the old-server fallback.
+const snapshotContentFetchLimiter = createConcurrencyLimiter(SNAPSHOT_FETCH_CONCURRENCY);
 
 export class HttpApiPersistence implements PersistenceAdapter {
   readonly mode = 'http' as const;
@@ -339,6 +347,56 @@ export class HttpApiPersistence implements PersistenceAdapter {
     return this.makeRequest(`/api/board-snapshots/${encodeURIComponent(id)}`);
   }
 
+  async supportsScopedSnapshotImport(): Promise<boolean> {
+    // Probe on every restore (no cached `true`): a rollback or a rolling deploy
+    // can put an older server back in front, and a cached positive result would
+    // otherwise let a destructive scoped import reach it.
+    try {
+      const response = await fetch(`${this.baseUrl}/api/health`, {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!response.ok) return false;
+      const data = await response.json() as { scopedBoardSnapshotImport?: unknown };
+      return data.scopedBoardSnapshotImport === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshot[]> {
+    const query = `boardType=${encodeURIComponent(boardType)}&scope=${encodeURIComponent(scopeCircleId)}`;
+    // The inline response can approach the server's per-response content cap, so
+    // run it through the module-wide limiter too: the exporter fans out over
+    // every scope and board type, and bounding only the fallback would let many
+    // near-cap payloads load, parse and stay retained at once.
+    const result = await snapshotContentFetchLimiter.run(() =>
+      this.makeRequest(`/api/board-snapshots?${query}&includeContent=true`),
+    );
+    if (result?.contentIncluded === true && Array.isArray(result.data)) {
+      return result.data as BoardSnapshot[];
+    }
+    if (!Array.isArray(result?.data)) {
+      throw new Error('Malformed board snapshots response');
+    }
+    // Older servers ignore `includeContent` and return the same `{ data }`
+    // shape with summaries; fetch content per id so export still works during
+    // a rolling deploy.
+    const summaries = result.data as BoardSnapshotSummary[];
+    const snapshots = new Array<BoardSnapshot>(summaries.length);
+    // Bound the per-snapshot fan-out through the module-wide limiter: the
+    // exporter fetches every scope and board type concurrently, so a per-call
+    // bound would still multiply into many simultaneous requests.
+    await forEachWithConcurrency(summaries, SNAPSHOT_FETCH_CONCURRENCY, async (summary, index) => {
+      const snapshot = await snapshotContentFetchLimiter.run(() => this.getBoardSnapshot(summary.id));
+      if (!snapshot) {
+        throw new Error(`Board snapshot ${summary.id} not found`);
+      }
+      snapshots[index] = snapshot;
+    });
+    return snapshots;
+  }
+
   async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
     return this.makeRequest('/api/board-snapshots', {
       method: 'POST',
@@ -362,10 +420,65 @@ export class HttpApiPersistence implements PersistenceAdapter {
   async importBoardSnapshots(
     boardType: BoardSnapshotType,
     snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
   ): Promise<void> {
-    await this.makeRequest('/api/board-snapshots/import', {
+    const body: Record<string, unknown> = { boardType, snapshots };
+    // Legacy backups carry per-snapshot `scopeCircleId` without `replaceScopes`.
+    // Route non-root scopes through the scoped route too: a pre-rollback replica
+    // has no such route (404, fail closed) instead of stripping the field and
+    // collapsing every scope into root. Root-only imports stay on the legacy
+    // route so they remain restorable during a rolling deploy.
+    const activeRoot = normalizeActiveScopeId(undefined);
+    const hasNonRootScope = snapshots.some(
+      snapshot =>
+        typeof snapshot.scopeCircleId === 'string' &&
+        snapshot.scopeCircleId.length > 0 &&
+        normalizeActiveScopeId(snapshot.scopeCircleId) !== activeRoot,
+    );
+    const scoped = options?.replaceScopes !== undefined || hasNonRootScope;
+    if (scoped) body.replaceScopes = options?.replaceScopes;
+    await this.makeRequest(scoped ? '/api/board-snapshots/import-scoped' : '/api/board-snapshots/import', {
       method: 'POST',
-      body: JSON.stringify({ boardType, snapshots }),
+      body: JSON.stringify(body),
+    });
+  }
+
+  async createBoardSnapshotImportSession(): Promise<string> {
+    const result = await this.makeRequest('/api/board-snapshots/import-session', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    if (typeof result?.sessionId !== 'string' || result.sessionId.length === 0) {
+      throw new Error('Malformed board snapshot import session response');
+    }
+    return result.sessionId;
+  }
+
+  async stageBoardSnapshotImportBatch(
+    sessionId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void> {
+    const body: Record<string, unknown> = { boardType, snapshots };
+    if (options?.replaceScopes !== undefined) body.replaceScopes = options.replaceScopes;
+    await this.makeRequest(`/api/board-snapshots/import-session/${encodeURIComponent(sessionId)}/batch`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async commitBoardSnapshotImportSession(sessionId: string): Promise<void> {
+    await this.makeRequest(`/api/board-snapshots/import-session/${encodeURIComponent(sessionId)}/commit`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async abortBoardSnapshotImportSession(sessionId: string): Promise<void> {
+    await this.makeRequest(`/api/board-snapshots/import-session/${encodeURIComponent(sessionId)}/abort`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   }
 

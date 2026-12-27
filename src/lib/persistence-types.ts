@@ -289,11 +289,43 @@ export interface PersistenceAdapter {
   // Board snapshots (content history for the Dream and Fertilization boards)
   listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
+  /** Full snapshot content for one board type and scope, newest first. */
+  getBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshot[]>;
+  /**
+   * Whether the backend honors per-snapshot `scopeCircleId` and `replaceScopes`
+   * during import. Absent means the backend is always compatible (browser
+   * adapter); server adapters must probe the server capability.
+   */
+  supportsScopedSnapshotImport?(): Promise<boolean>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
   deleteBoardSnapshot(id: string): Promise<void>;
-  /** Backup restore: replaces one board type, preserving provided ids/timestamps. */
-  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+  /**
+   * Backup restore: replaces one board type, preserving provided ids/timestamps.
+   * When `options.replaceScopes` is provided it lists exactly the scopes whose
+   * stored history is replaced (an empty list appends without deleting). Without
+   * it, only scopes present in `snapshots` are replaced (legacy
+   * single-scope/payload behavior).
+   */
+  importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void>;
+  /**
+   * Stage a snapshot import batch for an atomic multi-request restore. Batches
+   * are accumulated server-side without touching stored history; nothing is
+   * replaced until `commitBoardSnapshotImportSession` runs in one transaction.
+   */
+  createBoardSnapshotImportSession?(): Promise<string>;
+  stageBoardSnapshotImportBatch?(
+    sessionId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void>;
+  commitBoardSnapshotImportSession?(sessionId: string): Promise<void>;
+  abortBoardSnapshotImportSession?(sessionId: string): Promise<void>;
 
   // Salary Board (transparent salary system)
   getSalaryBoardState(scopeCircleId?: string): Promise<SalaryBoardEntity | null>;

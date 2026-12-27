@@ -62,9 +62,16 @@ import { resolveMcpAuth } from './auth/mcp.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/lib/schema-version.js';
 import { computeQliAggregate } from '../src/lib/qol-scoring.js';
 import {
+  BOARD_SNAPSHOT_TYPES,
   BoardSnapshotNotFoundError,
+  MAX_SCOPES_PER_IMPORT,
+  MAX_SNAPSHOTS_PER_IMPORT,
+  MAX_SNAPSHOT_IMPORT_BODY_BYTES,
+  MAX_SNAPSHOT_INLINE_CONTENT_BYTES,
   MAX_SNAPSHOT_PAYLOAD_BYTES,
   MAX_SNAPSHOT_TITLE_LENGTH,
+  SnapshotImportSessionLimitError,
+  SnapshotImportSessionNotFoundError,
 } from '../src/lib/board-snapshots.js';
 import type { SprintStateEntity } from '../src/lib/sprint-types.js';
 import {
@@ -1166,7 +1173,7 @@ function isTrustedOrigin(origin: string | null | undefined, info: OriginRequestI
   return normalizedOrigin !== null && requestOrigin !== null && normalizedOrigin === requestOrigin;
 }
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: MAX_SNAPSHOT_IMPORT_BODY_BYTES }));
 
 app.use(async (req, res, next) => {
   if (!req.path.startsWith('/api') && !req.path.startsWith('/auth') && !req.path.startsWith('/mcp')) {
@@ -2164,6 +2171,9 @@ app.get('/api/health', async (req: Request, res: Response) => {
     res.json({
       ok: true,
       mode: DB_CLIENT,
+      // Advertises that board snapshot imports honor per-snapshot scopes and
+      // `replaceScopes`; older servers lacked this and collapsed imports to root.
+      scopedBoardSnapshotImport: true,
       timestamp: new Date().toISOString()
     });
   } catch (error) {
@@ -3433,7 +3443,7 @@ app.put('/api/salary-board', async (req: Request, res: Response) => {
 });
 
 // Board snapshot history (Dream + Fertilization boards)
-const boardSnapshotTypeSchema = z.enum(['dream', 'fertilization']);
+const boardSnapshotTypeSchema = z.enum(BOARD_SNAPSHOT_TYPES);
 const boardSnapshotTriggerSchema = z.enum(['manual', 'before-restart', 'before-restore']);
 const boardSnapshotContentSchema = z
   .object({
@@ -3457,6 +3467,10 @@ const createBoardSnapshotSchema = z.object({
 const importBoardSnapshotSchema = z.object({
   id: z.string().min(1),
   boardType: boardSnapshotTypeSchema,
+  // Multi-scope backups carry the owning scope per snapshot. Without this field
+  // Zod strips it and every snapshot resolves to the root scope, wiping child
+  // scope history via `replaceScopes` and dumping their snapshots into root.
+  scopeCircleId: z.string().min(1).nullable().optional(),
   title: boardSnapshotTitleSchema,
   createdAt: z.string().min(1),
   createdBy: z.string().nullable().optional(),
@@ -3471,7 +3485,8 @@ const importBoardSnapshotSchema = z.object({
 
 const importBoardSnapshotsSchema = z.object({
   boardType: boardSnapshotTypeSchema,
-  snapshots: z.array(importBoardSnapshotSchema).max(1000),
+  snapshots: z.array(importBoardSnapshotSchema).max(MAX_SNAPSHOTS_PER_IMPORT),
+  replaceScopes: z.array(z.string().min(1)).max(MAX_SCOPES_PER_IMPORT).optional(),
 });
 
 app.get('/api/board-snapshots', async (req: Request, res: Response) => {
@@ -3484,6 +3499,20 @@ app.get('/api/board-snapshots', async (req: Request, res: Response) => {
     if (!access) return;
     const scopeId = authorizeScopedRead(access, 'boards.snapshots', req, res);
     if (!scopeId) return;
+    const includeContent = req.query.includeContent === 'true' || req.query.includeContent === '1';
+    if (includeContent) {
+      // Bound the response: serializing a scope's whole history (up to
+      // MAX_SNAPSHOTS_PER_BOARD * MAX_SNAPSHOT_PAYLOAD_BYTES) in one res.json
+      // would block the event loop and spike memory. Above the cap return
+      // summaries so the client fetches content one snapshot at a time.
+      const summaries = await db.listBoardSnapshots(parsed.data, scopeId);
+      const totalBytes = summaries.reduce((sum, snapshot) => sum + snapshot.sizeBytes, 0);
+      if (totalBytes > MAX_SNAPSHOT_INLINE_CONTENT_BYTES) {
+        return res.json({ data: summaries, contentIncluded: false });
+      }
+      const data = await db.listBoardSnapshotsWithContent(parsed.data, scopeId);
+      return res.json({ data, contentIncluded: true });
+    }
     const data = await db.listBoardSnapshots(parsed.data, scopeId);
     res.json({ data });
   } catch (error: unknown) {
@@ -3493,48 +3522,203 @@ app.get('/api/board-snapshots', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/board-snapshots/import', async (req: Request, res: Response) => {
+type SnapshotImportPayload = z.infer<typeof importBoardSnapshotsSchema>;
+
+async function authorizeSnapshotImportPayload(
+  req: Request,
+  res: Response,
+  parsed: SnapshotImportPayload,
+): Promise<{ access: AccessState; snapshots: BoardSnapshot[]; replaceScopes?: string[] } | null> {
+  const access = await requireRequestState(req, res);
+  if (!access) return null;
+  const snapshots = parsed.snapshots as unknown as BoardSnapshot[];
+  const requested = requestedScope(req);
+  // Import replaces every snapshot for a board type in each touched scope, so
+  // authorize every scope actually present, not just the first snapshot. An
+  // explicit `?scope` pins the whole import to that single scope. `replaceScopes`
+  // names scopes whose empty history must also be cleared (full backups).
+  // Normalize the legacy 'root' sentinel and reject role nodes so an import
+  // cannot recreate stranded 'root' rows after the admin migration.
+  const resolvedSnapshotScopes = snapshots.map((snapshot) =>
+    resolveWritableScope(
+      access,
+      requested ?? (snapshot.scopeCircleId ?? access.rootScopeId),
+    ),
+  );
+  const resolvedReplaceScopes = (parsed.replaceScopes ?? []).map((scopeId) =>
+    resolveWritableScope(access, requested ?? scopeId),
+  );
+  const invalidScope =
+    resolvedSnapshotScopes.some((scopeId) => !scopeId) ||
+    resolvedReplaceScopes.some((scopeId) => !scopeId);
+  if (invalidScope) {
+    res.status(400).json({ error: 'Invalid scope in snapshot import' });
+    return null;
+  }
+  const scopeIds = new Set<string>([
+    ...(resolvedSnapshotScopes as string[]),
+    ...(resolvedReplaceScopes as string[]),
+  ]);
+  if (scopeIds.size === 0) {
+    // Preserve the legacy authorization check for an empty payload with no
+    // explicit replacement scopes (nothing is deleted, but the route still
+    // required manage at the requested/root scope).
+    const fallbackScope = resolveWritableScope(access, requested ?? access.rootScopeId);
+    if (!fallbackScope) {
+      res.status(400).json({ error: 'Invalid scope in snapshot import' });
+      return null;
+    }
+    scopeIds.add(fallbackScope);
+  }
+  for (const scopeId of scopeIds) {
+    if (!access.evaluator.can('boards.snapshots', 'manage', scopeId)) {
+      res.status(403).json({ error: 'Forbidden', resource: 'boards.snapshots', level: 'manage', scopeId });
+      return null;
+    }
+  }
+  return {
+    access,
+    snapshots: snapshots.map((snapshot, index) => ({
+      ...snapshot,
+      scopeCircleId: resolvedSnapshotScopes[index] as string,
+    })),
+    replaceScopes: parsed.replaceScopes ? [...new Set(resolvedReplaceScopes as string[])] : undefined,
+  };
+}
+
+function respondSnapshotImportError(res: Response, error: unknown, context: string): void {
+  if (error instanceof SnapshotImportSessionNotFoundError) {
+    res.status(404).json({ error: error.message });
+    return;
+  }
+  if (error instanceof SnapshotImportSessionLimitError) {
+    res.status(413).json({ error: error.message });
+    return;
+  }
+  console.error(context, error);
+  const message = error instanceof Error ? error.message : String(error);
+  res.status(500).json({ error: 'Failed to import board snapshots', details: message });
+}
+
+// Shared parse + cross-field validation for both the direct import routes and
+// the staged batch route so their payload contract cannot drift.
+function parseSnapshotImportRequest(req: Request, res: Response): SnapshotImportPayload | null {
   const parsed = importBoardSnapshotsSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Invalid snapshot import payload' });
+    res.status(400).json({ error: 'Invalid snapshot import payload' });
+    return null;
   }
   if (parsed.data.snapshots.some(snapshot => snapshot.boardType !== parsed.data.boardType)) {
-    return res.status(400).json({ error: 'Snapshot boardType mismatch' });
+    res.status(400).json({ error: 'Snapshot boardType mismatch' });
+    return null;
+  }
+  return parsed.data;
+}
+
+const handleBoardSnapshotImport = async (req: Request, res: Response) => {
+  const payload = parseSnapshotImportRequest(req, res);
+  if (!payload) return;
+  try {
+    const authorized = await authorizeSnapshotImportPayload(req, res, payload);
+    if (!authorized) return;
+    await db.importBoardSnapshots(
+      payload.boardType,
+      authorized.snapshots,
+      authorized.replaceScopes,
+    );
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error importing board snapshots:');
+  }
+};
+
+app.post('/api/board-snapshots/import', (req, res) => handleBoardSnapshotImport(req, res));
+// Dedicated route for multi-scope/scoped restores. Clients use it whenever they
+// send scopes/replaceScopes so a request routed to a pre-rollback replica 404s
+// instead of stripping those fields and collapsing every scope into root.
+app.post('/api/board-snapshots/import-scoped', (req, res) => handleBoardSnapshotImport(req, res));
+
+const isValidSnapshotImportSessionId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(value);
+
+// Atomic staged restore for multi-request backups: stage every batch without
+// touching live history, then replace all touched scopes/board types in one DB
+// transaction at commit. Older replicas 404 on these routes before any write
+// (fail closed) rather than partially applying a later batch.
+app.post('/api/board-snapshots/import-session', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const sessionId = crypto.randomUUID();
+    await db.createBoardSnapshotImportSession(sessionId, access.userId, Date.now());
+    res.json({ sessionId });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error creating board snapshot import session:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/batch', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
+  }
+  const payload = parseSnapshotImportRequest(req, res);
+  if (!payload) return;
+  try {
+    const authorized = await authorizeSnapshotImportPayload(req, res, payload);
+    if (!authorized) return;
+    await db.stageBoardSnapshotImportBatch(
+      sessionId,
+      authorized.access.userId,
+      payload.boardType,
+      authorized.snapshots,
+      authorized.replaceScopes,
+      Date.now(),
+    );
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error staging board snapshot import batch:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/commit', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
   }
   try {
     const access = await requireRequestState(req, res);
     if (!access) return;
-    const snapshots = parsed.data.snapshots as unknown as BoardSnapshot[];
-    const requested = requestedScope(req);
-    // Import replaces every snapshot for a board type in each touched scope, so
-    // authorize every scope actually present, not just the first snapshot. An
-    // explicit `?scope` pins the whole import to that single scope. Normalize the
-    // legacy 'root' sentinel and reject role nodes so an import cannot recreate
-    // stranded 'root' rows after the admin migration.
-    const resolvedScopes = (snapshots.length > 0 ? snapshots : [null]).map((snapshot) =>
-      resolveWritableScope(
-        access,
-        requested ?? (snapshot?.scopeCircleId ?? access.rootScopeId),
-      ),
-    );
-    if (resolvedScopes.some((scopeId) => !scopeId)) {
-      return res.status(400).json({ error: 'Invalid scope in snapshot import' });
+    const session = await db.getBoardSnapshotImportSession(sessionId, access.userId, Date.now());
+    if (!session) {
+      return res.status(404).json({ error: 'Board snapshot import session not found or expired.' });
     }
-    const scopeIds = new Set<string>(resolvedScopes as string[]);
-    for (const scopeId of scopeIds) {
+    // Re-authorize every scope staged in the session: permissions may have
+    // changed between staging and commit.
+    for (const scopeId of session.scopes) {
       if (!access.evaluator.can('boards.snapshots', 'manage', scopeId)) {
         return res.status(403).json({ error: 'Forbidden', resource: 'boards.snapshots', level: 'manage', scopeId });
       }
     }
-    await db.importBoardSnapshots(
-      parsed.data.boardType,
-      snapshots.map((snapshot, index) => ({ ...snapshot, scopeCircleId: resolvedScopes[index] as string })),
-    );
+    await db.commitBoardSnapshotImportSession(sessionId, access.userId, Date.now());
     res.json({ success: true });
   } catch (error: unknown) {
-    console.error('Error importing board snapshots:', error);
-    const message = error instanceof Error ? error.message : String(error);
-    res.status(500).json({ error: 'Failed to import board snapshots', details: message });
+    respondSnapshotImportError(res, error, 'Error committing board snapshot import session:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/abort', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
+  }
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    await db.abortBoardSnapshotImportSession(sessionId, access.userId);
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error aborting board snapshot import session:');
   }
 });
 

@@ -9,6 +9,7 @@ import {
   MAX_SNAPSHOT_TOTAL_BYTES,
   MAX_SNAPSHOTS_PER_BOARD,
   nextSnapshotCreatedAt,
+  resolveSnapshotImportScopes,
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from './board-snapshots';
@@ -262,8 +263,18 @@ const DEFAULT_APP_SETTINGS: AppSettingsEntity = {
   colorLabels: {},
 };
 
+type SnapshotImportOperation = {
+  boardType: BoardSnapshotType;
+  snapshots: BoardSnapshot[];
+  replaceScopes?: string[];
+};
+
 export class BrowserJsonPersistence implements PersistenceAdapter {
   readonly mode = 'browser' as const;
+  // Staging for multi-batch restores. Held in memory and applied in one
+  // localStorage write at commit so a later batch failing on the browser byte
+  // budget cannot leave earlier scopes replaced and the rest untouched.
+  private snapshotImportSessions = new Map<string, SnapshotImportOperation[]>();
 
   async listTasks(userId?: string, excludeStatuses?: string[]): Promise<TaskEntity[]> {
     if (typeof window === 'undefined') {
@@ -909,7 +920,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+  private scopedBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId: string): BoardSnapshot[] {
     // Normalize both sides so a legacy snapshot stored without a scope id (or
     // under the `'root'` sentinel) stays visible when the workspace root is a
     // real circle id, matching `readScopedState`'s adoption of legacy state.
@@ -920,11 +931,19 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
           snapshot.boardType === boardType &&
           normalizeActiveScopeId(snapshot.scopeCircleId) === requestedScope,
       ),
-    ).map(toSnapshotSummary);
+    );
+  }
+
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+    return this.scopedBoardSnapshots(boardType, scopeCircleId).map(toSnapshotSummary);
   }
 
   async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
     return readSnapshotsFromStorage().find(snapshot => snapshot.id === id) ?? null;
+  }
+
+  async getBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshot[]> {
+    return this.scopedBoardSnapshots(boardType, scopeCircleId);
   }
 
   async createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary> {
@@ -982,45 +1001,47 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
     writeSnapshotsToStorage(next);
   }
 
-  async importBoardSnapshots(
-    boardType: BoardSnapshotType,
-    snapshots: BoardSnapshot[],
-  ): Promise<void> {
-    const incoming: BoardSnapshot[] = [];
-    for (const snapshot of snapshots) {
-      if (snapshot.boardType !== boardType) continue;
-      const measured = withSnapshotMetrics({
-        ...snapshot,
-        title: normalizeSnapshotTitle(snapshot.title),
-      } as BoardSnapshot);
-      // Reject an oversized snapshot up front. Pruning would otherwise drop it
-      // (and possibly every other imported snapshot) while the import still
-      // resolved successfully, silently deleting restored history.
-      if (measured.sizeBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
-        throw new Error('Board snapshot is too large to store in the browser.');
+  private applySnapshotImportOperations(operations: SnapshotImportOperation[]): void {
+    const incomingByBoard = new Map<BoardSnapshotType, BoardSnapshot[]>();
+    const replaceByBoard = new Map<BoardSnapshotType, Set<string>>();
+    for (const operation of operations) {
+      const incoming: BoardSnapshot[] = [];
+      for (const snapshot of operation.snapshots) {
+        if (snapshot.boardType !== operation.boardType) continue;
+        const measured = withSnapshotMetrics({
+          ...snapshot,
+          title: normalizeSnapshotTitle(snapshot.title),
+        } as BoardSnapshot);
+        // Reject an oversized snapshot up front. Pruning would otherwise drop it
+        // (and possibly every other imported snapshot) while the import still
+        // resolved successfully, silently deleting restored history.
+        if (measured.sizeBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+          throw new Error('Board snapshot is too large to store in the browser.');
+        }
+        incoming.push(measured);
       }
-      incoming.push(measured);
+      // Replace history only for the named replacement scopes when provided,
+      // matching the server adapter. An empty list appends without deleting.
+      // Without `replaceScopes`, keep the legacy per-payload scope behavior.
+      const replacedScopes = replaceByBoard.get(operation.boardType) ?? new Set<string>();
+      for (const scopeCircleId of resolveSnapshotImportScopes(incoming, operation.replaceScopes).replaceScopes) {
+        replacedScopes.add(normalizeActiveScopeId(scopeCircleId));
+      }
+      replaceByBoard.set(operation.boardType, replacedScopes);
+      const boardIncoming = incomingByBoard.get(operation.boardType) ?? [];
+      boardIncoming.push(...incoming);
+      incomingByBoard.set(operation.boardType, boardIncoming);
     }
-    // Replace history only for the scopes actually present in the import,
-    // matching the server adapter. Backups now contain only the active scope's
-    // snapshots, so deleting every scope of this board type would wipe the other
-    // scopes' history on a single-scope restore.
-    const importedScopes = new Set(
-      incoming.map((snapshot) => normalizeActiveScopeId(snapshot.scopeCircleId)),
-    );
-    const remaining = readSnapshotsFromStorage().filter(
-      snapshot =>
-        !(
-          snapshot.boardType === boardType &&
-          importedScopes.has(normalizeActiveScopeId(snapshot.scopeCircleId))
-        ),
-    );
-    // Only the imported board's history is replaced, matching the server
-    // adapter. Enforce the per-board count cap (newest win, like the server)
-    // but never let the global byte budget silently prune imported or
-    // other-board snapshots: import must not resolve while dropping restored
-    // history, so fail loudly when the combined size cannot be stored.
-    const capped = capSnapshotsPerBoard([...remaining, ...incoming]);
+    const remaining = readSnapshotsFromStorage().filter(snapshot => {
+      const replacedScopes = replaceByBoard.get(snapshot.boardType);
+      return !(replacedScopes && replacedScopes.has(normalizeActiveScopeId(snapshot.scopeCircleId)));
+    });
+    const incomingAll = [...incomingByBoard.values()].flat();
+    // Enforce the per-board count cap (newest win, like the server) but never
+    // let the global byte budget silently prune imported or other-board
+    // snapshots: import must not resolve while dropping restored history, so
+    // fail loudly when the combined size cannot be stored.
+    const capped = capSnapshotsPerBoard([...remaining, ...incomingAll]);
     const totalBytes = capped.reduce((sum, snapshot) => sum + snapshot.sizeBytes, 0);
     if (totalBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
       throw new Error(
@@ -1028,6 +1049,51 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
       );
     }
     writeSnapshotsToStorage(capped);
+  }
+
+  async importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void> {
+    this.applySnapshotImportOperations([{
+      boardType,
+      snapshots,
+      replaceScopes: options?.replaceScopes,
+    }]);
+  }
+
+  async createBoardSnapshotImportSession(): Promise<string> {
+    const sessionId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `snapshot-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    this.snapshotImportSessions.set(sessionId, []);
+    return sessionId;
+  }
+
+  async stageBoardSnapshotImportBatch(
+    sessionId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void> {
+    const session = this.snapshotImportSessions.get(sessionId);
+    if (!session) throw new Error('Board snapshot import session not found or expired.');
+    session.push({ boardType, snapshots, replaceScopes: options?.replaceScopes });
+  }
+
+  async commitBoardSnapshotImportSession(sessionId: string): Promise<void> {
+    const session = this.snapshotImportSessions.get(sessionId);
+    if (!session) throw new Error('Board snapshot import session not found or expired.');
+    try {
+      this.applySnapshotImportOperations(session);
+    } finally {
+      this.snapshotImportSessions.delete(sessionId);
+    }
+  }
+
+  async abortBoardSnapshotImportSession(sessionId: string): Promise<void> {
+    this.snapshotImportSessions.delete(sessionId);
   }
 
   async getSalaryBoardState(scopeCircleId = 'root'): Promise<SalaryBoardEntity | null> {

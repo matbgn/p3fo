@@ -19,14 +19,25 @@ import { migrateOfflineVotes } from '@/lib/board-migrations';
 import { resolveColumnOrder } from '@/lib/column-order';
 import { syncDreamBoardToYjs, syncFertilizationBoardToYjs } from '@/lib/board-yjs-sync';
 import type {
+  BoardSnapshot,
+  BoardSnapshotType,
   DreamBoardEntity,
   FertilizationBoardEntity,
+  SalaryBoardEntity,
+  SprintStateEntity,
 } from '@/lib/persistence-types';
 import { getActiveScopeId, normalizeActiveScopeId } from '@/lib/scope-state';
-import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
+import { CURRENT_BACKUP_SCHEMA_VERSION } from '@/lib/schema-version';
+import {
+  BOARD_SNAPSHOT_TYPES,
+  MAX_SCOPES_PER_IMPORT,
+  MAX_SNAPSHOTS_PER_IMPORT,
+  MAX_SNAPSHOT_IMPORT_BODY_BYTES,
+} from '@/lib/board-snapshots';
+import { forEachWithConcurrency } from '@/lib/concurrency';
 import type { ManualDrivingMetricsReport, SprintRetroContributionExport } from '@/lib/sprint-types';
 
-export { CURRENT_SCHEMA_VERSION };
+export { CURRENT_BACKUP_SCHEMA_VERSION };
 
 export function extractImportErrorMessage(
   error: unknown,
@@ -97,6 +108,123 @@ function isActiveScope(scopeCircleId: string | null | undefined): boolean {
   return normalizeActiveScopeId(scopeCircleId) === normalizeActiveScopeId(getActiveScopeId());
 }
 
+/**
+ * Per-scope backup payload. Every field is optional so an exporter that could
+ * not read one resource (or an incomplete older backup) leaves that resource
+ * untouched on restore instead of clearing it.
+ */
+export interface ScopedBackupData {
+  fertilizationBoard?: FertilizationBoardEntity | null;
+  dreamBoard?: DreamBoardEntity | null;
+  salaryBoard?: SalaryBoardEntity | null;
+  sprintState?: SprintStateEntity | null;
+  sprintRetroContributions?: SprintRetroContributionExport[];
+  boardSnapshots?: { dream?: BoardSnapshot[]; fertilization?: BoardSnapshot[] };
+}
+
+export type ScopedBackupDataByScope = Record<string, ScopedBackupData>;
+
+function isScopedBackupEntry(value: unknown): value is ScopedBackupData {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function getScopedBackupData(importedData: {
+  scopedData?: unknown;
+}): ScopedBackupDataByScope | null {
+  const raw = importedData.scopedData;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as ScopedBackupDataByScope;
+}
+
+function isSnapshotForBoardType(value: unknown, boardType: BoardSnapshotType): value is BoardSnapshot {
+  return Boolean(value) &&
+    typeof value === 'object' &&
+    (value as { boardType?: unknown }).boardType === boardType;
+}
+
+// Keep each board-snapshot import request below the server's shared zod caps
+// and JSON body limit, with a margin for the request envelope. Multi-scope
+// backups would otherwise be rejected mid-restore after other resources were
+// replaced.
+const MAX_SNAPSHOT_IMPORT_BYTES = Math.floor(MAX_SNAPSHOT_IMPORT_BODY_BYTES * 0.8);
+// Bounded concurrency for independent per-scope writes; high enough to hide
+// network latency, low enough to avoid piling up requests on SQLite/Postgres.
+const SCOPED_WRITE_CONCURRENCY = 4;
+
+interface ScopedSnapshotGroup {
+  scopeId: string;
+  snapshots: BoardSnapshot[];
+}
+
+interface SnapshotImportBatch {
+  snapshots: BoardSnapshot[];
+  replaceScopes: string[];
+}
+
+function jsonByteLength(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+/**
+ * Pack scope snapshot groups into atomic import requests. Each scope's complete
+ * history must fit in the same request as its `replaceScopes` entry: splitting
+ * one scope across requests would delete its existing history in the first
+ * request and leave it truncated if a later chunk failed.
+ */
+function buildSnapshotImportBatches(groups: ScopedSnapshotGroup[]): SnapshotImportBatch[] {
+  const batches: SnapshotImportBatch[] = [];
+  let current: SnapshotImportBatch | null = null;
+  let currentBytes = 0;
+
+  const flush = () => {
+    if (current) {
+      batches.push(current);
+      current = null;
+      currentBytes = 0;
+    }
+  };
+
+  for (const group of groups) {
+    const groupBytes = group.snapshots.reduce((sum, snapshot) => sum + jsonByteLength(snapshot), 0);
+    const fitsInCurrent =
+      current !== null &&
+      current.replaceScopes.length < MAX_SCOPES_PER_IMPORT &&
+      current.snapshots.length + group.snapshots.length <= MAX_SNAPSHOTS_PER_IMPORT &&
+      currentBytes + groupBytes <= MAX_SNAPSHOT_IMPORT_BYTES;
+    if (fitsInCurrent) {
+      current!.snapshots.push(...group.snapshots);
+      current!.replaceScopes.push(group.scopeId);
+      currentBytes += groupBytes;
+      continue;
+    }
+
+    const fitsAlone =
+      group.snapshots.length <= MAX_SNAPSHOTS_PER_IMPORT &&
+      groupBytes <= MAX_SNAPSHOT_IMPORT_BYTES;
+    if (fitsAlone) {
+      flush();
+      current = {
+        snapshots: [...group.snapshots],
+        replaceScopes: [group.scopeId],
+      };
+      currentBytes = groupBytes;
+      continue;
+    }
+
+    // Oversized single scope: fail before any destructive request is issued
+    // rather than split the replacement across transactions where a later
+    // chunk failure would leave the scope's old history gone and only a prefix
+    // of the backup restored.
+    throw new Error(
+      `Board snapshot history for scope "${group.scopeId}" is too large to restore atomically ` +
+      `(${group.snapshots.length} snapshots, ${groupBytes} bytes). No data was changed; ` +
+      'trim that scope\'s snapshots from the backup or restore it separately.',
+    );
+  }
+  flush();
+  return batches;
+}
+
 export interface ImportedDataResult {
   /**
    * Reminders that were kept but lost their `taskId` because the referenced
@@ -112,7 +240,163 @@ export async function applyImportedData(
   opts: { tasksAsEntities?: boolean } = {},
 ): Promise<ImportedDataResult> {
   const adapter = await getPersistenceAdapter();
+  const scopedData = getScopedBackupData(importedData);
+  const scopedEntries = scopedData
+    ? Object.entries(scopedData).filter(
+        (entry): entry is [string, ScopedBackupData] => isScopedBackupEntry(entry[1]),
+      )
+    : [];
+  // A server predating per-snapshot scope ids strips `scopeCircleId` and
+  // `replaceScopes`, collapsing every scope's snapshots into the root scope and
+  // deleting root history. Fail before writing anything when that support is
+  // absent instead of silently corrupting snapshot history mid-restore.
+  if (
+    scopedEntries.some(([, entry]) => entry.boardSnapshots !== undefined) &&
+    adapter.supportsScopedSnapshotImport &&
+    !(await adapter.supportsScopedSnapshotImport())
+  ) {
+    throw new Error(
+      'This backup contains per-scope board snapshots, but the server does not support scoped snapshot restore. Upgrade the server before restoring this backup.',
+    );
+  }
+  // Build (and validate) every snapshot batch before any write, so an oversized
+  // scope aborts the restore instead of failing after other resources were
+  // replaced or after a scope's old snapshot history was deleted.
+  const scopedSnapshotBatches: Partial<Record<BoardSnapshotType, SnapshotImportBatch[]>> = {};
+  if (scopedData) {
+    for (const boardType of BOARD_SNAPSHOT_TYPES) {
+      const groups: ScopedSnapshotGroup[] = [];
+      for (const [scopeId, rawScopeData] of scopedEntries) {
+        const list = rawScopeData.boardSnapshots?.[boardType];
+        // An absent key means that scope/board history failed to export or
+        // predates snapshots; leave its stored history untouched. An explicit
+        // empty array means "no snapshots", so include the scope in
+        // replaceScopes to clear it on restore.
+        if (!Array.isArray(list)) continue;
+        const validSnapshots = list
+          .filter((snapshot): snapshot is BoardSnapshot => isSnapshotForBoardType(snapshot, boardType))
+          .map(snapshot => ({ ...snapshot, scopeCircleId: scopeId }));
+        // A non-empty list that filters to zero valid snapshots is a corrupt or
+        // mismatched backup, not an intentional "no snapshots" marker. Failing
+        // before any write keeps legacy behavior from silently clearing history.
+        if (list.length > 0 && validSnapshots.length === 0) {
+          throw new Error(
+            `Board snapshot history for scope "${scopeId}" (${boardType}) is non-empty but ` +
+            'contains no valid snapshots for that board type. No data was changed; repair the backup and retry.',
+          );
+        }
+        groups.push({ scopeId, snapshots: validSnapshots });
+      }
+      if (groups.length > 0) {
+        scopedSnapshotBatches[boardType] = buildSnapshotImportBatches(groups);
+      }
+    }
+  }
   let droppedReminderTaskLinks = 0;
+
+  const resolveImportedScope = (
+    entityScope: string | null | undefined,
+    fallbackScope?: string | null,
+  ): string => entityScope ?? fallbackScope ?? importedData.boardScopeId ?? 'root';
+
+  // Shared tail for both board types: resolve the write scope, persist via the
+  // board-specific adapter call, then mirror to the active Yjs room only when
+  // the scopes agree. The live board room is bound to the active scope, so
+  // mirroring a board from another scope would write it into the active scope's
+  // room while REST stores it under the file's scope; otherwise REST stays
+  // authoritative and the target scope reloads its board on navigation.
+  const applyMigratedBoard = async <T extends { scopeCircleId?: string | null }>(
+    migratedBoard: T,
+    fallbackScope: string | null | undefined,
+    update: (board: T, scopeId: string) => Promise<void>,
+    sync: (board: T) => void,
+  ): Promise<void> => {
+    const boardScope = resolveImportedScope(migratedBoard.scopeCircleId, fallbackScope);
+    await update(migratedBoard, boardScope);
+    if (isActiveScope(boardScope)) {
+      sync(migratedBoard);
+    }
+  };
+
+  const migrateBoard = <T extends {
+    cards: { offlineVotes?: number | Record<string, number> }[];
+    columns: { id: string }[];
+    columnOrder?: string[];
+  }>(board: T): T & { columnOrder: string[] } => ({
+    ...board,
+    cards: migrateOfflineVotes(board.cards) as T['cards'],
+    // The server preserves an existing custom order when an older backup
+    // omits `columnOrder`, so send the backup's column order explicitly to
+    // keep REST and the mirrored Yjs room consistent.
+    columnOrder: resolveColumnOrder(board.columns, board.columnOrder),
+  });
+
+  const applyFertilizationBoard = async (
+    fertilizationBoard: FertilizationBoardEntity,
+    fallbackScope?: string | null,
+  ): Promise<void> => {
+    const migratedBoard = migrateBoard(fertilizationBoard);
+    await applyMigratedBoard(
+      migratedBoard,
+      fallbackScope,
+      (board, scopeId) => adapter.updateFertilizationBoardState(board, scopeId),
+      board => syncFertilizationBoardToYjs(board as Partial<FertilizationBoardEntity>),
+    );
+  };
+
+  const applyDreamBoard = async (
+    board: DreamBoardEntity,
+    fallbackScope?: string | null,
+  ): Promise<void> => {
+    const migratedBoard = migrateBoard(board);
+    await applyMigratedBoard(
+      migratedBoard,
+      fallbackScope,
+      (migrated, scopeId) => adapter.updateDreamBoardState(migrated, scopeId),
+      migrated => syncDreamBoardToYjs(migrated as Partial<DreamBoardEntity>),
+    );
+  };
+
+  const applySalaryBoard = async (
+    salaryBoard: SalaryBoardEntity,
+    fallbackScope?: string | null,
+  ): Promise<void> => {
+    const scopeId = resolveImportedScope(salaryBoard.scopeCircleId, fallbackScope);
+    await adapter.updateSalaryBoardState(salaryBoard, scopeId);
+  };
+
+  const applySprintState = async (
+    state: SprintStateEntity,
+    fallbackScope?: string | null,
+  ): Promise<void> => {
+    const scopeId = resolveImportedScope(state.scopeCircleId, fallbackScope);
+    await adapter.updateSprintState({ ...state, scopeCircleId: scopeId }, { force: true });
+  };
+
+  const applySprintRetroContributions = async (
+    records: SprintRetroContributionExport[],
+    scopeId: string,
+  ): Promise<void> => {
+    await adapter.importSprintRetroContributions(records, scopeId);
+  };
+
+  // Run one bounded-concurrency write per scope entry whose selected value is
+  // present, so every scoped resource shares the same filtering/concurrency
+  // semantics while each caller keeps its own apply helper.
+  const forEachScopedEntry = async <T,>(
+    select: (scopeData: ScopedBackupData) => T | undefined,
+    apply: (selected: T, scopeId: string, scopeData: ScopedBackupData) => Promise<void>,
+  ): Promise<void> => {
+    const items = scopedEntries
+      .map(([scopeId, scopeData]) => ({ scopeId, scopeData, selected: select(scopeData) }))
+      .filter(
+        (item): item is { scopeId: string; scopeData: ScopedBackupData; selected: T } =>
+          item.selected !== undefined,
+      );
+    await forEachWithConcurrency(items, SCOPED_WRITE_CONCURRENCY, async ({ scopeId, scopeData, selected }) => {
+      await apply(selected, scopeId, scopeData);
+    });
+  };
 
   // ---- Circles ----
   // Apply the hierarchy first so a restore can establish the workspace root
@@ -129,6 +413,103 @@ export async function applyImportedData(
         });
       });
     }
+  }
+
+  // ---- Board snapshot history (optional; absent keys are left untouched) ----
+  // Restore snapshots right after the circle hierarchy, before any other
+  // destructive write. Scoped snapshot import is the newest server-only route;
+  // running it first means a mixed-version rolling deploy where the probe hit a
+  // new replica but this request lands on an old one aborts before tasks,
+  // reminders, settings and boards are overwritten. Circles are a prerequisite
+  // upsert (new child scopes must exist for the server to resolve them) and are
+  // non-destructive.
+  // Restore a set of snapshot batches atomically. A single batch is one
+  // destructive request (already transactional on the server). More than one
+  // batch (multiple scopes and/or both board types) is staged without touching
+  // live history and committed in one DB transaction, so a later failure cannot
+  // leave earlier scopes or board types replaced.
+  const restoreSnapshotBatches = async (
+    batches: Array<{
+      boardType: BoardSnapshotType;
+      snapshots: BoardSnapshot[];
+      replaceScopes?: string[];
+    }>,
+  ): Promise<void> => {
+    if (batches.length === 0) return;
+    if (batches.length === 1) {
+      const [{ boardType, snapshots, replaceScopes }] = batches;
+      if (replaceScopes === undefined) {
+        await adapter.importBoardSnapshots(boardType, snapshots);
+      } else {
+        await adapter.importBoardSnapshots(boardType, snapshots, { replaceScopes });
+      }
+      return;
+    }
+    const createSession = adapter.createBoardSnapshotImportSession?.bind(adapter);
+    const stageBatch = adapter.stageBoardSnapshotImportBatch?.bind(adapter);
+    const commitSession = adapter.commitBoardSnapshotImportSession?.bind(adapter);
+    const abortSession = adapter.abortBoardSnapshotImportSession?.bind(adapter);
+    if (!createSession || !stageBatch || !commitSession || !abortSession) {
+      throw new Error(
+        'This backup requires a multi-batch board snapshot restore, but the current backend ' +
+        'does not support atomic staged restores. No data was changed; upgrade the server and retry.',
+      );
+    }
+    const sessionId = await createSession();
+    try {
+      for (const { boardType, snapshots, replaceScopes } of batches) {
+        if (replaceScopes === undefined) {
+          await stageBatch(sessionId, boardType, snapshots);
+        } else {
+          await stageBatch(sessionId, boardType, snapshots, { replaceScopes });
+        }
+      }
+      await commitSession(sessionId);
+    } catch (error) {
+      try {
+        await abortSession(sessionId);
+      } catch {
+        // Best effort cleanup; the server expires abandoned sessions by TTL.
+      }
+      throw error;
+    }
+  };
+
+  if (scopedData) {
+    const pendingBatches: Array<{
+      boardType: BoardSnapshotType;
+      snapshots: BoardSnapshot[];
+      replaceScopes: string[];
+    }> = [];
+    for (const boardType of BOARD_SNAPSHOT_TYPES) {
+      for (const batch of scopedSnapshotBatches[boardType] ?? []) {
+        pendingBatches.push({
+          boardType,
+          snapshots: batch.snapshots,
+          replaceScopes: batch.replaceScopes,
+        });
+      }
+    }
+    await restoreSnapshotBatches(pendingBatches);
+  } else if (importedData.boardSnapshots && typeof importedData.boardSnapshots === 'object') {
+    const snapshotData = importedData.boardSnapshots as {
+      dream?: unknown;
+      fertilization?: unknown;
+    };
+    const legacyBatches: Array<{ boardType: BoardSnapshotType; snapshots: BoardSnapshot[] }> = [];
+    for (const boardType of BOARD_SNAPSHOT_TYPES) {
+      if (!(boardType in snapshotData)) continue;
+      const list = snapshotData[boardType];
+      if (!Array.isArray(list)) continue;
+      const valid = list.filter((snapshot): snapshot is BoardSnapshot =>
+        isSnapshotForBoardType(snapshot, boardType),
+      );
+      legacyBatches.push({ boardType, snapshots: valid });
+    }
+    // Legacy backups can carry both board types. Route them through the same
+    // staged commit as scoped restores so a failure on the second board type
+    // cannot leave the first replaced and the second untouched.
+    await restoreSnapshotBatches(legacyBatches);
   }
 
   // ---- Tasks ----
@@ -287,74 +668,36 @@ export async function applyImportedData(
   }
 
   // ---- Fertilization / Celebration board ----
-  const fertilizationBoard = importedData.fertilizationBoard || importedData.celebrationBoard;
-  if (fertilizationBoard) {
-    const migratedCards = migrateOfflineVotes(fertilizationBoard.cards);
-    const migratedBoard = {
-      ...fertilizationBoard,
-      cards: migratedCards,
-      // The server preserves an existing custom order when an older backup
-      // omits `columnOrder`, so send the backup's column order explicitly to
-      // keep REST and the mirrored Yjs room consistent.
-      columnOrder: resolveColumnOrder(
-        fertilizationBoard.columns,
-        fertilizationBoard.columnOrder,
-      ),
-    };
-    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
-    await adapter.updateFertilizationBoardState(migratedBoard, boardScope);
-    // The live board room is bound to the active scope. Mirroring a board from
-    // another scope would write it into the active scope's room while REST
-    // stores it under the file's scope, leaving the two views divergent. Only
-    // mirror when the scopes agree; otherwise REST stays authoritative and the
-    // target scope reloads its board on navigation.
-    if (isActiveScope(boardScope)) {
-      syncFertilizationBoardToYjs(migratedBoard as Partial<FertilizationBoardEntity>);
+  if (scopedData) {
+    await forEachScopedEntry(
+      scopeData => scopeData.fertilizationBoard ?? undefined,
+      (board, scopeId) => applyFertilizationBoard(board, scopeId),
+    );
+  } else {
+    const fertilizationBoard = importedData.fertilizationBoard || importedData.celebrationBoard;
+    if (fertilizationBoard) {
+      await applyFertilizationBoard(fertilizationBoard);
     }
   }
 
   // ---- Dream board ----
-  if (importedData.dreamBoard) {
-    const board = importedData.dreamBoard;
-    const migratedCards = migrateOfflineVotes(board.cards);
-    const migratedBoard = {
-      ...board,
-      cards: migratedCards,
-      columnOrder: resolveColumnOrder(board.columns, board.columnOrder),
-    };
-    const boardScope = migratedBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root';
-    await adapter.updateDreamBoardState(migratedBoard, boardScope);
-    if (isActiveScope(boardScope)) {
-      syncDreamBoardToYjs(migratedBoard as Partial<DreamBoardEntity>);
-    }
-  }
-
-  // ---- Board snapshot history (optional; absent keys are left untouched) ----
-  if (importedData.boardSnapshots && typeof importedData.boardSnapshots === 'object') {
-    const snapshotData = importedData.boardSnapshots as {
-      dream?: unknown;
-      fertilization?: unknown;
-    };
-    for (const boardType of ['dream', 'fertilization'] as const) {
-      if (!(boardType in snapshotData)) continue;
-      const list = snapshotData[boardType];
-      if (!Array.isArray(list)) continue;
-      const valid = list.filter(
-        snapshot =>
-          snapshot &&
-          typeof snapshot === 'object' &&
-          (snapshot as { boardType?: unknown }).boardType === boardType,
-      );
-      await adapter.importBoardSnapshots(
-        boardType,
-        valid as Parameters<typeof adapter.importBoardSnapshots>[1],
-      );
-    }
+  if (scopedData) {
+    await forEachScopedEntry(
+      scopeData => scopeData.dreamBoard ?? undefined,
+      (board, scopeId) => applyDreamBoard(board, scopeId),
+    );
+  } else if (importedData.dreamBoard) {
+    await applyDreamBoard(importedData.dreamBoard);
   }
 
   // ---- Salary board ----
-  if (importedData.salaryBoard) {
-    await adapter.updateSalaryBoardState(importedData.salaryBoard, importedData.salaryBoard.scopeCircleId ?? importedData.boardScopeId ?? 'root');
+  if (scopedData) {
+    await forEachScopedEntry(
+      scopeData => scopeData.salaryBoard ?? undefined,
+      (board, scopeId) => applySalaryBoard(board, scopeId),
+    );
+  } else if (importedData.salaryBoard) {
+    await applySalaryBoard(importedData.salaryBoard);
   }
 
   // ---- QoL survey responses ----
@@ -447,20 +790,35 @@ export async function applyImportedData(
   }
 
   // ---- Sprint ceremony (restore replaces server state) ----
-  if (importedData.sprintState) {
-    await adapter.updateSprintState(importedData.sprintState, { force: true });
+  if (scopedData) {
+    await forEachScopedEntry(
+      scopeData => scopeData.sprintState ?? undefined,
+      (state, scopeId) => applySprintState(state, scopeId),
+    );
+  } else if (importedData.sprintState) {
+    await applySprintState(importedData.sprintState);
   }
 
   // ---- Per-user retrospective contributions (separate store) ----
-  // Replaces the scope's contributions so a restore cannot mix the backup with
+  // Replaces each scope's contributions so a restore cannot mix the backup with
   // rows left over from the pre-restore workspace. Older backups omit the field
   // and are left untouched, since they predate per-person contributions.
-  if (Array.isArray(importedData.sprintRetroContributions)) {
+  if (scopedData) {
+    await forEachScopedEntry(
+      scopeData => Array.isArray(scopeData.sprintRetroContributions)
+        ? scopeData.sprintRetroContributions
+        : undefined,
+      (records, scopeId, scopeData) => {
+        const retroScope = resolveImportedScope(scopeData.sprintState?.scopeCircleId, scopeId);
+        return applySprintRetroContributions(records, retroScope);
+      },
+    );
+  } else if (Array.isArray(importedData.sprintRetroContributions)) {
     const scopeId =
       (importedData.sprintState as { scopeCircleId?: string | null } | undefined)?.scopeCircleId
       ?? importedData.boardScopeId
       ?? getActiveScopeId();
-    await adapter.importSprintRetroContributions(
+    await applySprintRetroContributions(
       importedData.sprintRetroContributions as SprintRetroContributionExport[],
       scopeId,
     );

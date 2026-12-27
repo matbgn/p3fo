@@ -8,15 +8,17 @@ import { getPersistenceAdapter, getSelectedMode } from '@/lib/persistence-factor
 import { useScope } from '@/hooks/useScope';
 import { convertEntitiesToTasks } from '@/lib/task-conversions';
 import { getAllTemplates } from '@/lib/task-templates';
-import { CURRENT_SCHEMA_VERSION } from '@/lib/apply-imported-data';
+import { CURRENT_BACKUP_SCHEMA_VERSION, type ScopedBackupData } from '@/lib/apply-imported-data';
+import { forEachWithConcurrency } from '@/lib/concurrency';
 import { areRankingResultsVisible, isVoteAnonymous, pokerResponseValueIsHidden, redactRankingSubmissionForBackup } from '@/lib/vote-ranking';
 import { VoteEntity, VoteResponseEntity, VoteLoop, VoteModerator, VoteRankingSubmission, BoardSnapshot, BoardSnapshotType } from '@/lib/persistence-types';
+import { scopeBearingIds } from '@/lib/scope-tree';
 
 const DataExporter: React.FC = () => {
   const { t } = useTranslation();
   const { allTasks: tasks } = useTasks();
   const { userId } = useUserSettings();
-  const { scopeId, visibleScopes } = useScope();
+  const { scopeId, rootScopeId, visibleScopes } = useScope();
   const [isExporting, setIsExporting] = useState(false);
 
   const handleExport = async () => {
@@ -61,22 +63,6 @@ const DataExporter: React.FC = () => {
         categories: appSettings.categories,
         colorLabels: appSettings.colorLabels,
       };
-
-      // Fetch Fertilization Board state
-      const fertilizationBoardState = await adapter.getFertilizationBoardState(scopeId);
-
-      // Fetch Dream Board state
-      const dreamBoardState = await adapter.getDreamBoardState(scopeId);
-
-      // Fetch Salary Board state
-      const salaryBoardState = await adapter.getSalaryBoardState(scopeId);
-
-      // Fetch sprint ceremony state
-      const sprintState = await adapter.getSprintState(scopeId);
-
-      // Per-user retrospective contributions live outside `sprintState`; include
-      // them so a backup does not silently drop everyone's retro notes.
-      const sprintRetroContributions = await adapter.getAllSprintRetroContributions(scopeId);
 
       // Fetch ALL reminders
       const allReminders = await adapter.listReminders();
@@ -185,49 +171,120 @@ const DataExporter: React.FC = () => {
       // Fetch task templates (workspace + user scopes, localStorage-backed)
       const taskTemplates = getAllTemplates();
 
-      // Fetch board snapshot history for both board types. A snapshot that
-      // cannot be read is skipped with a warning instead of aborting the whole
-      // export. When a board's history is only partially read, omit that board
-      // type from the backup entirely: restore replaces a board's whole snapshot
-      // history, so including a partial list would delete the snapshots that
-      // failed to export (same class as `incompleteRankingVoteIds`). An absent
-      // key leaves the stored history untouched on restore.
+      // Boards, sprint state, retro contributions and board snapshots are
+      // stored per scope. Export every scope the caller can see so a single file
+      // is a complete backup, keyed by scope id. The rest of the file (tasks,
+      // circles, votes, frameworks, reminders) is workspace-wide.
+      const exportScopes = Array.from(
+        new Set([
+          ...scopeBearingIds(visibleScopes, rootScopeId),
+          scopeId,
+          rootScopeId,
+        ]),
+      );
+      const scopedData: Record<string, ScopedBackupData> = {};
+      const scopedExportWarnings: string[] = [];
       const snapshotExportWarnings: string[] = [];
+
+      // Fetch board snapshot history for both board types in one scope. A
+      // snapshot that cannot be read is skipped with a warning instead of
+      // aborting the whole export. When a board's history is only partially read
+      // in a scope, omit that board type from that scope's backup: restore
+      // replaces the scope's whole snapshot history, so including a partial list
+      // would delete the snapshots that failed to export (same class as
+      // `incompleteRankingVoteIds`). An absent key leaves the stored history
+      // untouched on restore.
       const loadSnapshots = async (
         boardType: BoardSnapshotType,
+        targetScope: string,
       ): Promise<{ snapshots: BoardSnapshot[]; complete: boolean }> => {
-        let summaries;
         try {
-          summaries = await adapter.listBoardSnapshots(boardType, scopeId);
+          const snapshots = await adapter.getBoardSnapshots(boardType, targetScope);
+          return {
+            snapshots: snapshots.map(snapshot => ({
+              ...snapshot,
+              scopeCircleId: snapshot.scopeCircleId ?? targetScope,
+            })),
+            complete: true,
+          };
         } catch (error) {
-          snapshotExportWarnings.push(`${boardType}: ${error instanceof Error ? error.message : String(error)}`);
+          snapshotExportWarnings.push(
+            `${targetScope}/${boardType}: ${error instanceof Error ? error.message : String(error)}`,
+          );
           return { snapshots: [], complete: false };
         }
-        const loaded = await Promise.all(
-          summaries.map(async summary => {
-            try {
-              return await adapter.getBoardSnapshot(summary.id);
-            } catch (error) {
-              snapshotExportWarnings.push(
-                `${boardType}/${summary.id}: ${error instanceof Error ? error.message : String(error)}`,
-              );
-              return null;
-            }
-          }),
-        );
-        const snapshots = loaded.filter((snapshot): snapshot is BoardSnapshot => snapshot !== null);
-        return { snapshots, complete: snapshots.length === loaded.length };
       };
 
-      const [dreamSnapshots, fertilizationSnapshots] = await Promise.all([
-        loadSnapshots('dream'),
-        loadSnapshots('fertilization'),
-      ]);
-      const boardSnapshots: { dream?: BoardSnapshot[]; fertilization?: BoardSnapshot[] } = {};
-      if (dreamSnapshots.complete) boardSnapshots.dream = dreamSnapshots.snapshots;
-      if (fertilizationSnapshots.complete) {
-        boardSnapshots.fertilization = fertilizationSnapshots.snapshots;
-      }
+      const loadScopedValue = async <T,>(
+        label: string,
+        loader: () => Promise<T>,
+      ): Promise<T | undefined> => {
+        try {
+          return await loader();
+        } catch (error) {
+          scopedExportWarnings.push(
+            `${label}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      };
+
+      await forEachWithConcurrency(exportScopes, 4, async targetScope => {
+        const scopeData: ScopedBackupData = {};
+
+        const [
+          fertilizationBoardState,
+          dreamBoardState,
+          salaryBoardState,
+          sprintState,
+          sprintRetroContributions,
+        ] = await Promise.all([
+          loadScopedValue(
+            `${targetScope}/fertilizationBoard`,
+            () => adapter.getFertilizationBoardState(targetScope),
+          ),
+          loadScopedValue(
+            `${targetScope}/dreamBoard`,
+            () => adapter.getDreamBoardState(targetScope),
+          ),
+          loadScopedValue(
+            `${targetScope}/salaryBoard`,
+            () => adapter.getSalaryBoardState(targetScope),
+          ),
+          loadScopedValue(
+            `${targetScope}/sprintState`,
+            () => adapter.getSprintState(targetScope),
+          ),
+          // Per-user retrospective contributions live outside `sprintState`;
+          // include them so a backup does not silently drop everyone's notes.
+          loadScopedValue(
+            `${targetScope}/sprintRetroContributions`,
+            () => adapter.getAllSprintRetroContributions(targetScope),
+          ),
+        ]);
+        if (fertilizationBoardState !== undefined) scopeData.fertilizationBoard = fertilizationBoardState;
+        if (dreamBoardState !== undefined) scopeData.dreamBoard = dreamBoardState;
+        if (salaryBoardState !== undefined) scopeData.salaryBoard = salaryBoardState;
+        if (sprintState !== undefined) scopeData.sprintState = sprintState;
+        if (sprintRetroContributions !== undefined) {
+          scopeData.sprintRetroContributions = sprintRetroContributions;
+        }
+
+        const [dreamSnapshots, fertilizationSnapshots] = await Promise.all([
+          loadSnapshots('dream', targetScope),
+          loadSnapshots('fertilization', targetScope),
+        ]);
+        const boardSnapshots: { dream?: BoardSnapshot[]; fertilization?: BoardSnapshot[] } = {};
+        if (dreamSnapshots.complete) boardSnapshots.dream = dreamSnapshots.snapshots;
+        if (fertilizationSnapshots.complete) {
+          boardSnapshots.fertilization = fertilizationSnapshots.snapshots;
+        }
+        if (Object.keys(boardSnapshots).length > 0) {
+          scopeData.boardSnapshots = boardSnapshots;
+        }
+
+        scopedData[targetScope] = scopeData;
+      });
 
       if (snapshotExportWarnings.length > 0) {
         alert(
@@ -235,31 +292,18 @@ const DataExporter: React.FC = () => {
         );
       }
 
-      // Boards, sprint state and board snapshots are stored per scope, but this
-      // backup only captures the active scope's. Everything else (tasks,
-      // circles, votes, frameworks, reminders) is workspace-wide. Say so instead
-      // of letting a multi-scope user assume the file is a complete backup; the
-      // recorded `boardScopeId` marks which scope the partial data belongs to.
-      if (visibleScopes.length > 1) {
+      if (scopedExportWarnings.length > 0) {
         alert(
-          `Warning: this backup includes boards, sprint state and board snapshots only for the active scope. Other scopes' board/sprint data is not included. Export each scope separately if you need a complete backup of every scope.`,
+          `Warning: ${scopedExportWarnings.length} scoped board/sprint item(s) could not be exported. Restore will leave the missing data untouched rather than deleting it.\n${scopedExportWarnings.join('\n')}`,
         );
       }
 
       const exportData = {
-        schemaVersion: CURRENT_SCHEMA_VERSION,
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
         tasks: allTasks,
         scheduledReminders: allReminders,
         qolSurveyResponses: allQolSurveyResponses,
-        fertilizationBoard: fertilizationBoardState,
-dreamBoard: dreamBoardState,
-salaryBoard: salaryBoardState,
-        sprintState,
-        sprintRetroContributions,
-        // Which scope the per-scope board/sprint/snapshot fields belong to. The
-        // rest of the file is workspace-wide; a restore must not mistake this
-        // partial board set for every scope.
-        boardScopeId: scopeId,
+        scopedData,
         circles: allCircles,
         frameworks: allFrameworks,
         settings: settingsToExport,
@@ -276,7 +320,6 @@ salaryBoard: salaryBoardState,
         voteModerators: allVoteModerators,
         pomodoroSessions: allPomodoroSessions,
         taskTemplates,
-        boardSnapshots,
       };
 
       const data = JSON.stringify(exportData, null, 2);

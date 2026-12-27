@@ -288,11 +288,45 @@ export interface DbClient {
 
   // Board snapshots (content history for the Dream and Fertilization boards)
   listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
+  /** Full snapshot content for one board type and scope, newest first. */
+  listBoardSnapshotsWithContent(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshot[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
   deleteBoardSnapshot(id: string): Promise<void>;
-  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+  /**
+   * Replaces stored history for `replaceScopes` when provided (an empty array
+   * appends without deleting); otherwise replaces the scopes present in
+   * `snapshots` (legacy behavior).
+   */
+  importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
+  ): Promise<void>;
+  /**
+   * Staged snapshot import: accumulate per-batch payloads without modifying live
+   * history, then replace every touched scope/board type in a single DB
+   * transaction at commit. Throws `SnapshotImportSessionNotFoundError` when the
+   * session is missing, expired or owned by another user, and
+   * `SnapshotImportSessionLimitError` when the session caps are exceeded.
+   */
+  createBoardSnapshotImportSession(sessionId: string, userId: string, now?: number): Promise<void>;
+  stageBoardSnapshotImportBatch(
+    sessionId: string,
+    userId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes: string[] | undefined,
+    now?: number,
+  ): Promise<void>;
+  getBoardSnapshotImportSession(
+    sessionId: string,
+    userId: string,
+    now?: number,
+  ): Promise<{ scopes: string[] } | null>;
+  commitBoardSnapshotImportSession(sessionId: string, userId: string, now?: number): Promise<void>;
+  abortBoardSnapshotImportSession(sessionId: string, userId: string): Promise<void>;
 
   // Sprint ceremony
   getSprintState(scopeCircleId?: string): Promise<SprintStateEntity | null>;
