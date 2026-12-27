@@ -2,6 +2,20 @@
  * Utility for generating 3-letter user trigrams.
  */
 
+const ALPHANUMERIC = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/**
+ * Splits a "First Last" username into normalized first and last name parts.
+ * Used consistently wherever a username has to be mapped to trigram inputs.
+ */
+export const splitUsername = (username: string): { firstName: string; lastName: string } => {
+    const parts = username.trim().split(/\s+/);
+    return {
+        firstName: parts[0] || "",
+        lastName: parts.slice(1).join(" "),
+    };
+};
+
 /**
  * Generates a single trigram for a user given the context of already taken trigrams.
  * 
@@ -25,17 +39,66 @@ export const generateTrigram = (
     const cleanFirst = firstName.trim().toUpperCase();
     const cleanLast = lastName.trim().toUpperCase();
 
-    if (!cleanFirst || !cleanLast) return "???";
-
-    const f = cleanFirst.charAt(0);
-    const l = cleanLast.charAt(0);
-
     // Helper to check and return if available
     const tryTrigram = (t: string): string | null => {
         if (t.length !== 3) return null;
         if (!takenTrigrams.has(t)) return t;
         return null;
     };
+
+    // Scan the full alphanumeric space for a verified-free trigram.
+    // Throws only if the entire space is exhausted.
+    const findAnyFreeTrigram = (): string => {
+        for (const a of ALPHANUMERIC) {
+            for (const b of ALPHANUMERIC) {
+                for (const c of ALPHANUMERIC) {
+                    const candidate = tryTrigram(a + b + c);
+                    if (candidate) return candidate;
+                }
+            }
+        }
+        throw new Error("Trigram space exhausted: no free 3-character alphanumeric trigram available");
+    };
+
+    // Shared collision fallback for a fixed 2-char prefix: try every alphanumeric
+    // 3rd character (0-9, A-Z), then scan the full alphanumeric space.
+    const fallbackWithPrefix = (prefix: string): string => {
+        const p = prefix.substring(0, 2);
+        for (const ch of ALPHANUMERIC) {
+            const candidate = tryTrigram(p + ch);
+            if (candidate) return candidate;
+        }
+        return findAnyFreeTrigram();
+    };
+
+    // Empty first name (e.g. blank/whitespace username): use the "???" sentinel
+    // only while it is untaken, otherwise fall back to a verified-free trigram.
+    if (!cleanFirst) {
+        const placeholder = tryTrigram("???");
+        if (placeholder) return placeholder;
+        return findAnyFreeTrigram();
+    }
+
+    // Single-name fallback (e.g. only a first name was provided)
+    if (!cleanLast) {
+        const base = cleanFirst.replace(/[^A-Z0-9]/g, '') || cleanFirst;
+        const first = base.charAt(0);
+        const second = base.charAt(1) || first;
+
+        const res = tryTrigram(base.slice(0, 3).padEnd(3, second));
+        if (res) return res;
+
+        for (let i = 2; i < base.length; i++) {
+            const candidate = tryTrigram(first + second + base.charAt(i));
+            if (candidate) return candidate;
+        }
+
+        return fallbackWithPrefix(first + second);
+    }
+
+    const f = cleanFirst.charAt(0);
+    const l = cleanLast.charAt(0);
+
 
     // 1. Check for Composed First Name (e.g. Pierre-Antoine)
     // Split by hyphen or space
@@ -87,20 +150,9 @@ export const generateTrigram = (
         if (res) return res;
     }
 
-    // If completely exhausted (e.g. "Li"), and still colliding? 
-    // We might need a numeric fallback or similar, but spec doesn't say.
-    // Let's try adding numbers if name exhausted?
-    // Requirement says "until their is a free usable trigram".
-    // Assuming names are distinct enough or we can use numbers.
-    for (let i = 1; i <= 99; i++) {
-        const candidate = f + l + i.toString();
-        // Take first 3 chars if number makes it long? No, we want 3 letters constant usually?
-        // But if we insert numbers, it fits 3 chars: FL1, FL2...
-        const res = tryTrigram(candidate.substring(0, 3));
-        if (res) return res;
-    }
-
-    return f + l + "X"; // Ultimate fallback
+    // If completely exhausted (e.g. "Li"), and still colliding, fall back to
+    // alphanumeric suffixes and finally the ultimate 'X' fallback.
+    return fallbackWithPrefix(f + l);
 };
 
 /**
@@ -130,15 +182,7 @@ export const assignTrigrams = (users: { userId: string; username: string; trigra
         if (mapping[u.userId]) continue; // Already handled in Pass 1
 
         // Extract names. Assumption: username is "First Last"
-        const parts = u.username.split(' ');
-        let firstName = parts[0] || "";
-        let lastName = parts.slice(1).join(' ') || "";
-
-        // Fallback if no space
-        if (!lastName) {
-            lastName = firstName; // Or handle differently
-            firstName = firstName.charAt(0); // Dummy split?
-        }
+        const { firstName, lastName } = splitUsername(u.username);
 
         const trigram = generateTrigram(firstName, lastName, taken);
         mapping[u.userId] = trigram;
