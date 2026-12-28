@@ -24,6 +24,31 @@ export type UserProfileRow = Pick<UserSettingsEntity, 'userId' | 'trigram' | 'us
  */
 export const POKER_BLIND_WARMUP_DAYS = 180;
 
+/**
+ * SQL predicate matching an `accessGrants` row scoped to the workspace root,
+ * mirroring `normalizeRootScopeId` (explicit root id, legacy `'root'` sentinel
+ * or empty string). Shared by both adapters so the owner/auto-provision checks
+ * cannot drift between SQLite and Postgres.
+ */
+export function accessGrantRootScopePredicate(placeholder: string): string {
+  return `("scopeCircleId" = ${placeholder} OR "scopeCircleId" = 'root' OR "scopeCircleId" = '')`;
+}
+
+/**
+ * Complete SQL predicate matching an allow grant of a given role at the
+ * workspace root (including the legacy `'root'`/empty sentinels). This is the
+ * single SQL encoding of the owner/root-grant rule; both adapters build their
+ * existence and audit queries from it, and parity with the TypeScript
+ * `hasOwnerGrant` rule is asserted in
+ * `src/lib/sqlite-access-persistence.test.ts`.
+ */
+export function accessGrantRootAllowPredicate(
+  rolePlaceholder: string,
+  rootPlaceholder: string,
+): string {
+  return `"roleId" = ${rolePlaceholder} AND "effect" = 'allow' AND ${accessGrantRootScopePredicate(rootPlaceholder)}`;
+}
+
 export interface SprintWellbeingRecord {
   userId: string;
   answers: number[];
@@ -432,6 +457,18 @@ export interface DbClient {
   deleteAccessRole(roleId: string): Promise<void>;
   importAccessRoles(roles: AccessRoleEntity[]): Promise<void>;
   listAccessGrants(userId?: string): Promise<AccessGrantEntity[]>;
+  /**
+   * Whether an allow Owner grant exists at the workspace root, including the
+   * legacy `'root'` sentinel. Targeted existence query so the zero-grant
+   * access-state path does not load the whole grants table.
+   */
+  hasOwnerAccessGrant(rootScopeId: string): Promise<boolean>;
+  /**
+   * Count legacy auto-provisioned Member grants at the workspace root (created
+   * by `system`). Used by the startup audit when strict provisioning is enabled
+   * so grants written by older replicas during a rolling deploy are surfaced.
+   */
+  countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number>;
   upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity>;
   deleteAccessGrant(grantId: string): Promise<void>;
   importAccessGrants(grants: AccessGrantEntity[]): Promise<void>;

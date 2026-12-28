@@ -269,14 +269,25 @@ account could reclaim Owner afterwards.
 #### Demo installations without authentication
 
 With `P3FO_AUTH_MODE=none`, the first identity that has no grant becomes Owner when the
-workspace has no owner grant; later identities are Members. `P3FO_ALLOW_FIRST_LOGIN_OWNER`
-is OIDC-only and has no effect in this mode.
+workspace has no owner grant. `P3FO_ALLOW_FIRST_LOGIN_OWNER` is OIDC-only and has no
+effect in this mode.
 
 For a demo/kiosk where every visitor must be able to manage the workspace, set
 `P3FO_DEMO_OPEN_OWNER=true` (only honored with `P3FO_AUTH_MODE=none`). It upgrades every
 identity to Owner at the root, so any visitor can manage the whole board, users and data.
 This deliberately breaks the single-owner invariant; never enable it on a public or
 production workspace.
+
+#### Users provisoning to corresponding circle(s)
+
+Strict zero-grant provisioning is enabled by default (`P3FO_STRICT_PROVISIONING`). Later
+identities receive **no grant** until an admin assigns them to an organization/circle (via
+Access/User management). This keeps a new arrival from seeing any circle content —
+including circles they are not assigned to — until an explicit scoped grant is added. In
+OIDC mode the same rule applies: a newly created account is not assigned to any
+organization by default; an admin must grant it access at the desired circle scope. Set
+`P3FO_STRICT_PROVISIONING=false` to restore the legacy behavior: newcomers receive a root
+Member grant (a revoked OIDC account with zero grants still stays without access).
 
 ### Event Bus & Metrics
 

@@ -31,6 +31,10 @@ services:
       - P3FO_OIDC_REDIRECT_URI=${P3FO_OIDC_REDIRECT_URI}
       - P3FO_OIDC_SCOPES=${P3FO_OIDC_SCOPES}
       - P3FO_ALLOW_FIRST_LOGIN_OWNER=${P3FO_ALLOW_FIRST_LOGIN_OWNER}
+      # Strict zero-grant provisioning is enabled by default; set to "false" to
+      # restore the legacy root Member auto-grant (so new members see 
+      # everything when joining).
+      - P3FO_STRICT_PROVISIONING=${P3FO_STRICT_PROVISIONING:-true}
       # Demo/kiosk only: in P3FO_AUTH_MODE=none, grant every identity Owner.
       - P3FO_DEMO_OPEN_OWNER=${P3FO_DEMO_OPEN_OWNER}
     volumes:

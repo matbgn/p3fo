@@ -1,6 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
@@ -8,6 +8,7 @@ import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSpr
 import { isPostgresForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
   UserSettingsEntity,
@@ -3264,6 +3265,29 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       ? await this.pool.query<AccessGrantDbRow>('SELECT * FROM "accessGrants" WHERE "userId" = $1 ORDER BY "createdAt" ASC', [userId])
       : await this.pool.query<AccessGrantDbRow>('SELECT * FROM "accessGrants" ORDER BY "createdAt" ASC');
     return result.rows.map((row) => this.mapAccessGrantRow(row));
+  }
+
+  async hasOwnerAccessGrant(rootScopeId: string): Promise<boolean> {
+    // Bounded existence check mirroring `hasOwnerGrant`: an allow Owner grant at
+    // the workspace root, including the legacy `'root'`/empty sentinels. LIMIT 1
+    // lets the database short-circuit instead of loading every Owner grant row.
+    const result = await this.pool.query(
+      `SELECT 1 FROM "accessGrants"
+       WHERE ${accessGrantRootAllowPredicate('$1', '$2')}
+       LIMIT 1`,
+      [OWNER_ROLE_ID, rootScopeId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number> {
+    const result = await this.pool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS "count" FROM "accessGrants"
+       WHERE ${accessGrantRootAllowPredicate('$1', '$2')}
+         AND "createdBy" = 'system'`,
+      [MEMBER_ROLE_ID, rootScopeId],
+    );
+    return result.rows[0]?.count ?? 0;
   }
 
   async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {

@@ -16,6 +16,7 @@ import { parseSingleClientAwarenessFrame } from '../src/lib/awareness-guard.js';
 import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity, UserSettingsEntity } from '../src/lib/persistence-types.js';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
 import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
+import { decideAccessProvisioning } from '../src/lib/access/provisioning.js';
 import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
 import { ACCESS_LEVEL_RANK, DEFAULT_ROOT_SCOPE_ID } from '../src/lib/access/types.js';
 import type { AccessLevel } from '../src/lib/access/types.js';
@@ -1386,18 +1387,15 @@ async function ensureAccessRoles(): Promise<AccessRoleEntity[]> {
 }
 
 /**
- * Insert the default grant for a user who has none: Owner when the workspace
- * still has no owner, otherwise Member. Callers must have already decided that
- * a grant is appropriate (new user, or unauthenticated dev bootstrap); this
- * helper does not re-check revocation so it can be used at account creation.
+ * Insert a system-provisioned allow grant at the workspace root. Callers must
+ * already have decided the role (`decideAccessProvisioning`).
  */
-async function insertDefaultAccessGrant(
+async function insertSystemAccessGrant(
   userId: string,
   roles: AccessRoleEntity[],
   rootScopeId: string,
-  hasOwner: boolean,
+  roleId: string,
 ): Promise<AccessGrantEntity | null> {
-  const roleId = hasOwner ? MEMBER_ROLE_ID : OWNER_ROLE_ID;
   if (!roles.some((role) => role.id === roleId)) return null;
   const now = new Date().toISOString();
   const grant: AccessGrantEntity = {
@@ -1435,7 +1433,7 @@ async function reseedWorkspaceOwnerAfterReset(
   // A destructive reset also empties the accessRoles table; seed the system
   // roles before inserting the Owner grant so it references a real role.
   const roles = await ensureAccessRoles();
-  await insertDefaultAccessGrant(userId, roles, root.id, false);
+  await insertSystemAccessGrant(userId, roles, root.id, OWNER_ROLE_ID);
   // clearAllData drops every user row. Restore the operator's own profile so a
   // workspace wipe does not rename them, reset their workload/balances or drop
   // their OIDC linkage. The userId and Owner grant already survive above; this
@@ -1457,13 +1455,16 @@ async function reseedWorkspaceOwnerAfterReset(
 }
 
 /**
- * Provision the default grant for a user that was just created by the OIDC
- * callback. New users follow the plan's decision 15: a Member grant at the root
- * when an owner already exists. The bootstrap Owner is granted only when
- * `P3FO_ALLOW_FIRST_LOGIN_OWNER=true`, so an upgraded workspace cannot be
- * claimed by whichever account authenticates first. This is the only place an
- * OIDC account is auto-provisioned, so revoking every grant of an existing user
- * actually revokes access instead of being undone on the next request.
+ * Provision the grant for a user that was just created by the OIDC callback.
+ * With strict provisioning enabled (the default; opt out with
+ * `P3FO_STRICT_PROVISIONING=false`) a newcomer in a workspace that already
+ * has an owner receives no grant: an admin must explicitly assign them to an
+ * organization/circle, so until then they cannot see any circle content. When
+ * explicitly disabled, the legacy root Member grant is written. Owner
+ * is granted only by the documented first-login escape hatch
+ * (`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`) or in demo mode. This is the only place
+ * an OIDC account is auto-provisioned, so revoking every grant of an existing
+ * user actually revokes access instead of being undone on the next request.
  */
 async function provisionNewUserAccess(userId: string): Promise<void> {
   const roles = await ensureAccessRoles();
@@ -1471,17 +1472,69 @@ async function provisionNewUserAccess(userId: string): Promise<void> {
   const rootScopeId = resolveRootScopeId(circles, DEFAULT_ROOT_SCOPE_ID);
   const userGrants = await db.listAccessGrants(userId);
   if (userGrants.length > 0) return;
-  const allGrants = await db.listAccessGrants();
-  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
-  // A new account in a workspace that still has no owner (an upgrade whose new
-  // grants table starts empty) must not become Owner just by authenticating
-  // first. Only the documented escape hatch may claim the bootstrap owner; in a
-  // workspace that already has an owner the new user gets Member below.
-  if (!hasOwner && authMode() === 'oidc' && !allowFirstLoginOwner()) {
-    warnMissingOwnerOnce();
-    return;
+  await applyAccessProvisioning(userId, roles, rootScopeId, userGrants, true);
+}
+
+/**
+ * Apply the access provisioning decision for an identity. New-account
+ * provisioning and the per-request access-state path both go through this
+ * helper so the owner check, policy, warning and grant mutation cannot drift.
+ */
+async function applyAccessProvisioning(
+  userId: string,
+  roles: AccessRoleEntity[],
+  rootScopeId: string,
+  userGrants: AccessGrantEntity[],
+  newAccount: boolean,
+): Promise<AccessGrantEntity[]> {
+  const isDemo = demoOpenOwner();
+  const hasAnyGrant = userGrants.length > 0;
+  const rootGrant = userGrants.find(
+    (grant) =>
+      grant.effect === 'allow' &&
+      normalizeScopeSentinel(grant.scopeCircleId, rootScopeId) === rootScopeId,
+  );
+  // Only the non-demo zero-grant path needs to know whether any owner exists; a
+  // targeted query keeps the per-request path from loading the whole grants table.
+  const hasOwner = !isDemo && !hasAnyGrant ? await db.hasOwnerAccessGrant(rootScopeId) : false;
+  const action = decideAccessProvisioning({
+    authMode: authMode(),
+    hasOwner,
+    allowFirstLoginOwner: allowFirstLoginOwner(),
+    demoOpenOwner: isDemo,
+    strictProvisioning: strictProvisioning(),
+    hasAnyGrant,
+    rootGrantRoleId: rootGrant?.roleId ?? null,
+    newAccount,
+  });
+
+  if (action === 'none' || action === 'none-missing-owner') {
+    // A new account in a workspace that still has no owner (an upgrade whose new
+    // grants table starts empty) must not become Owner just by authenticating
+    // first. Only the documented escape hatch may claim the bootstrap owner.
+    if (action === 'none-missing-owner') warnMissingOwnerOnce();
+    return userGrants;
   }
-  await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
+
+  if (action === 'upgrade-root-owner') {
+    if (!rootGrant) return userGrants;
+    const upgraded: AccessGrantEntity = {
+      ...rootGrant,
+      roleId: OWNER_ROLE_ID,
+      includeDescendants: true,
+      updatedAt: new Date().toISOString(),
+    };
+    await db.upsertAccessGrant(upgraded);
+    return userGrants.map((grant) => (grant.id === upgraded.id ? upgraded : grant));
+  }
+
+  const grant = await insertSystemAccessGrant(
+    userId,
+    roles,
+    rootScopeId,
+    action === 'grant-member' ? MEMBER_ROLE_ID : OWNER_ROLE_ID,
+  );
+  return grant ? [...userGrants, grant] : userGrants;
 }
 
 /** Log the missing-owner refusal once per process instead of per request. */
@@ -1518,56 +1571,56 @@ function demoOpenOwner(): boolean {
   return authMode() === 'none' && process.env.P3FO_DEMO_OPEN_OWNER === 'true';
 }
 
+/**
+ * Strict zero-grant provisioning is enabled by default so new workspaces and
+ * upgrades fail closed: a newcomer in a workspace that already has an owner
+ * receives no grant until an admin assigns one explicitly. Set
+ * `P3FO_STRICT_PROVISIONING=false` (or `0`) to restore the legacy root Member
+ * auto-grant, e.g. during a rolling deploy until every replica runs a version
+ * that honors the flag.
+ */
+function strictProvisioning(): boolean {
+  const raw = process.env.P3FO_STRICT_PROVISIONING;
+  if (raw === undefined) return true;
+  const value = raw.trim().toLowerCase();
+  if (value === '') return true;
+  return value !== 'false' && value !== '0';
+}
+
+let lastAuditedAutoProvisionedCount: number | null = null;
+
+/**
+ * Surface auto-provisioned root Member grants while strict provisioning is
+ * enabled. Logs once per observed count change so a periodic re-audit can catch
+ * grants written by older replicas during a rolling deploy/rollback without
+ * repeating the same warning every interval.
+ */
+async function auditAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<void> {
+  if (!strictProvisioning()) return;
+  const autoProvisioned = await db.countAutoProvisionedRootMemberGrants(rootScopeId);
+  const changed = autoProvisioned !== lastAuditedAutoProvisionedCount;
+  lastAuditedAutoProvisionedCount = autoProvisioned;
+  if (autoProvisioned > 0 && changed) {
+    console.warn(
+      `[access] Strict provisioning is enabled but ${autoProvisioned} auto-provisioned root Member grant(s) remain. ` +
+        'They may predate the rollout or have been written by older replicas during a rolling deploy/rollback; ' +
+        'review them in Access/User management and replace them with explicit scoped grants.',
+    );
+  }
+}
+
 async function ensureUserAccessGrant(
   userId: string,
   roles: AccessRoleEntity[],
   rootScopeId: string,
 ): Promise<AccessGrantEntity[]> {
-  // Evaluation only ever needs the current user's grants, so never load the
-  // whole table on the hot path. A full read is required only to decide whether
-  // this workspace already has an owner when bootstrapping a brand-new user.
+  // Evaluation only ever needs the current user's grants; the owner-existence
+  // check when bootstrapping a zero-grant identity is a targeted query so
+  // unassigned users do not load the whole grants table on the hot path.
   const userGrants = await db.listAccessGrants(userId);
-  if (demoOpenOwner()) {
-    // Every visitor is an Owner in a demo workspace. Upgrade an existing root
-    // Member grant instead of stacking another grant, so repeated requests do
-    // not accumulate grants and access management shows one role per identity.
-    const rootGrant = userGrants.find(
-      (grant) =>
-        grant.effect === 'allow' &&
-        normalizeScopeSentinel(grant.scopeCircleId, rootScopeId) === rootScopeId,
-    );
-    if (rootGrant?.roleId === OWNER_ROLE_ID) return userGrants;
-    if (rootGrant) {
-      const upgraded: AccessGrantEntity = {
-        ...rootGrant,
-        roleId: OWNER_ROLE_ID,
-        includeDescendants: true,
-        updatedAt: new Date().toISOString(),
-      };
-      await db.upsertAccessGrant(upgraded);
-      return userGrants.map((grant) => (grant.id === upgraded.id ? upgraded : grant));
-    }
-    const ownerGrant = await insertDefaultAccessGrant(userId, roles, rootScopeId, false);
-    return ownerGrant ? [...userGrants, ownerGrant] : userGrants;
-  }
-  if (userGrants.length > 0) return userGrants;
-
-  const allGrants = await db.listAccessGrants();
-  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
-  // In OIDC mode a real account with zero grants has been revoked (or was never
-  // provisioned). Do not silently hand it Member access: that would undo an
-  // admin's revocation on the very next request.
-  if (authMode() === 'oidc' && hasOwner) return userGrants;
-  // Bootstrap the first owner only through the documented escape hatch. Without
-  // it, an upgraded workspace whose new grants table starts empty would promote
-  // the first authenticated user to Owner — a silent privilege escalation.
-  if (authMode() === 'oidc' && !hasOwner && !allowFirstLoginOwner()) {
-    warnMissingOwnerOnce();
-    return userGrants;
-  }
-
-  const grant = await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
-  return grant ? [...userGrants, grant] : userGrants;
+  // Every grant decision (demo upgrade, bootstrap Owner, strict zero-grant) lives
+  // in `decideAccessProvisioning` so the rule has one source of truth.
+  return applyAccessProvisioning(userId, roles, rootScopeId, userGrants, false);
 }
 
 async function loadAccessState(userId: string) {
@@ -9127,6 +9180,22 @@ async function startServer() {
         }
       } catch (error) {
         console.error('Failed to check for pending legacy scopes:', error);
+      }
+      try {
+        await auditAutoProvisionedRootMemberGrants(rootScopeId);
+      } catch (error) {
+        console.error('Failed to audit auto-provisioned root Member grants:', error);
+      }
+      if (strictProvisioning()) {
+        // Older replicas can still write root Member grants during a rolling
+        // deploy/rollback window after this replica's boot audit, so keep
+        // re-checking while the gate is enabled.
+        const auditTimer = setInterval(() => {
+          void auditAutoProvisionedRootMemberGrants(rootScopeId).catch((error: unknown) => {
+            console.error('Failed to audit auto-provisioned root Member grants:', error);
+          });
+        }, 5 * 60 * 1000);
+        auditTimer.unref?.();
       }
     })();
 

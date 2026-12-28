@@ -1,12 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
 import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
   UserSettingsEntity,
@@ -3195,6 +3196,31 @@ class SqliteClient implements DbClient {
       ? this.db.prepare('SELECT * FROM "accessGrants" WHERE "userId" = ? ORDER BY "createdAt" ASC').all(userId)
       : this.db.prepare('SELECT * FROM "accessGrants" ORDER BY "createdAt" ASC').all();
     return (rows as unknown as AccessGrantDbRow[]).map((row) => this.mapAccessGrantRow(row));
+  }
+
+  async hasOwnerAccessGrant(rootScopeId: string): Promise<boolean> {
+    // Bounded existence check mirroring `hasOwnerGrant`: an allow Owner grant at
+    // the workspace root, including the legacy `'root'`/empty sentinels. LIMIT 1
+    // lets the database short-circuit instead of loading every Owner grant row.
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM "accessGrants"
+         WHERE ${accessGrantRootAllowPredicate('?', '?')}
+         LIMIT 1`,
+      )
+      .get(OWNER_ROLE_ID, rootScopeId);
+    return row !== undefined;
+  }
+
+  async countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number> {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS "count" FROM "accessGrants"
+         WHERE ${accessGrantRootAllowPredicate('?', '?')}
+           AND "createdBy" = 'system'`,
+      )
+      .get(MEMBER_ROLE_ID, rootScopeId) as { count: number };
+    return row.count;
   }
 
   async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
