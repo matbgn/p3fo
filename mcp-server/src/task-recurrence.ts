@@ -8,6 +8,7 @@
 import { isRealDateKey } from './task-dates.js';
 
 const DAY_MS = 86_400_000;
+const MAX_RECURRENCE_EVERY_DAYS = 365;
 
 function parseDateKey(key: string): number {
   const [year, month, day] = key.split('-').map(Number);
@@ -26,21 +27,29 @@ function daysBetween(a: string, b: string): number {
   return Math.round((parseDateKey(b) - parseDateKey(a)) / DAY_MS);
 }
 
-function parseRule(recurrence: unknown): Record<string, unknown> | null {
+type ParsedRule = { rule: Record<string, unknown> } | { error: string };
+
+/** Single JSON/object parser shared by validation and anchor adjustment. */
+function parseRuleInput(recurrence: unknown): ParsedRule {
   if (typeof recurrence === 'string') {
     try {
       const parsed = JSON.parse(recurrence) as unknown;
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
+        ? { rule: parsed as Record<string, unknown> }
+        : { error: 'Expected a valid recurrence rule' };
     } catch {
-      return null;
+      return { error: 'Expected a valid JSON recurrence rule' };
     }
   }
 
   return recurrence && typeof recurrence === 'object' && !Array.isArray(recurrence)
-    ? (recurrence as Record<string, unknown>)
-    : null;
+    ? { rule: recurrence as Record<string, unknown> }
+    : { error: 'Expected a valid recurrence rule' };
+}
+
+function parseRule(recurrence: unknown): Record<string, unknown> | null {
+  const parsed = parseRuleInput(recurrence);
+  return 'rule' in parsed ? parsed.rule : null;
 }
 
 /**
@@ -79,37 +88,86 @@ export function adjustRecurrenceForAnchorMove(
   return typeof recurrence === 'string' ? JSON.stringify(adjusted) : adjusted;
 }
 
+function validateRuleShape(rule: Record<string, unknown>): string | null {
+  const until = rule.until;
+  if (until !== undefined && until !== null) {
+    if (typeof until !== 'string' || !isRealDateKey(until)) {
+      return `recurrence.until (${String(until)}) must be a real calendar date`;
+    }
+  }
+
+  if (rule.from !== undefined) {
+    return 'recurrence.from is not a supported field';
+  }
+
+  if (rule.type === 'daily' || rule.type === 'afterCompletion') {
+    const every = rule.every;
+    if (
+      typeof every !== 'number' ||
+      !Number.isInteger(every) ||
+      every < 1 ||
+      every > MAX_RECURRENCE_EVERY_DAYS
+    ) {
+      return `recurrence.every must be an integer from 1 to ${MAX_RECURRENCE_EVERY_DAYS}`;
+    }
+    return null;
+  }
+
+  if (rule.type === 'weekly') {
+    const weekdays = rule.weekdays;
+    if (
+      !Array.isArray(weekdays) ||
+      weekdays.length === 0 ||
+      !weekdays.every(
+        (day) => typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 7,
+      )
+    ) {
+      return 'recurrence.weekdays must be non-empty weekdays from 1 to 7';
+    }
+    return null;
+  }
+
+  if (rule.type === 'monthly') {
+    const day = rule.day;
+    if (typeof day !== 'number' || !Number.isInteger(day) || day < 1 || day > 31) {
+      return 'recurrence.day must be an integer from 1 to 31';
+    }
+    return null;
+  }
+
+  return 'Unsupported recurrence type';
+}
+
+/**
+ * Shape validation for a recurrence rule, shared by the MCP zod schema and the
+ * anchor validator so the two cannot drift. Mirrors normalizeRecurrence in
+ * src/lib/recurrence/engine.ts: a rule the app rejects must not be stored.
+ */
+export function validateRecurrenceShape(recurrence: unknown): string | null {
+  const parsed = parseRuleInput(recurrence);
+  if ('error' in parsed) return parsed.error;
+  return validateRuleShape(parsed.rule);
+}
+
 export function validateRecurrenceAnchor(
   plannedDate: unknown,
   recurrence: unknown,
 ): string | null {
   if (recurrence === undefined || recurrence === null) return null;
 
-  let parsed: unknown = recurrence;
-  if (typeof recurrence === 'string') {
-    try {
-      parsed = JSON.parse(recurrence);
-    } catch {
-      return 'Expected a valid JSON recurrence rule';
-    }
-  }
+  const parsed = parseRuleInput(recurrence);
+  if ('error' in parsed) return parsed.error;
 
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return 'Expected a valid recurrence rule';
-  }
+  const shapeError = validateRuleShape(parsed.rule);
+  if (shapeError) return shapeError;
 
   if (typeof plannedDate !== 'string' || !isRealDateKey(plannedDate)) {
     return 'recurrence requires a real plannedDate (YYYY-MM-DD)';
   }
 
-  const until = (parsed as { until?: unknown }).until;
-  if (typeof until === 'string') {
-    if (!isRealDateKey(until)) {
-      return `recurrence.until (${until}) must be a real calendar date`;
-    }
-    if (until < plannedDate) {
-      return `recurrence.until (${until}) must be on or after plannedDate (${plannedDate})`;
-    }
+  const until = parsed.rule.until;
+  if (typeof until === 'string' && until < plannedDate) {
+    return `recurrence.until (${until}) must be on or after plannedDate (${plannedDate})`;
   }
 
   return null;

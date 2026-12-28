@@ -51,6 +51,24 @@ describe('task-conversions', () => {
         expect(task.recurrence).toEqual({ type: 'daily', every: 1 })
       })
 
+      it('round-trips a repeat-after-completion rule', () => {
+        const entity = taskToEntity({
+          id: 'series-completion',
+          title: 'Haircut',
+          createdAt: 0,
+          triageStatus: 'Ready',
+          plannedDate: '2026-12-19',
+          recurrence: { type: 'afterCompletion', every: 21 },
+        })
+
+        expect(JSON.parse(entity.recurrence ?? 'null')).toEqual({
+          type: 'afterCompletion',
+          every: 21,
+        })
+        const [task] = convertEntitiesToTasks([entity])
+        expect(task.recurrence).toEqual({ type: 'afterCompletion', every: 21 })
+      })
+
       it('leaves a valid planned date untouched', () => {
         const entity = taskToEntity({
           id: 'series-ok',

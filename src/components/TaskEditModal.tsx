@@ -37,6 +37,7 @@ import { TaskColorPicker } from "./planner/TaskColorPicker";
 import { combineDateKeyAndTime, normalizeDueTime, toDateKey } from "@/lib/planner/dates";
 import { effectiveDueDate } from "@/lib/task-conversions";
 import { buildSeriesPatch } from "@/lib/recurrence/series-patch";
+import { groupExceptionsBySeries } from "@/lib/recurrence/engine";
 import { useToday } from "@/hooks/useToday";
 import { copyTaskLink } from '@/lib/task-link';
 
@@ -97,6 +98,14 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
     // Internal state to track which task is currently being edited
     // This allows "jumping" to other tasks without closing the modal
     const [activeTask, setActiveTask] = React.useState(task);
+
+    const seriesExceptions = React.useMemo(
+        () =>
+            activeTask.recurrence
+                ? groupExceptionsBySeries(tasks).get(activeTask.id) ?? []
+                : [],
+        [activeTask.id, activeTask.recurrence, tasks],
+    );
 
     const [title, setTitle] = React.useState(activeTask.title);
     const [comment, setComment] = React.useState(activeTask.comment || "");
@@ -378,6 +387,8 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                             <RepeatPicker
                                 anchorDate={activeTask.plannedDate ?? todayKey}
                                 recurrence={activeTask.recurrence ?? null}
+                                task={activeTask}
+                                exceptions={seriesExceptions}
                                 onApply={(recurrence) => {
                                     if (recurrence && !activeTask.plannedDate) {
                                         void updatePlannedDate(activeTask.id, todayKey);

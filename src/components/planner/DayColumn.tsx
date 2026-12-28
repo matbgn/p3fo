@@ -8,7 +8,7 @@ import { formatDayLabel, formatWeekday } from '@/lib/planner/format';
 import type { Task } from '@/hooks/useTasks';
 import type { UserWithTrigram } from '@/context/UsersContext';
 import { DayDetailsCard } from './DayDetailsCard';
-import { TaskRow } from './TaskRow';
+import { ProjectedTaskRow, TaskRow } from './TaskRow';
 
 type DayColumnProps = {
   date: string;
@@ -18,6 +18,7 @@ type DayColumnProps = {
   users: UserWithTrigram[];
   onQuickAdd: (date: string) => void;
   onOpen: (task: Task) => void;
+  onOpenProjected: (task: Task) => void;
   onToggleDone: (task: Task) => void;
   onContextMenu: (task: Task, event: React.MouseEvent) => void;
   onDropTaskId: (taskId: string, date: string) => void;
@@ -31,6 +32,7 @@ export const DayColumn: React.FC<DayColumnProps> = ({
   users,
   onQuickAdd,
   onOpen,
+  onOpenProjected,
   onToggleDone,
   onContextMenu,
   onDropTaskId,
@@ -39,6 +41,8 @@ export const DayColumn: React.FC<DayColumnProps> = ({
   const locale = typeof document !== 'undefined' ? document.documentElement.lang : undefined;
   const [detailsOpen, setDetailsOpen] = React.useState(false);
   const pointerOnInteractiveRef = React.useRef(false);
+  const sortableTasks = React.useMemo(() => tasks.filter((task) => !task.projected), [tasks]);
+  const projectedTasks = React.useMemo(() => tasks.filter((task) => task.projected), [tasks]);
 
   const handlePointerOver = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target as HTMLElement;
@@ -129,10 +133,10 @@ export const DayColumn: React.FC<DayColumnProps> = ({
         }}
       >
         <SortableContext
-          items={tasks.map((task) => `task:${task.id}`)}
+          items={sortableTasks.map((task) => `task:${task.id}`)}
           strategy={verticalListSortingStrategy}
         >
-          {tasks.map((task) => (
+          {sortableTasks.map((task) => (
             <TaskRow
               key={task.id}
               task={task}
@@ -141,6 +145,9 @@ export const DayColumn: React.FC<DayColumnProps> = ({
               onToggleDone={onToggleDone}
               onContextMenu={onContextMenu}
             />
+          ))}
+          {projectedTasks.map((task) => (
+            <ProjectedTaskRow key={task.id} task={task} onOpen={onOpenProjected} />
           ))}
         </SortableContext>
 
@@ -161,7 +168,7 @@ export const DayColumn: React.FC<DayColumnProps> = ({
         </section>
       </HoverCardTrigger>
       <HoverCardContent align="start" side="right" sideOffset={8} collisionPadding={8} className="w-auto p-0">
-        <DayDetailsCard date={date} tasks={tasks} users={users} locale={locale} />
+        <DayDetailsCard date={date} tasks={sortableTasks} users={users} locale={locale} />
       </HoverCardContent>
     </HoverCard>
   );

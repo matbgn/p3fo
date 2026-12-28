@@ -18,7 +18,7 @@ import type { Recurrence } from "@/lib/recurrence/types";
 import { compareCarryOverOrder, isCarriedOver } from "@/lib/planner/carry-over";
 import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosition, positionBetween, positionForDrop } from "@/lib/planner/position";
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
-import { adjustSeriesForAnchorMove, dueDateForOccurrence, filterWorkflowTasks, isOccurrenceDate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
+import { adjustSeriesForAnchorMove, completionPending, completionPendingPlannedDate, countsFromCompletion, dueDateForOccurrence, filterWorkflowTasks, groupExceptionsBySeries, isOccurrenceDate, isSeriesExpandable, isSeriesTemplate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
 import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree } from "@/lib/scope-state";
 import { nearestScopeId } from "@/lib/scope-tree";
 import { getCirclesSnapshot } from "./useCircles";
@@ -72,6 +72,10 @@ export type Task = {
   seriesId?: string | null;
   occurrenceDate?: string | null;
   deletedAt?: number;
+  /** View-only next date of a series that repeats from completion. */
+  projected?: boolean;
+  /** The pending occurrence a projected row belongs to. */
+  pendingId?: string;
 };
 
 
@@ -2209,8 +2213,32 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   }, [duplicateTaskStructure, updatePlannerFields]);
 
   const bulkCarryOverPlannedTasks = React.useCallback(async (today: string): Promise<{ count: number; snapshots: Task[] }> => {
+    // A completion-based series has one pending item that is not a fixed-date
+    // occurrence. When that pending row is a materialised exception and has
+    // fallen behind, it moves to today too (even past the normal lookback),
+    // while scheduled series keep staying where they are.
+    const completionSeries = tasks.filter(
+      (task) =>
+        isSeriesTemplate(task) &&
+        isSeriesExpandable(task) &&
+        countsFromCompletion(task.recurrence),
+    );
+    const exceptionsBySeries = groupExceptionsBySeries(tasks);
+    const overduePendingExceptionIds = new Set<string>();
+    for (const series of completionSeries) {
+      const pending = completionPending(series, exceptionsBySeries.get(series.id) ?? []);
+      if (
+        pending?.kind === 'exception' &&
+        pending.task.plannedDate != null &&
+        !pending.task.parentId &&
+        completionPendingPlannedDate(pending, today) > pending.task.plannedDate
+      ) {
+        overduePendingExceptionIds.add(pending.task.id);
+      }
+    }
+
     const candidates = tasks
-      .filter((task) => isCarriedOver(task, today))
+      .filter((task) => isCarriedOver(task, today) || overduePendingExceptionIds.has(task.id))
       .sort(compareCarryOverOrder);
 
     if (candidates.length === 0) {
@@ -2469,8 +2497,14 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
 
     // Occurrence ids can arrive from shared or stale links, so only materialise
     // dates the series actually occurs on; otherwise a crafted date would
-    // persist a phantom occurrence for every workspace member.
-    if (!isOccurrenceDate(series, date)) return null;
+    // persist a phantom occurrence for every workspace member. Completion-based
+    // series accept only their pending date, derived from the exception history.
+    // Only completion-based rules read exceptions; scheduled rules skip the
+    // full-store grouping entirely.
+    const seriesExceptions = countsFromCompletion(series.recurrence)
+      ? groupExceptionsBySeries(source).get(seriesId) ?? []
+      : [];
+    if (!isOccurrenceDate(series, date, seriesExceptions)) return null;
 
     const now = Date.now();
     const occurrenceDueDate = dueDateForOccurrence(series, date);

@@ -10,11 +10,12 @@ import type { Task } from '@/hooks/useTasks';
 
 type RecurringStripProps = {
   series: Task[];
+  exceptionsBySeries?: Map<string, Task[]>;
   onOpen: (task: Task) => void;
   onStop: (task: Task) => void;
 };
 
-export const RecurringStrip: React.FC<RecurringStripProps> = ({ series, onOpen, onStop }) => {
+export const RecurringStrip: React.FC<RecurringStripProps> = ({ series, exceptionsBySeries, onOpen, onStop }) => {
   const { t } = useTranslation();
   const today = useToday();
 
@@ -31,7 +32,7 @@ export const RecurringStrip: React.FC<RecurringStripProps> = ({ series, onOpen, 
       </div>
       <div className="flex gap-2 overflow-x-auto pb-1">
         {series.map((item) => {
-          const next = nextOccurrenceDate(item, today);
+          const next = nextOccurrenceDate(item, today, exceptionsBySeries?.get(item.id) ?? []);
 
           return (
             <div

@@ -2754,7 +2754,14 @@
       "lilac": "Lilac"
     },
     "customColor": "Custom color",
-    "labelSuggestions": "Categories"
+    "labelSuggestions": "Categories",
+    "repeatFrom": "Counting from",
+    "repeatFromScheduled": "Scheduled date",
+    "repeatFromCompletion": "Completion",
+    "repeatNextToday": "Next: {{date}}",
+    "repeatAfterDoneHint": "Every {{count}} day(s) after completion",
+    "completePreviousFirst": "Complete the previous occurrence first",
+    "repeatDoneNext": "Done. Next: {{date}}"
   },
   "tour": {
     "progress": "Step {{current}} of {{total}}",

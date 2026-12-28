@@ -27,7 +27,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { useSettingsContext } from "@/context/SettingsContext";
 import { useAllTasks } from "@/hooks/useAllTasks";
-import { isSeriesTemplate, nextOccurrenceDate, ruleSummary } from "@/lib/recurrence/engine";
+import { groupExceptionsBySeries, isSeriesTemplate, nextOccurrenceDate, ruleSummary } from "@/lib/recurrence/engine";
 import { useToday } from "@/hooks/useToday";
 import { TaskEditorDialog } from "@/components/planner/TaskEditorDialog";
 
@@ -426,6 +426,10 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
       task.triageStatus !== 'Dropped' &&
       task.triageStatus !== 'Archived',
     ),
+    [rawTasks],
+  );
+  const exceptionsBySeries = React.useMemo(
+    () => groupExceptionsBySeries(rawTasks),
     [rawTasks],
   );
   const [recurringEditTaskId, setRecurringEditTaskId] = React.useState<string | null>(null);
@@ -940,7 +944,7 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
                               {ruleSummary(series.recurrence)}
                             </p>
                             <p className="text-[10px] text-muted-foreground">
-                              {t('planner.nextOccurrence')}: {nextOccurrenceDate(series, today) ?? '—'}
+                              {t('planner.nextOccurrence')}: {nextOccurrenceDate(series, today, exceptionsBySeries.get(series.id) ?? []) ?? '—'}
                             </p>
                           </div>
                         </div>

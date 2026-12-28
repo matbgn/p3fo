@@ -15,8 +15,12 @@ import { sortTasksByMode, type SortMode } from './task-sorting.js';
 import { buildPriorityAudit, buildTaskStats } from './task-audit.js';
 import { ALLOWED_TRIAGE_STATUSES, applyBulkUpdates, type BulkItem } from './bulk-update.js';
 import { prepareTaskImport, type ImportTaskInput } from './import-tasks.js';
-import { adjustRecurrenceForAnchorMove, validateRecurrenceAnchor } from './task-recurrence.js';
-import { DATE_KEY_PATTERN, TIME_OF_DAY_PATTERN, existingDueDateFor, isRealDateKey, normalizeTaskDateFields } from './task-dates.js';
+import {
+  adjustRecurrenceForAnchorMove,
+  validateRecurrenceAnchor,
+  validateRecurrenceShape,
+} from './task-recurrence.js';
+import { DATE_KEY_PATTERN, TIME_OF_DAY_PATTERN, existingDueDateFor, normalizeTaskDateFields } from './task-dates.js';
 import { normalizeTaskColorValue } from './colors.js';
 
 const stringOrUndefined = z.string().optional();
@@ -126,50 +130,10 @@ const taskColorSchema = z.string().transform((value, ctx) => {
 
   return color;
 });
-const MAX_RECURRENCE_EVERY_DAYS = 365;
-const recurrenceSchema = z.string().refine((value) => {
-  try {
-    const parsed = JSON.parse(value) as Record<string, unknown> | null;
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-
-    const until = parsed.until;
-    if (until !== undefined && until !== null) {
-      if (typeof until !== 'string' || !isRealDateKey(until)) return false;
-    }
-
-    // Keep these constraints in lockstep with normalizeRecurrence in
-    // src/lib/recurrence/engine.ts; a rule the app rejects must not be stored.
-    if (parsed.type === 'daily') {
-      const every = parsed.every;
-      return (
-        typeof every === 'number' &&
-        Number.isInteger(every) &&
-        every >= 1 &&
-        every <= MAX_RECURRENCE_EVERY_DAYS
-      );
-    }
-
-    if (parsed.type === 'weekly') {
-      const weekdays = parsed.weekdays;
-      return (
-        Array.isArray(weekdays) &&
-        weekdays.length > 0 &&
-        weekdays.every(
-          (day) => typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 7,
-        )
-      );
-    }
-
-    if (parsed.type === 'monthly') {
-      const day = parsed.day;
-      return typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 31;
-    }
-
-    return false;
-  } catch {
-    return false;
-  }
-}, 'Expected a valid JSON recurrence rule');
+const recurrenceSchema = z.string().refine(
+  (value) => validateRecurrenceShape(value) === null,
+  'Expected a valid JSON recurrence rule',
+);
 
 const taskSchema = z.object({
   id: z.string().optional(),

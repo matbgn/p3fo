@@ -164,3 +164,51 @@ export const TaskRow = React.forwardRef<HTMLDivElement, TaskRowProps>(function T
     </div>
   );
 });
+
+/**
+ * A later date of a task that repeats after completion, shown as it would be
+ * if the pending occurrence were completed on the day it is displayed. View-only:
+ * it cannot be completed, dragged or opened for editing; clicking it opens the
+ * pending task instead.
+ */
+export const ProjectedTaskRow: React.FC<{ task: Task; onOpen: (task: Task) => void }> = ({
+  task,
+  onOpen,
+}) => {
+  const { t } = useTranslation();
+  const color = resolveTaskColorStyle(task.color);
+
+  return (
+    <div
+      data-task-id={task.id}
+      data-projected
+      className="group flex min-h-9 items-center gap-1.5 rounded-md px-1.5 py-1 text-sm text-muted-foreground/70 select-none"
+    >
+      <span className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      {task.color && task.color !== 'none' && (
+        <span className={cn('h-4 w-1 shrink-0 rounded-full opacity-60', color.swatchClass)} style={color.swatchStyle} aria-hidden />
+      )}
+      {task.plannedTime && (
+        <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground/70">
+          {task.plannedTime}
+        </span>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            className="min-w-0 flex-1 truncate text-left opacity-70"
+            onClick={() => onOpen(task)}
+            aria-label={`${task.title} — ${t('planner.completePreviousFirst')}`}
+          >
+            {task.title}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="max-w-xs break-words">
+          {t('planner.completePreviousFirst')}
+        </TooltipContent>
+      </Tooltip>
+      <Repeat className="h-3 w-3 shrink-0 text-muted-foreground/60" aria-hidden />
+    </div>
+  );
+};

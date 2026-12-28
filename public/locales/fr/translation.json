@@ -2754,7 +2754,14 @@
       "lilac": "Lilas"
     },
     "customColor": "Couleur personnalisée",
-    "labelSuggestions": "Catégories"
+    "labelSuggestions": "Catégories",
+    "repeatFrom": "Décompte depuis",
+    "repeatFromScheduled": "Date prévue",
+    "repeatFromCompletion": "Achèvement",
+    "repeatNextToday": "Prochaine : {{date}}",
+    "repeatAfterDoneHint": "Tous les {{count}} jour(s) après achèvement",
+    "completePreviousFirst": "Terminez d'abord l'occurrence précédente",
+    "repeatDoneNext": "Terminée. Prochaine : {{date}}"
   },
   "tour": {
     "progress": "Étape {{current}} sur {{total}}",

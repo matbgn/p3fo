@@ -899,7 +899,9 @@ export function isDoneInRange(
 }
 
 /** A terminal task cannot be carried into another sprint. */
-export function isTerminalTask(task: SprintTaskLike | undefined): boolean {
+export function isTerminalTask(
+  task: Pick<SprintTaskLike, 'triageStatus'> | undefined,
+): boolean {
   if (!task) return false;
   return (
     task.triageStatus === 'Done' ||

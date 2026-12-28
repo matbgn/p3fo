@@ -4,13 +4,25 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
-import { isoWeekday, normalizeRecurrence, ruleSummary } from '@/lib/recurrence/engine';
+import {
+  completionNextAfterPending,
+  isoWeekday,
+  normalizeRecurrence,
+  ruleSummary,
+} from '@/lib/recurrence/engine';
 import type { Recurrence } from '@/lib/recurrence/types';
+import { formatDayLabel } from '@/lib/planner/format';
+import { useToday } from '@/hooks/useToday';
+import type { Task } from '@/hooks/useTasks';
 
 type RepeatPickerProps = {
   anchorDate: string;
   recurrence: Recurrence | null | undefined;
   onApply: (recurrence: Recurrence | null) => void;
+  /** The task/series being edited, for the completion-date preview. */
+  task?: Task | null;
+  /** The series' exception rows, for the completion-date preview. */
+  exceptions?: Task[];
 };
 
 const WEEKDAYS = [
@@ -23,10 +35,56 @@ const WEEKDAYS = [
   { value: 7, label: 'Sun' },
 ];
 
-export const RepeatPicker: React.FC<RepeatPickerProps> = ({ anchorDate, recurrence, onApply }) => {
+type PickerType = 'none' | 'daily' | 'weekly' | 'monthly';
+
+function initialType(recurrence: Recurrence | null | undefined): PickerType {
+  if (!recurrence) return 'none';
+  return recurrence.type === 'afterCompletion' ? 'daily' : recurrence.type;
+}
+
+function initialFrom(recurrence: Recurrence | null | undefined): 'scheduled' | 'completion' {
+  if (recurrence?.type === 'afterCompletion') return 'completion';
+  if (recurrence?.type === 'daily') return 'scheduled';
+  // A new daily repeat counts from completion; existing rules never change.
+  return 'completion';
+}
+
+function initialEvery(recurrence: Recurrence | null | undefined): number {
+  return recurrence?.type === 'daily' || recurrence?.type === 'afterCompletion'
+    ? recurrence.every
+    : 1;
+}
+
+/** One rule builder shared by the apply path and the completion-date preview. */
+function buildBaseRule(
+  type: Exclude<PickerType, 'none'>,
+  from: 'scheduled' | 'completion',
+  every: number,
+  weekdays: number[],
+  day: number,
+): Recurrence {
+  if (type === 'daily') {
+    return from === 'completion'
+      ? { type: 'afterCompletion', every }
+      : { type: 'daily', every };
+  }
+  return type === 'weekly'
+    ? { type: 'weekly', weekdays }
+    : { type: 'monthly', day };
+}
+
+export const RepeatPicker: React.FC<RepeatPickerProps> = ({
+  anchorDate,
+  recurrence,
+  onApply,
+  task = null,
+  exceptions = [],
+}) => {
   const { t } = useTranslation();
-  const [type, setType] = React.useState<'none' | Recurrence['type']>(recurrence?.type ?? 'none');
-  const [every, setEvery] = React.useState(recurrence?.type === 'daily' ? recurrence.every : 1);
+  const today = useToday();
+  const [type, setType] = React.useState<PickerType>(() => initialType(recurrence));
+  const [every, setEvery] = React.useState(() => initialEvery(recurrence));
+  const [from, setFrom] = React.useState<'scheduled' | 'completion'>(() => initialFrom(recurrence));
   const [weekdays, setWeekdays] = React.useState<number[]>(
     recurrence?.type === 'weekly' ? recurrence.weekdays : [isoWeekday(anchorDate)],
   );
@@ -37,8 +95,9 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({ anchorDate, recurren
   const [error, setError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    setType(recurrence?.type ?? 'none');
-    setEvery(recurrence?.type === 'daily' ? recurrence.every : 1);
+    setType(initialType(recurrence));
+    setEvery(initialEvery(recurrence));
+    setFrom(initialFrom(recurrence));
     setWeekdays(recurrence?.type === 'weekly' ? recurrence.weekdays : [isoWeekday(anchorDate)]);
     setDay(recurrence?.type === 'monthly' ? recurrence.day : Number(anchorDate.slice(8, 10)));
     setUntil(recurrence?.until ?? '');
@@ -51,11 +110,7 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({ anchorDate, recurren
       return;
     }
 
-    const base = type === 'daily'
-      ? { type: 'daily' as const, every }
-      : type === 'weekly'
-        ? { type: 'weekly' as const, weekdays }
-        : { type: 'monthly' as const, day };
+    const base = buildBaseRule(type, from, every, weekdays, day);
 
     try {
       const rule = normalizeRecurrence({ ...base, until: until || null }, anchorDate);
@@ -71,6 +126,28 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({ anchorDate, recurren
       current.includes(value) ? current.filter((item) => item !== value) : [...current, value].sort(),
     );
   };
+
+  const nextAfterToday = React.useMemo(() => {
+    if (type !== 'daily' || from !== 'completion' || every < 1) return null;
+    try {
+      const rule = normalizeRecurrence(
+        { ...buildBaseRule(type, from, every, weekdays, day), until: until || null },
+        anchorDate,
+      );
+      if (rule.type !== 'afterCompletion') return null;
+      const series = {
+        ...(task ?? { id: '', title: '', createdAt: 0 }),
+        plannedDate: task?.plannedDate ?? anchorDate,
+        triageStatus: task?.triageStatus ?? 'Ready',
+        recurrence: rule,
+      } as Task;
+      return completionNextAfterPending(series, exceptions, today);
+    } catch {
+      return null;
+    }
+  }, [anchorDate, day, every, exceptions, from, task, today, type, until, weekdays]);
+
+  const locale = typeof document !== 'undefined' ? document.documentElement.lang : undefined;
 
   return (
     <div>
@@ -93,18 +170,43 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({ anchorDate, recurren
         </Select>
 
         {type === 'daily' && (
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            Every
-            <Input
-              type="number"
-              min={1}
-              max={365}
-              value={every}
-              onChange={(event) => setEvery(Math.max(1, Math.min(365, Number(event.target.value) || 1)))}
-              className="h-7 w-20"
-            />
-            day(s)
-          </label>
+          <>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              Every
+              <Input
+                type="number"
+                min={1}
+                max={365}
+                value={every}
+                onChange={(event) => setEvery(Math.max(1, Math.min(365, Number(event.target.value) || 1)))}
+                className="h-7 w-20"
+              />
+              day(s)
+            </label>
+            <div className="space-y-1">
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                {t('planner.repeatFrom')}
+                <Select value={from} onValueChange={(value) => setFrom(value as typeof from)}>
+                  <SelectTrigger className="h-7 flex-1">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="scheduled">{t('planner.repeatFromScheduled')}</SelectItem>
+                    <SelectItem value="completion">{t('planner.repeatFromCompletion')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </label>
+              {from === 'completion' && (
+                <p className="text-[11px] text-muted-foreground">
+                  {nextAfterToday
+                    ? t('planner.repeatNextToday', {
+                        date: formatDayLabel(nextAfterToday, locale),
+                      })
+                    : t('planner.repeatAfterDoneHint', { count: every })}
+                </p>
+              )}
+            </div>
+          </>
         )}
 
         {type === 'weekly' && (

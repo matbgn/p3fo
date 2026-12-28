@@ -2754,7 +2754,14 @@
       "lilac": "Flieder"
     },
     "customColor": "Eigene Farbe",
-    "labelSuggestions": "Kategorien"
+    "labelSuggestions": "Kategorien",
+    "repeatFrom": "Zählen ab",
+    "repeatFromScheduled": "Geplantem Datum",
+    "repeatFromCompletion": "Abschluss",
+    "repeatNextToday": "Als Nächstes: {{date}}",
+    "repeatAfterDoneHint": "Alle {{count}} Tag(e) nach Abschluss",
+    "completePreviousFirst": "Erst das vorherige Vorkommen erledigen",
+    "repeatDoneNext": "Erledigt. Als Nächstes: {{date}}"
   },
   "tour": {
     "progress": "Schritt {{current}} von {{total}}",
