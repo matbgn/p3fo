@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useSettingsContext } from "@/context/SettingsContext";
 import type { ProjectedHoursResult } from "@/utils/projectedHours";
+import { formatWorkloadPercentage } from "@/lib/workload-percentage";
 
 interface TimetableRecordsCellProps {
     /** Server-computed projection for the selected user/month. */
@@ -90,7 +91,7 @@ const TimetableRecordsCell: React.FC<TimetableRecordsCellProps> = ({
                     <CardTitle className="text-sm font-medium">{t("metrics.forecast.workload")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                    <div className="text-2xl font-bold">{workloadPercentage}%</div>
+                    <div className="text-2xl font-bold">{formatWorkloadPercentage(workloadPercentage)}%</div>
                 </CardContent>
             </Card>
 

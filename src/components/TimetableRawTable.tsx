@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import type { DataPoint } from "@/utils/projectedHours";
+import { formatWorkloadPercentage, parseWorkloadPercentage } from "@/lib/workload-percentage";
 
 import { Trash2, Pen } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -31,7 +32,9 @@ const EditableCell: React.FC<{
   value: number;
   onSave: (val: number) => void;
   isEditable: boolean;
-}> = ({ value, onSave, isEditable }) => {
+  formatValue?: (value: number) => string;
+  parseValue?: (raw: string) => number | null;
+}> = ({ value, onSave, isEditable, formatValue, parseValue }) => {
   const { t } = useTranslation();
   const [isEditing, setIsEditing] = useState(false);
   const [tempValue, setTempValue] = useState(value.toString());
@@ -40,8 +43,23 @@ const EditableCell: React.FC<{
     setTempValue(value.toString());
   }, [value]);
 
+  const commit = () => {
+    setIsEditing(false);
+    const num = parseValue
+      ? parseValue(tempValue)
+      : (() => {
+          const parsed = parseFloat(tempValue);
+          return Number.isNaN(parsed) ? null : parsed;
+        })();
+    if (num !== null) {
+      onSave(num);
+    } else {
+      setTempValue(value.toString());
+    }
+  };
+
   if (!isEditable) {
-    return <span>{value.toFixed(1)}</span>;
+    return <span>{formatValue ? formatValue(value) : value.toFixed(1)}</span>;
   }
 
   if (isEditing) {
@@ -49,24 +67,10 @@ const EditableCell: React.FC<{
       <Input
         value={tempValue}
         onChange={(e) => setTempValue(e.target.value)}
-        onBlur={() => {
-          setIsEditing(false);
-          const num = parseFloat(tempValue);
-          if (!isNaN(num)) {
-            onSave(num);
-          } else {
-            setTempValue(value.toString());
-          }
-        }}
+        onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
-            setIsEditing(false);
-            const num = parseFloat(tempValue);
-            if (!isNaN(num)) {
-              onSave(num);
-            } else {
-              setTempValue(value.toString());
-            }
+            commit();
           }
         }}
         className="h-8 w-20"
@@ -81,7 +85,7 @@ const EditableCell: React.FC<{
       className="cursor-pointer hover:bg-gray-100 p-1 rounded"
       title={t("metrics.hourlyBalance.doubleClickToEdit")}
     >
-      {value.toFixed(1)}
+      {formatValue ? formatValue(value) : value.toFixed(1)}
     </div>
   );
 };
@@ -140,6 +144,8 @@ const TimetableRawTable: React.FC<TimetableRawTableProps> = ({ data, onUpdate, o
                     value={row.workload}
                     onSave={(val) => onUpdate(row.descId, "workload", val)}
                     isEditable={isEditable}
+                    formatValue={formatWorkloadPercentage}
+                    parseValue={parseWorkloadPercentage}
                   />
                 </TableCell>
                 <TableCell>

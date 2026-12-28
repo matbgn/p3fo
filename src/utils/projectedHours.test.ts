@@ -209,6 +209,19 @@ describe('getProjectedHoursForActualMonth - expectation-normalized vacation hand
         expect(result0.totalTimeExpandedInHours).toBe(resultExplicit0.totalTimeExpandedInHours);
         expect(result0.hoursDue).toBe(resultExplicit0.hoursDue);
     });
+
+    it('keeps fractional workload precision in calculations', () => {
+        const settings: CombinedSettings = {
+            ...mockSettings,
+            userWorkloadPercentage: 11.75,
+        };
+
+        const result = getProjectedHoursForActualMonth(2026, 4, [], settings);
+        const workingDays = getWorkingDays(2026, 4, 1, undefined, 'CH', 'BE');
+
+        expect(result.workload).toBe(11.75);
+        expect(result.hoursDue).toBe(Math.round(workingDays * 8 * 0.1175 * 10) / 10);
+    });
 });
 
 describe('Vacation scenarios (50% workload, 40h vacation = 2 work weeks)', () => {

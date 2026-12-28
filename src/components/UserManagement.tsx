@@ -18,6 +18,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import type { AccessEffect, AccessGrantEntity } from '@/lib/access';
 import { scopeBearingIds } from '@/lib/scope-tree';
+import { formatWorkloadPercentage, parseWorkloadPercentage } from '@/lib/workload-percentage';
 
 interface UserManagementProps {
     /** Omit the built-in title/help block when the caller renders its own header. */
@@ -196,7 +197,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
 
     const startEditingWorkload = (userId: string, currentWorkload: number | undefined) => {
         setEditingWorkload(userId);
-        setWorkloadValue(String(currentWorkload ?? 60));
+        setWorkloadValue(formatWorkloadPercentage(currentWorkload ?? 60));
     };
 
     const cancelEditingWorkload = () => {
@@ -206,8 +207,8 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
 
     const saveWorkload = async (userId: string) => {
         try {
-            const workload = parseInt(workloadValue, 10);
-            if (isNaN(workload) || workload < 0 || workload > 100) {
+            const workload = parseWorkloadPercentage(workloadValue);
+            if (workload === null) {
                 alert(t('userManagement.workloadInvalid'));
                 return;
             }
@@ -479,9 +480,10 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
                                                         type="number"
                                                         min="0"
                                                         max="100"
+                                                        step="0.01"
                                                         value={workloadValue}
                                                         onChange={(e) => setWorkloadValue(e.target.value)}
-                                                        className="w-16 h-8"
+                                                        className="w-20 h-8"
                                                         autoFocus
                                                         onKeyDown={(e) => {
                                                             if (e.key === 'Enter') saveWorkload(user.userId);
@@ -502,7 +504,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
                                                     onDoubleClick={() => canManageUsers && startEditingWorkload(user.userId, user.workload)}
                                                     title={canManageUsers ? t('userManagement.doubleClickEdit') : undefined}
                                                 >
-                                                    {user.workload ?? 60}%
+                                                    {formatWorkloadPercentage(user.workload ?? 60)}%
                                                 </div>
                                             )}
                                         </TableCell>
