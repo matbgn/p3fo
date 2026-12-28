@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.1 (2026-12-28)
+
+### Bug Fixes
+
+- **users:** guarantee unique trigram generation (e29e86c)
+- **common:** restore multi-scope backup export/import (5aa03fa)
+- **sprints:** allow editing own WHO-5 responses (8b2f44f)
+
+---
+
 ## v1.2.0 (2026-12-22)
 
 ### Features
@@ -141,23 +151,5 @@
 ### Features
 
 - **voting:** add live drafts and participation (f473e57)
-
----
-
-## v0.40.0 (2026-11-12)
-
-### Features
-
-- **planner:** add day hover card and filter sync (17c8c5f)
-- **comparative tool:** add comparative vote UI (6db33b7)
-- **comparative tool:** add ranking export menu (d9f0590)
-- **comparative tool:** add live ranking ballot API (49dd113)
-- **comparative tool:** persist and back up ranking ballots (be4f41e)
-- **comparative tool:** add weighted partial-ranking vote engine (4a7aacf)
-
-### Bug Fixes
-
-- **common:** add dedicated all-day due time for tasks (d432ef3)
-- **planner:** clear planned and due times in the UI (53fe839)
 
 ---
