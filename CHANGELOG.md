@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0 (2026-12-28)
+
+### Features
+
+- **auth:** require explicit grants for new users (de8f452)
+
+---
+
 ## v1.2.1 (2026-12-28)
 
 ### Bug Fixes
@@ -143,13 +151,5 @@
 - **timer dial:** render timer splash as modal dialog (6d58884)
 - **planner:** show done tasks on completion day (796b6fd)
 - **timer dial:** isolate dialog interactions from draggable cards (54d06fb)
-
----
-
-## v0.41.0 (2026-11-20)
-
-### Features
-
-- **voting:** add live drafts and participation (f473e57)
 
 ---
