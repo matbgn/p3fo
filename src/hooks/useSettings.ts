@@ -82,7 +82,7 @@ export const useSettings = () => {
         // Map Settings interface to AppSettingsEntity
         const appSettings: import('@/lib/persistence-types').AppSettingsEntity = {
           splitTime: parseInt(settings.splitTime),
-          userWorkloadPercentage: parseInt(settings.userWorkloadPercentage),
+          userWorkloadPercentage: parseFloat(settings.userWorkloadPercentage),
           weeksComputation: parseInt(settings.weeksComputation),
           highImpactTaskGoal: parseFloat(settings.highImpactTaskGoal),
           failureRateGoal: parseFloat(settings.failureRateGoal),

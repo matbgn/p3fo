@@ -21,10 +21,14 @@ export interface MetricTask {
 type Task = MetricTask;
 type TriageStatus = string;
 
-/** Normalize a millisecond timestamp or ISO/date string, treating blanks as absent. */
-function toTimeMs(value: number | string | null | undefined): number | null {
+/**
+ * Normalize a millisecond timestamp, ISO/date string or Date (Postgres returns
+ * TIMESTAMPTZ columns as Date instances), treating blanks as absent.
+ */
+export function toTimeMs(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' && !(value instanceof Date)) return null;
   const parsed = new Date(value).getTime();
   return Number.isNaN(parsed) ? null : parsed;
 }

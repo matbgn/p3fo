@@ -6,14 +6,20 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
+import { backfillDoneRecurrenceSplits } from './db/done-recurrence-backfill.js';
 import { ensureWorkspaceRoot } from './workspace-root.js';
+import { APP_VERSION } from './version.js';
 import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
 import { VoteKind, VoteLoop, VoteModerator, VoteResponseEntity, VoteRankingSubmission, PomodoroSession } from '../src/lib/persistence-types.js';
+import { normalizeCardOwnerFields } from '../src/lib/board-cards.js';
+import { parseSingleClientAwarenessFrame } from '../src/lib/awareness-guard.js';
 import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, BoardSnapshot, CreateBoardSnapshotInput, AccessGrantEntity, AccessRoleEntity, CircleEntity, ReminderEntity, UserSettingsEntity } from '../src/lib/persistence-types.js';
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
 import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
+import { decideAccessProvisioning } from '../src/lib/access/provisioning.js';
+import { hasEffectiveOwnerConsideringDemo, withDemoOwnerGrant } from '../src/lib/access/demo-owner.js';
 import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
 import { ACCESS_LEVEL_RANK, DEFAULT_ROOT_SCOPE_ID } from '../src/lib/access/types.js';
 import type { AccessLevel } from '../src/lib/access/types.js';
@@ -56,13 +62,20 @@ import {
   isOidcConfigured,
   safeReturnTo,
 } from './auth/oidc.js';
-import { resolveMcpAuth } from './auth/mcp.js';
+import { resolveMcpAuth, type McpAuthResult } from './auth/mcp.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/lib/schema-version.js';
 import { computeQliAggregate } from '../src/lib/qol-scoring.js';
 import {
+  BOARD_SNAPSHOT_TYPES,
   BoardSnapshotNotFoundError,
+  MAX_SCOPES_PER_IMPORT,
+  MAX_SNAPSHOTS_PER_IMPORT,
+  MAX_SNAPSHOT_IMPORT_BODY_BYTES,
+  MAX_SNAPSHOT_INLINE_CONTENT_BYTES,
   MAX_SNAPSHOT_PAYLOAD_BYTES,
   MAX_SNAPSHOT_TITLE_LENGTH,
+  SnapshotImportSessionLimitError,
+  SnapshotImportSessionNotFoundError,
 } from '../src/lib/board-snapshots.js';
 import type { SprintStateEntity } from '../src/lib/sprint-types.js';
 import {
@@ -87,6 +100,8 @@ import {
   buildScopeSnapshot,
   buildSprintRetroStatus,
   buildWellbeingAggregate,
+  buildWellbeingStatus,
+  canEditWellbeingResponse,
   createEmptySprintState,
   isRetroRevealed,
   isTerminalTask,
@@ -101,7 +116,19 @@ import {
   type SprintRetroStatus,
 } from '../src/lib/sprint-types.js';
 import { captureSprintDrivingMetrics, who5CaptureFields } from '../src/lib/driving-metrics.js';
-import { toMetricTasks } from '../src/lib/metrics.js';
+import { toMetricTasks, toTimeMs } from '../src/lib/metrics.js';
+import {
+  doneRecurrenceSplit,
+  hasRecurrenceRule,
+  isDoneRecurrenceSplitCandidate,
+  isOwnedOccurrence,
+  isSeriesStopTransition,
+  isSplitExceptionFor,
+  occurrenceId,
+  resolveDoneRecurrenceAnchor,
+  resolveDoneRecurrenceCompletion,
+  type DoneRecurrenceSource,
+} from '../src/lib/recurrence/done-series.js';
 import { startSprintScheduler, toSprintTasks } from './sprint-scheduler.js';
 import { resolveCloseAnalytics, resolveSprintWho5 } from './sprint-analytics.js';
 import { withSprintStateLock } from './sprint-state-lock.js';
@@ -1162,7 +1189,7 @@ function isTrustedOrigin(origin: string | null | undefined, info: OriginRequestI
   return normalizedOrigin !== null && requestOrigin !== null && normalizedOrigin === requestOrigin;
 }
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: MAX_SNAPSHOT_IMPORT_BODY_BYTES }));
 
 app.use(async (req, res, next) => {
   if (!req.path.startsWith('/api') && !req.path.startsWith('/auth') && !req.path.startsWith('/mcp')) {
@@ -1221,24 +1248,35 @@ const MCP_PREFIX = '/mcp';
 app.use(async (req, res, next) => {
   if (!req.path.startsWith(MCP_PREFIX + '/')) return next();
 
-  if (authMode() === 'oidc' || process.env.P3FO_MCP_OIDC_AUDIENCE) {
+  if (authMode() === 'oidc') {
+    let mcp: McpAuthResult | null;
     try {
-      const mcp = await resolveMcpAuth(req);
-      if (!mcp) {
-        return res.status(401).json({ error: 'Unauthorized: invalid or missing OIDC service token' });
-      }
-      res.locals.auth = {
-        userId: mcp.userId,
-        session: null,
-        claims: mcp.claims,
-        csrfToken: null,
-        authMode: 'oidc',
-      };
-      req.url = req.url.replace(MCP_PREFIX, '');
-      return next();
-    } catch (error) {
-      return res.status(401).json({ error: 'Unauthorized: invalid service token' });
+      mcp = await resolveMcpAuth(req);
+    } catch {
+      return res.status(401).json({ error: 'Unauthorized: invalid OIDC bearer token' });
     }
+    if (!mcp) {
+      return res.status(401).json({ error: 'Unauthorized: invalid or missing OIDC bearer token' });
+    }
+    let userId: string | null;
+    try {
+      userId = await db.getUserIdByOidcSubject(mcp.issuer, mcp.subject);
+    } catch (error) {
+      console.error('MCP bearer-token subject lookup failed:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    if (!userId) {
+      return res.status(403).json({ error: 'Forbidden: OIDC token is not linked to a P3FO user' });
+    }
+    res.locals.auth = {
+      userId,
+      session: null,
+      claims: mcp.claims,
+      csrfToken: null,
+      authMode: 'oidc',
+    };
+    req.url = req.url.replace(MCP_PREFIX, '');
+    return next();
   }
 
   if (P3FO_API_KEY) {
@@ -1324,10 +1362,13 @@ async function linkOidcUser(claims: {
   name?: string;
   preferred_username?: string;
 }): Promise<{ user: Awaited<ReturnType<typeof db.getUserSettings>>; created: boolean }> {
-  const users = await db.listUsers();
-  const bySub = users.find((user) => user.oidcIssuer === claims.iss && user.oidcSub === claims.sub);
-  if (bySub) return { user: bySub, created: false };
+  const linkedUserId = await db.getUserIdByOidcSubject(claims.iss, claims.sub);
+  if (linkedUserId) {
+    const linkedUser = await db.getUserSettings(linkedUserId);
+    if (linkedUser) return { user: linkedUser, created: false };
+  }
 
+  const users = await db.listUsers();
   if (claims.email_verified && claims.email) {
     const matches = users.filter(
       (user) =>
@@ -1375,18 +1416,15 @@ async function ensureAccessRoles(): Promise<AccessRoleEntity[]> {
 }
 
 /**
- * Insert the default grant for a user who has none: Owner when the workspace
- * still has no owner, otherwise Member. Callers must have already decided that
- * a grant is appropriate (new user, or unauthenticated dev bootstrap); this
- * helper does not re-check revocation so it can be used at account creation.
+ * Insert a system-provisioned allow grant at the workspace root. Callers must
+ * already have decided the role (`decideAccessProvisioning`).
  */
-async function insertDefaultAccessGrant(
+async function insertSystemAccessGrant(
   userId: string,
   roles: AccessRoleEntity[],
   rootScopeId: string,
-  hasOwner: boolean,
+  roleId: string,
 ): Promise<AccessGrantEntity | null> {
-  const roleId = hasOwner ? MEMBER_ROLE_ID : OWNER_ROLE_ID;
   if (!roles.some((role) => role.id === roleId)) return null;
   const now = new Date().toISOString();
   const grant: AccessGrantEntity = {
@@ -1424,7 +1462,7 @@ async function reseedWorkspaceOwnerAfterReset(
   // A destructive reset also empties the accessRoles table; seed the system
   // roles before inserting the Owner grant so it references a real role.
   const roles = await ensureAccessRoles();
-  await insertDefaultAccessGrant(userId, roles, root.id, false);
+  await insertSystemAccessGrant(userId, roles, root.id, OWNER_ROLE_ID);
   // clearAllData drops every user row. Restore the operator's own profile so a
   // workspace wipe does not rename them, reset their workload/balances or drop
   // their OIDC linkage. The userId and Owner grant already survive above; this
@@ -1446,13 +1484,16 @@ async function reseedWorkspaceOwnerAfterReset(
 }
 
 /**
- * Provision the default grant for a user that was just created by the OIDC
- * callback. New users follow the plan's decision 15: a Member grant at the root
- * when an owner already exists. The bootstrap Owner is granted only when
- * `P3FO_ALLOW_FIRST_LOGIN_OWNER=true`, so an upgraded workspace cannot be
- * claimed by whichever account authenticates first. This is the only place an
- * OIDC account is auto-provisioned, so revoking every grant of an existing user
- * actually revokes access instead of being undone on the next request.
+ * Provision the grant for a user that was just created by the OIDC callback.
+ * With strict provisioning enabled (the default; opt out with
+ * `P3FO_STRICT_PROVISIONING=false`) a newcomer in a workspace that already
+ * has an owner receives no grant: an admin must explicitly assign them to an
+ * organization/circle, so until then they cannot see any circle content. When
+ * explicitly disabled, the legacy root Member grant is written. Owner
+ * is granted only by the documented first-login escape hatch
+ * (`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`). This is the only place
+ * an OIDC account is auto-provisioned, so revoking every grant of an existing
+ * user actually revokes access instead of being undone on the next request.
  */
 async function provisionNewUserAccess(userId: string): Promise<void> {
   const roles = await ensureAccessRoles();
@@ -1460,17 +1501,49 @@ async function provisionNewUserAccess(userId: string): Promise<void> {
   const rootScopeId = resolveRootScopeId(circles, DEFAULT_ROOT_SCOPE_ID);
   const userGrants = await db.listAccessGrants(userId);
   if (userGrants.length > 0) return;
-  const allGrants = await db.listAccessGrants();
-  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
-  // A new account in a workspace that still has no owner (an upgrade whose new
-  // grants table starts empty) must not become Owner just by authenticating
-  // first. Only the documented escape hatch may claim the bootstrap owner; in a
-  // workspace that already has an owner the new user gets Member below.
-  if (!hasOwner && authMode() === 'oidc' && !allowFirstLoginOwner()) {
-    warnMissingOwnerOnce();
-    return;
+  await applyAccessProvisioning(userId, roles, rootScopeId, userGrants, true);
+}
+
+/**
+ * Apply the access provisioning decision for an identity. New-account
+ * provisioning and the per-request access-state path both go through this
+ * helper so the owner check, policy, warning and grant mutation cannot drift.
+ */
+async function applyAccessProvisioning(
+  userId: string,
+  roles: AccessRoleEntity[],
+  rootScopeId: string,
+  userGrants: AccessGrantEntity[],
+  newAccount: boolean,
+): Promise<AccessGrantEntity[]> {
+  const hasAnyGrant = userGrants.length > 0;
+  // Only the zero-grant path needs to know whether any owner exists; a targeted
+  // query keeps the per-request path from loading the whole grants table.
+  const hasOwner = !hasAnyGrant ? await db.hasOwnerAccessGrant(rootScopeId) : false;
+  const action = decideAccessProvisioning({
+    authMode: authMode(),
+    hasOwner,
+    allowFirstLoginOwner: allowFirstLoginOwner(),
+    strictProvisioning: strictProvisioning(),
+    hasAnyGrant,
+    newAccount,
+  });
+
+  if (action === 'none' || action === 'none-missing-owner') {
+    // A new account in a workspace that still has no owner (an upgrade whose new
+    // grants table starts empty) must not become Owner just by authenticating
+    // first. Only the documented escape hatch may claim the bootstrap owner.
+    if (action === 'none-missing-owner') warnMissingOwnerOnce();
+    return userGrants;
   }
-  await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
+
+  const grant = await insertSystemAccessGrant(
+    userId,
+    roles,
+    rootScopeId,
+    action === 'grant-member' ? MEMBER_ROLE_ID : OWNER_ROLE_ID,
+  );
+  return grant ? [...userGrants, grant] : userGrants;
 }
 
 /** Log the missing-owner refusal once per process instead of per request. */
@@ -1498,13 +1571,52 @@ function allowFirstLoginOwner(): boolean {
 }
 
 /**
- * Demo/kiosk mode: in trusted (`P3FO_AUTH_MODE=none`) deployments, grant every
- * identity Owner at the workspace root so any visitor can manage the whole
- * board. This deliberately breaks the single-owner invariant and is never
- * honored in OIDC mode. Keep it off for any real or public workspace.
+ * Demo/kiosk mode: in trusted (`P3FO_AUTH_MODE=none`) deployments, treat every
+ * identity as Owner at the workspace root virtually so any visitor can manage
+ * the whole board without persisting a grant row per visitor. This deliberately
+ * breaks the single-owner invariant and is never honored in OIDC mode. Keep it
+ * off for any real or public workspace.
  */
 function demoOpenOwner(): boolean {
   return authMode() === 'none' && process.env.P3FO_DEMO_OPEN_OWNER === 'true';
+}
+
+/**
+ * Strict zero-grant provisioning is enabled by default so new workspaces and
+ * upgrades fail closed: a newcomer in a workspace that already has an owner
+ * receives no grant until an admin assigns one explicitly. Set
+ * `P3FO_STRICT_PROVISIONING=false` (or `0`) to restore the legacy root Member
+ * auto-grant, e.g. during a rolling deploy until every replica runs a version
+ * that honors the flag.
+ */
+function strictProvisioning(): boolean {
+  const raw = process.env.P3FO_STRICT_PROVISIONING;
+  if (raw === undefined) return true;
+  const value = raw.trim().toLowerCase();
+  if (value === '') return true;
+  return value !== 'false' && value !== '0';
+}
+
+let lastAuditedAutoProvisionedCount: number | null = null;
+
+/**
+ * Surface auto-provisioned root Member grants while strict provisioning is
+ * enabled. Logs once per observed count change so a periodic re-audit can catch
+ * grants written by older replicas during a rolling deploy/rollback without
+ * repeating the same warning every interval.
+ */
+async function auditAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<void> {
+  if (!strictProvisioning()) return;
+  const autoProvisioned = await db.countAutoProvisionedRootMemberGrants(rootScopeId);
+  const changed = autoProvisioned !== lastAuditedAutoProvisionedCount;
+  lastAuditedAutoProvisionedCount = autoProvisioned;
+  if (autoProvisioned > 0 && changed) {
+    console.warn(
+      `[access] Strict provisioning is enabled but ${autoProvisioned} auto-provisioned root Member grant(s) remain. ` +
+        'They may predate the rollout or have been written by older replicas during a rolling deploy/rollback; ' +
+        'review them in Access/User management and replace them with explicit scoped grants.',
+    );
+  }
 }
 
 async function ensureUserAccessGrant(
@@ -1512,51 +1624,15 @@ async function ensureUserAccessGrant(
   roles: AccessRoleEntity[],
   rootScopeId: string,
 ): Promise<AccessGrantEntity[]> {
-  // Evaluation only ever needs the current user's grants, so never load the
-  // whole table on the hot path. A full read is required only to decide whether
-  // this workspace already has an owner when bootstrapping a brand-new user.
+  // Evaluation only ever needs the current user's grants; the owner-existence
+  // check when bootstrapping a zero-grant identity is a targeted query so
+  // unassigned users do not load the whole grants table on the hot path.
   const userGrants = await db.listAccessGrants(userId);
-  if (demoOpenOwner()) {
-    // Every visitor is an Owner in a demo workspace. Upgrade an existing root
-    // Member grant instead of stacking another grant, so repeated requests do
-    // not accumulate grants and access management shows one role per identity.
-    const rootGrant = userGrants.find(
-      (grant) =>
-        grant.effect === 'allow' &&
-        normalizeScopeSentinel(grant.scopeCircleId, rootScopeId) === rootScopeId,
-    );
-    if (rootGrant?.roleId === OWNER_ROLE_ID) return userGrants;
-    if (rootGrant) {
-      const upgraded: AccessGrantEntity = {
-        ...rootGrant,
-        roleId: OWNER_ROLE_ID,
-        includeDescendants: true,
-        updatedAt: new Date().toISOString(),
-      };
-      await db.upsertAccessGrant(upgraded);
-      return userGrants.map((grant) => (grant.id === upgraded.id ? upgraded : grant));
-    }
-    const ownerGrant = await insertDefaultAccessGrant(userId, roles, rootScopeId, false);
-    return ownerGrant ? [...userGrants, ownerGrant] : userGrants;
-  }
-  if (userGrants.length > 0) return userGrants;
-
-  const allGrants = await db.listAccessGrants();
-  const hasOwner = hasOwnerGrant(allGrants, rootScopeId);
-  // In OIDC mode a real account with zero grants has been revoked (or was never
-  // provisioned). Do not silently hand it Member access: that would undo an
-  // admin's revocation on the very next request.
-  if (authMode() === 'oidc' && hasOwner) return userGrants;
-  // Bootstrap the first owner only through the documented escape hatch. Without
-  // it, an upgraded workspace whose new grants table starts empty would promote
-  // the first authenticated user to Owner — a silent privilege escalation.
-  if (authMode() === 'oidc' && !hasOwner && !allowFirstLoginOwner()) {
-    warnMissingOwnerOnce();
-    return userGrants;
-  }
-
-  const grant = await insertDefaultAccessGrant(userId, roles, rootScopeId, hasOwner);
-  return grant ? [...userGrants, grant] : userGrants;
+  // Every persisted grant decision (bootstrap Owner, strict zero-grant) lives in
+  // `decideAccessProvisioning` so the rule has one source of truth. Demo
+  // open-owner is virtual and never writes a grant row.
+  if (demoOpenOwner()) return withDemoOwnerGrant(userId, rootScopeId, userGrants);
+  return applyAccessProvisioning(userId, roles, rootScopeId, userGrants, false);
 }
 
 async function loadAccessState(userId: string) {
@@ -1749,9 +1825,8 @@ function allowedScopeIds(
 ): string[] | null {
   if (requestedScope) {
     // Normalize the legacy 'root' sentinel before building the list: a client
-    // that still requests `?scope=root` must read the real root's rows (the
-    // admin migration rewrites legacy rows to that id), not a stranded 'root'
-    // row that no longer exists.
+    // that still requests `?scope=root` must read the real root's rows, not a
+    // stranded 'root' row that no longer exists.
     const scopeId = normalizeScopeSentinel(requestedScope, state.rootScopeId);
     if (!state.evaluator.can(resource, level, scopeId)) return null;
     const ids = [scopeId];
@@ -1760,9 +1835,9 @@ function allowedScopeIds(
   }
   const ids = [...state.evaluator.allowedScopes(resource, level, scopeBearingIds(state))];
   // `root` is the legacy scope sentinel used before the real root circle id
-  // existed. A root reader owns that data, so keep it visible until the boot
-  // migration rewrites it, instead of silently hiding rows restored from a
-  // pre-upgrade backup or written by an old replica during a rollout.
+  // existed. A root reader owns that data, so keep it visible instead of
+  // silently hiding rows restored from a pre-upgrade backup or written by an
+  // old replica during a rollout.
   if (ids.includes(state.rootScopeId) && !ids.includes('root')) ids.push('root');
   return ids;
 }
@@ -2160,6 +2235,11 @@ app.get('/api/health', async (req: Request, res: Response) => {
     res.json({
       ok: true,
       mode: DB_CLIENT,
+      version: APP_VERSION,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      // Advertises that board snapshot imports honor per-snapshot scopes and
+      // `replaceScopes`; older servers lacked this and collapsed imports to root.
+      scopedBoardSnapshotImport: true,
       timestamp: new Date().toISOString()
     });
   } catch (error) {
@@ -2265,8 +2345,25 @@ app.post('/api/access/roles', async (req: Request, res: Response) => {
     // lock so a concurrent role/grant change cannot race the invariant.
     const saved = await db.withAccessGrantLock(async () => {
       const allGrants = await db.listAccessGrants();
-      const hadOwner = hasEffectiveOwner(allGrants, state.rootScopeId, state.roles);
-      if (hadOwner && !hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return null;
+      const hadOwner = hasEffectiveOwnerConsideringDemo(
+        allGrants,
+        state.rootScopeId,
+        state.roles,
+        state.userId,
+        demoOpenOwner(),
+      );
+      if (
+        hadOwner &&
+        !hasEffectiveOwnerConsideringDemo(
+          allGrants,
+          state.rootScopeId,
+          prospectiveRoles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return null;
+      }
       return db.upsertAccessRole(role);
     });
     if (!saved) {
@@ -2331,7 +2428,17 @@ app.post('/api/access/roles/import', async (req: Request, res: Response) => {
     // against the retained grants under the same lock the grant import uses.
     const applied = await db.withAccessGrantLock(async () => {
       const allGrants = await db.listAccessGrants();
-      if (!hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return false;
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          allGrants,
+          state.rootScopeId,
+          prospectiveRoles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return false;
+      }
       await db.importAccessRoles(roles);
       return true;
     });
@@ -2361,14 +2468,16 @@ app.get('/api/access/grants', async (req: Request, res: Response) => {
     }
     const state = await loadAccessStateCached(userId);
     const canManage = state.evaluator.can('access', 'read', state.rootScopeId);
-    // Owners/admins manage access across the workspace; everyone else only ever
-    // sees their own grants.
-    const grants = canManage ? await db.listAccessGrants() : state.grants;
     if (requestedUserId) {
-      return res.json(grants.filter((grant) => grant.userId === requestedUserId));
+      // The caller's own grants include the virtual demo Owner grant so the
+      // browser evaluator and its last-owner guards match server authorization.
+      return res.json(state.grants);
     }
+    // Owners/admins manage access across the workspace; everyone else only ever
+    // sees their own grants. The management table stays persisted-only: the
+    // virtual demo Owner grant is not a row an admin can edit or delete.
     res.json(
-      canManage ? grants : grants.filter((grant) => grant.userId === userId),
+      canManage ? await db.listAccessGrants() : state.grants.filter((grant) => grant.userId === userId),
     );
   } catch (error) {
     console.error('Error listing access grants:', error);
@@ -2432,7 +2541,17 @@ app.post('/api/access/grants', async (req: Request, res: Response) => {
       // Use the deny-aware check: a deny grant (or an allow grant of a role that
       // forbids `access`) that neutralizes the owner still leaves the owner
       // allow row in place, so `hasOwnerGrant` alone is bypassable.
-      if (!hasEffectiveOwner(nextGrants, state.rootScopeId, state.roles)) return null;
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          nextGrants,
+          state.rootScopeId,
+          state.roles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return null;
+      }
       return db.upsertAccessGrant(grant);
     });
     if (!saved) {
@@ -2457,7 +2576,17 @@ app.delete('/api/access/grants/:id', async (req: Request, res: Response) => {
       const grant = allGrants.find((entry) => entry.id === req.params.id);
       if (!grant) return 'not-found';
       const remaining = allGrants.filter((entry) => entry.id !== grant.id);
-      if (!hasEffectiveOwner(remaining, state.rootScopeId, state.roles)) return 'last-owner';
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          remaining,
+          state.rootScopeId,
+          state.roles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return 'last-owner';
+      }
       await db.deleteAccessGrant(grant.id);
       return 'deleted';
     });
@@ -2478,7 +2607,15 @@ app.post('/api/access/grants/import', async (req: Request, res: Response) => {
     const state = await requireAccess(req, res, 'access', 'manage');
     if (!state) return;
     const grants = Array.isArray(req.body) ? req.body as AccessGrantEntity[] : [];
-    if (!hasEffectiveOwner(grants, state.rootScopeId, state.roles)) {
+    if (
+      !hasEffectiveOwnerConsideringDemo(
+        grants,
+        state.rootScopeId,
+        state.roles,
+        state.userId,
+        demoOpenOwner(),
+      )
+    ) {
       return res.status(400).json({ error: 'Import must retain an effective owner grant' });
     }
     // Same privilege-amplification guard as POST /api/access/grants: importing a
@@ -2562,6 +2699,18 @@ app.get('/api/tasks', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * A recurrence written onto a Done task must not turn the done card into a
+ * hidden, non-expanding series template: the task row becomes the series
+ * (not done) and an exception row on its anchor date keeps what was done, with
+ * its completion timestamp untouched. Mirrors the client's
+ * doneTaskRecurrenceConversion so REST/MCP writes and the planner agree.
+ */
+function toIsoTimestamp(value: unknown): string | null {
+  const ms = toTimeMs(value);
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
 app.post('/api/tasks', async (req: Request, res: Response) => {
   try {
     const state = await requireRequestState(req, res);
@@ -2587,6 +2736,52 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
       if (parent && normalizeScopeSentinel(parent.scopeCircleId, state.rootScopeId) !== scopeId) {
         return res.status(400).json({ error: 'Parent and child tasks must share a scope' });
       }
+    }
+    if (isDoneRecurrenceSplitCandidate(body)) {
+      const id = typeof body.id === 'string' && body.id ? body.id : crypto.randomUUID();
+      const completion = resolveDoneRecurrenceCompletion(
+        toIsoTimestamp(body.completedAt),
+        toIsoTimestamp(body.terminationDate),
+      );
+      const completedAt = completion.completedAt ?? new Date().toISOString();
+      const terminationDate = completion.terminationDate ?? completedAt;
+      const source = {
+        ...body,
+        id,
+        completedAt,
+        terminationDate,
+      } as unknown as DoneRecurrenceSource;
+      const anchorDate = resolveDoneRecurrenceAnchor(source);
+      const split = doneRecurrenceSplit(source, {
+        recurrence: body.recurrence,
+        anchorDate,
+        now: new Date().toISOString(),
+      });
+      // Write the Done occurrence first and clean it up if the series write
+      // fails, matching the PATCH and backfill paths so a failure cannot leave
+      // an active series template without its completion record (and a retry
+      // with the same client-supplied id does not collide with an orphan).
+      const exception = await db.createTask({
+        ...body,
+        ...split.exceptionPatch,
+        scopeCircleId: scopeId,
+      } as Partial<TaskEntity>);
+      let template: TaskEntity;
+      try {
+        template = await db.createTask({
+          ...body,
+          ...split.seriesPatch,
+          id,
+          scopeCircleId: scopeId,
+        } as Partial<TaskEntity>);
+      } catch (error) {
+        await db.deleteTask(exception.id).catch(() => undefined);
+        throw error;
+      }
+      broadcastTaskToYjs(template as unknown);
+      broadcastTaskToYjs(exception as unknown);
+      res.status(201).json(template);
+      return;
     }
     const task = await db.createTask({ ...body, scopeCircleId: scopeId } as Partial<TaskEntity>);
     broadcastTaskToYjs(task as unknown);
@@ -2643,7 +2838,212 @@ async function handleTaskUpdate(req: Request, res: Response) {
     if (scopeConflict) {
       return res.status(400).json({ error: scopeConflict });
     }
-    const task = await db.updateTask(req.params.id, { ...body, scopeCircleId: resolved.nextScope } as Partial<TaskEntity>);
+    const effectiveStatus =
+      (typeof body.triageStatus === 'string' && body.triageStatus) || current.triageStatus;
+
+    // Convert only when a rule is newly written onto a Done row (or a legacy
+    // Done row is already being repaired): an existing active series template
+    // that is marked Done stops the series instead (see below).
+    if (
+      !hasRecurrenceRule(current.recurrence) &&
+      isDoneRecurrenceSplitCandidate({
+        recurrence: body.recurrence,
+        triageStatus: effectiveStatus,
+        seriesId: current.seriesId ?? body.seriesId,
+        deletedAt: current.deletedAt,
+      })
+    ) {
+      const rawCompletedAt = body.completedAt !== undefined
+        ? toIsoTimestamp(body.completedAt)
+        : current.triageStatus === 'Done'
+          ? toIsoTimestamp(current.completedAt)
+          : null;
+      const rawTerminationDate = body.terminationDate !== undefined
+        ? toIsoTimestamp(body.terminationDate)
+        : current.triageStatus === 'Done'
+          ? toIsoTimestamp(current.terminationDate)
+          : null;
+      const completion = resolveDoneRecurrenceCompletion(rawCompletedAt, rawTerminationDate);
+      const fallbackNow = current.triageStatus === 'Done' ? null : new Date().toISOString();
+      const completedAt = completion.completedAt ?? fallbackNow;
+      const terminationDate = completion.terminationDate ?? completedAt;
+      const effectivePlannedDate = (body.plannedDate !== undefined
+        ? body.plannedDate
+        : current.plannedDate) as string | null | undefined;
+      const anchorDate = resolveDoneRecurrenceAnchor({
+        plannedDate: effectivePlannedDate,
+        completedAt,
+        terminationDate,
+      });
+      const exceptionId = occurrenceId(current.id, anchorDate);
+      const existingException = await db.getTaskById(exceptionId);
+      const existingExceptionScope = existingException
+        ? existingException.scopeCircleId ?? 'root'
+        : null;
+      if (existingException) {
+        const belongsToSeries = isOwnedOccurrence(existingException, current.id, anchorDate);
+        const writable =
+          existingExceptionScope !== null &&
+          state.evaluator.can(
+            'tasks',
+            'write',
+            normalizeScopeSentinel(existingExceptionScope, state.rootScopeId),
+          );
+        if (!belongsToSeries || !writable) {
+          return res.status(404).json({ error: 'Task not found' });
+        }
+      }
+
+      const effectiveDueDate = (body.dueDate !== undefined
+        ? body.dueDate
+        : current.dueDate ??
+          (current.triageStatus !== 'Done' ? current.terminationDate : null) ??
+          null) as string | null | undefined;
+      // A dueDate write without dueTime clears the stored wall clock (matching
+      // applyTemporalMirror's syncDueTime rule); otherwise keep the stored time
+      // so a partial update that only changes status/rule does not clear it.
+      const effectiveDueTime = (body.dueTime !== undefined
+        ? body.dueTime
+        : body.dueDate !== undefined
+          ? null
+          : current.dueTime ?? null) as string | null | undefined;
+      const mergedSource = {
+        ...current,
+        ...(body as Partial<TaskEntity>),
+        id: current.id,
+        createdAt: current.createdAt,
+        plannedDate: effectivePlannedDate,
+        dueDate: effectiveDueDate,
+        dueTime: effectiveDueTime,
+        completedAt,
+        terminationDate,
+        scopeCircleId: resolved.nextScope,
+      } as TaskEntity & DoneRecurrenceSource;
+      const now = new Date().toISOString();
+      const split = doneRecurrenceSplit(mergedSource, {
+        recurrence: body.recurrence,
+        anchorDate,
+        now,
+      });
+
+      // Persist the requested rule on the Done row before splitting it: the
+      // intermediate row is exactly the legacy Done+recurrence shape the
+      // reconciliation sweep repairs, so a crash between the occurrence and
+      // series writes cannot leave an orphan occurrence the sweep cannot see.
+      const pending = await db.updateTask(req.params.id, {
+        ...mergedSource,
+        updatedAt: now,
+      } as unknown as Partial<TaskEntity>);
+      if (!pending) {
+        return res.status(404).json({ error: 'Task not found' });
+      }
+
+      const exceptionEntity = {
+        ...mergedSource,
+        ...split.exceptionPatch,
+        scopeCircleId: resolved.nextScope,
+        updatedAt: now,
+      } as unknown as TaskEntity;
+      try {
+        // Upsert so a concurrent sweep that already finished this same
+        // deterministic split cannot fail the write on a duplicate id.
+        await db.importTasks([exceptionEntity]);
+      } catch (error) {
+        await db
+          .updateTask(req.params.id, { ...current } as Partial<TaskEntity>)
+          .catch(() => undefined);
+        throw error;
+      }
+
+      let task: TaskEntity | null;
+      try {
+        task = await db.updateTask(req.params.id, {
+          ...mergedSource,
+          ...split.seriesPatch,
+          scopeCircleId: resolved.nextScope,
+          updatedAt: now,
+        } as unknown as Partial<TaskEntity>);
+      } catch (error) {
+        if (!existingException) {
+          await db.deleteTask(exceptionId).catch(() => undefined);
+        }
+        // Best-effort restore; if this also fails the legacy Done+recurrence
+        // row remains repairable by the reconciliation sweep.
+        await db
+          .updateTask(req.params.id, { ...current } as Partial<TaskEntity>)
+          .catch(() => undefined);
+        throw error;
+      }
+      if (!task) {
+        if (!existingException) {
+          await db.deleteTask(exceptionId).catch(() => undefined);
+        }
+        return res.status(404).json({ error: 'Task not found' });
+      }
+
+      if (existingException && existingExceptionScope !== resolved.nextScope) {
+        broadcastTaskDeletionToYjs(exceptionId, existingExceptionScope);
+      }
+      if (resolved.nextScope !== currentScope) {
+        broadcastTaskDeletionToYjs(task.id, currentScope);
+      }
+      broadcastTaskToYjs(exceptionEntity as unknown);
+      broadcastTaskToYjs(task as unknown);
+      res.json(task);
+      return;
+    }
+
+    // Replaying the same Done+rule request after the conversion above must not
+    // be mistaken for stopping the series it just created: the request carries
+    // a rule and the series owns its split-shaped Done occurrence on the anchor
+    // date, which identifies an idempotent retry.
+    if (
+      hasRecurrenceRule(current.recurrence) &&
+      isDoneRecurrenceSplitCandidate({
+        recurrence: body.recurrence,
+        triageStatus: effectiveStatus,
+        seriesId: current.seriesId ?? body.seriesId,
+        deletedAt: current.deletedAt,
+      })
+    ) {
+      const retryAnchorDate = resolveDoneRecurrenceAnchor({
+        plannedDate: body.plannedDate !== undefined ? body.plannedDate : current.plannedDate,
+        completedAt: body.completedAt,
+        terminationDate: body.terminationDate,
+      });
+      const retriedException = await db.getTaskById(occurrenceId(current.id, retryAnchorDate));
+      if (retriedException && isSplitExceptionFor(current, retriedException, retryAnchorDate)) {
+        // A partial replay carries no completion fields; a full-entity request
+        // must still match the occurrence's completion timestamps so a full-task
+        // stop of a converted series (completion cleared) is not a no-op.
+        const bodyHasCompletion =
+          body.completedAt !== undefined || body.terminationDate !== undefined;
+        const retryCompletion = resolveDoneRecurrenceCompletion(
+          toIsoTimestamp(body.completedAt),
+          toIsoTimestamp(body.terminationDate),
+        );
+        const matchesCompletion =
+          !bodyHasCompletion ||
+          (toTimeMs(retryCompletion.completedAt) === toTimeMs(retriedException.completedAt) &&
+            toTimeMs(retryCompletion.terminationDate) ===
+              toTimeMs(retriedException.terminationDate));
+        if (matchesCompletion) {
+          res.json(current);
+          return;
+        }
+      }
+    }
+
+    // Marking a series template Done/Dropped/Archived stops it. Clear the rule
+    // so the stopped row stays a plain terminal task instead of keeping the
+    // exact shape of a pre-split legacy Done+recurrence row, which the
+    // reconciliation sweep would otherwise reopen.
+    const stoppedSeries = isSeriesStopTransition(current, effectiveStatus);
+    const task = await db.updateTask(req.params.id, {
+      ...body,
+      ...(stoppedSeries ? { recurrence: null } : {}),
+      scopeCircleId: resolved.nextScope,
+    } as Partial<TaskEntity>);
 
     if (!task) {
       return res.status(404).json({ error: 'Task not found' });
@@ -2785,10 +3185,8 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
     }
     // Imports from pre-scope backups omit `scopeCircleId` (or carry the legacy
     // 'root' sentinel). Resolve it to the workspace root here so a restore is
-    // directly usable instead of depending on the legacy-scope migration.
-    // Role-linked tasks follow the migration's rule and land in the role's
-    // enclosing circle.
-    const tasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
+    // directly usable. Role-linked tasks land in the role's enclosing circle.
+    const mappedTasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
       const requested = typeof task.scopeCircleId === 'string' ? task.scopeCircleId : null;
       const legacyScope = requested == null || requested === DEFAULT_ROOT_SCOPE_ID;
       const roleScope =
@@ -2799,6 +3197,70 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
         ...task,
         scopeCircleId: roleScope ?? normalizeScopeSentinel(requested, state.rootScopeId),
       } as TaskEntity;
+    });
+
+    // A Done row that already has occurrence rows is a stopped series
+    // template, not a pre-split legacy write. A backup carries its exceptions
+    // in the same payload; a bulk upsert sees them in the database.
+    const splitCandidateIds = mappedTasks
+      .filter(
+        (mapped) =>
+          isDoneRecurrenceSplitCandidate(mapped) &&
+          typeof mapped.id === 'string' &&
+          mapped.id.length > 0,
+      )
+      .map((mapped) => mapped.id as string);
+    const payloadSeriesIds = new Set(
+      mappedTasks
+        .map((mapped) => mapped.seriesId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const dbSeriesIds = new Set(
+      splitCandidateIds.length > 0
+        ? (await db.getSeriesOccurrences(splitCandidateIds)).map((row) => row.seriesId)
+        : [],
+    );
+
+    const tasks = mappedTasks.flatMap((mapped) => {
+      if (!isDoneRecurrenceSplitCandidate(mapped)) {
+        return [mapped];
+      }
+      const id = typeof mapped.id === 'string' && mapped.id ? mapped.id : crypto.randomUUID();
+      if (payloadSeriesIds.has(id) || dbSeriesIds.has(id)) {
+        return [mapped];
+      }
+      // A restored backup from before this split may still carry a Done row
+      // with a recurrence; normalize it into series + exception like the live
+      // POST/PATCH write paths so it does not stay hidden and non-expanding.
+      const completion = resolveDoneRecurrenceCompletion(
+        toIsoTimestamp(mapped.completedAt),
+        toIsoTimestamp(mapped.terminationDate),
+      );
+      const source = {
+        ...mapped,
+        id,
+        completedAt: completion.completedAt,
+        terminationDate: completion.terminationDate,
+      } as unknown as TaskEntity & DoneRecurrenceSource;
+      const anchorDate = resolveDoneRecurrenceAnchor(source);
+      const now = new Date().toISOString();
+      const split = doneRecurrenceSplit(source, {
+        recurrence: mapped.recurrence,
+        anchorDate,
+        now,
+      });
+      const series = {
+        ...source,
+        ...split.seriesPatch,
+        id,
+        scopeCircleId: source.scopeCircleId,
+      } as unknown as TaskEntity;
+      const exception = {
+        ...source,
+        ...split.exceptionPatch,
+        scopeCircleId: source.scopeCircleId,
+      } as unknown as TaskEntity;
+      return [series, exception];
     });
     await db.importTasks(tasks);
     res.json({ success: true });
@@ -3062,7 +3524,17 @@ app.delete('/api/users/:userId', async (req: Request, res: Response) => {
       );
       if (ownsRoot) {
         const remaining = allGrants.filter((grant) => grant.userId !== userId);
-        if (!hasEffectiveOwner(remaining, access.rootScopeId, access.roles)) return 'last-owner';
+        if (
+          !hasEffectiveOwnerConsideringDemo(
+            remaining,
+            access.rootScopeId,
+            access.roles,
+            access.userId,
+            demoOpenOwner(),
+          )
+        ) {
+          return 'last-owner';
+        }
       }
       await db.deleteUser(userId);
       return 'deleted';
@@ -3298,6 +3770,38 @@ app.delete('/api/filters', async (req: Request, res: Response) => {
   }
 });
 
+const normalizeBoardBodyCards = (body: Record<string, unknown>): void => {
+  if (!Array.isArray(body.cards)) return;
+  body.cards = body.cards.map(card =>
+    card && typeof card === 'object'
+      ? normalizeCardOwnerFields(
+          card as {
+            authorId?: string | null;
+            isAnonymous?: boolean;
+            ownerId?: string | null;
+          },
+        )
+      : card,
+  );
+};
+
+/**
+ * Apply the board-write normalisations shared by both board PUT routes: keep a
+ * previously saved custom column order when an older client omits it (reading
+ * only the stored order, not the whole board), and repair owner fields written
+ * by pre-deploy clients during a rolling deploy.
+ */
+const preserveBoardWriteFields = async (
+  body: Record<string, unknown>,
+  readColumnOrder: () => Promise<string[] | undefined>,
+): Promise<void> => {
+  if (body.columnOrder === undefined) {
+    const columnOrder = await readColumnOrder();
+    if (Array.isArray(columnOrder)) body.columnOrder = columnOrder;
+  }
+  normalizeBoardBodyCards(body);
+};
+
 // Fertilization Board routes
 app.get('/api/fertilization-board', async (req: Request, res: Response) => {
   try {
@@ -3321,6 +3825,7 @@ app.put('/api/fertilization-board', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedWrite(access, 'boards.fertilization', 'write', req, res, 'Invalid scope for board state');
     if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    await preserveBoardWriteFields(body, () => db.getFertilizationBoardColumnOrder(scopeId));
     await db.updateFertilizationBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
@@ -3353,6 +3858,7 @@ app.put('/api/dream-board', async (req: Request, res: Response) => {
     const scopeId = authorizeScopedWrite(access, 'boards.dream', 'write', req, res, 'Invalid scope for board state');
     if (!scopeId) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    await preserveBoardWriteFields(body, () => db.getDreamBoardColumnOrder(scopeId));
     await db.updateDreamBoardState(body as never, scopeId);
     res.json({ success: true });
   } catch (error: unknown) {
@@ -3395,7 +3901,7 @@ app.put('/api/salary-board', async (req: Request, res: Response) => {
 });
 
 // Board snapshot history (Dream + Fertilization boards)
-const boardSnapshotTypeSchema = z.enum(['dream', 'fertilization']);
+const boardSnapshotTypeSchema = z.enum(BOARD_SNAPSHOT_TYPES);
 const boardSnapshotTriggerSchema = z.enum(['manual', 'before-restart', 'before-restore']);
 const boardSnapshotContentSchema = z
   .object({
@@ -3419,6 +3925,10 @@ const createBoardSnapshotSchema = z.object({
 const importBoardSnapshotSchema = z.object({
   id: z.string().min(1),
   boardType: boardSnapshotTypeSchema,
+  // Multi-scope backups carry the owning scope per snapshot. Without this field
+  // Zod strips it and every snapshot resolves to the root scope, wiping child
+  // scope history via `replaceScopes` and dumping their snapshots into root.
+  scopeCircleId: z.string().min(1).nullable().optional(),
   title: boardSnapshotTitleSchema,
   createdAt: z.string().min(1),
   createdBy: z.string().nullable().optional(),
@@ -3433,7 +3943,8 @@ const importBoardSnapshotSchema = z.object({
 
 const importBoardSnapshotsSchema = z.object({
   boardType: boardSnapshotTypeSchema,
-  snapshots: z.array(importBoardSnapshotSchema).max(1000),
+  snapshots: z.array(importBoardSnapshotSchema).max(MAX_SNAPSHOTS_PER_IMPORT),
+  replaceScopes: z.array(z.string().min(1)).max(MAX_SCOPES_PER_IMPORT).optional(),
 });
 
 app.get('/api/board-snapshots', async (req: Request, res: Response) => {
@@ -3446,6 +3957,20 @@ app.get('/api/board-snapshots', async (req: Request, res: Response) => {
     if (!access) return;
     const scopeId = authorizeScopedRead(access, 'boards.snapshots', req, res);
     if (!scopeId) return;
+    const includeContent = req.query.includeContent === 'true' || req.query.includeContent === '1';
+    if (includeContent) {
+      // Bound the response: serializing a scope's whole history (up to
+      // MAX_SNAPSHOTS_PER_BOARD * MAX_SNAPSHOT_PAYLOAD_BYTES) in one res.json
+      // would block the event loop and spike memory. Above the cap return
+      // summaries so the client fetches content one snapshot at a time.
+      const summaries = await db.listBoardSnapshots(parsed.data, scopeId);
+      const totalBytes = summaries.reduce((sum, snapshot) => sum + snapshot.sizeBytes, 0);
+      if (totalBytes > MAX_SNAPSHOT_INLINE_CONTENT_BYTES) {
+        return res.json({ data: summaries, contentIncluded: false });
+      }
+      const data = await db.listBoardSnapshotsWithContent(parsed.data, scopeId);
+      return res.json({ data, contentIncluded: true });
+    }
     const data = await db.listBoardSnapshots(parsed.data, scopeId);
     res.json({ data });
   } catch (error: unknown) {
@@ -3455,48 +3980,203 @@ app.get('/api/board-snapshots', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/board-snapshots/import', async (req: Request, res: Response) => {
+type SnapshotImportPayload = z.infer<typeof importBoardSnapshotsSchema>;
+
+async function authorizeSnapshotImportPayload(
+  req: Request,
+  res: Response,
+  parsed: SnapshotImportPayload,
+): Promise<{ access: AccessState; snapshots: BoardSnapshot[]; replaceScopes?: string[] } | null> {
+  const access = await requireRequestState(req, res);
+  if (!access) return null;
+  const snapshots = parsed.snapshots as unknown as BoardSnapshot[];
+  const requested = requestedScope(req);
+  // Import replaces every snapshot for a board type in each touched scope, so
+  // authorize every scope actually present, not just the first snapshot. An
+  // explicit `?scope` pins the whole import to that single scope. `replaceScopes`
+  // names scopes whose empty history must also be cleared (full backups).
+  // Normalize the legacy 'root' sentinel and reject role nodes so an import
+  // cannot recreate stranded 'root' rows.
+  const resolvedSnapshotScopes = snapshots.map((snapshot) =>
+    resolveWritableScope(
+      access,
+      requested ?? (snapshot.scopeCircleId ?? access.rootScopeId),
+    ),
+  );
+  const resolvedReplaceScopes = (parsed.replaceScopes ?? []).map((scopeId) =>
+    resolveWritableScope(access, requested ?? scopeId),
+  );
+  const invalidScope =
+    resolvedSnapshotScopes.some((scopeId) => !scopeId) ||
+    resolvedReplaceScopes.some((scopeId) => !scopeId);
+  if (invalidScope) {
+    res.status(400).json({ error: 'Invalid scope in snapshot import' });
+    return null;
+  }
+  const scopeIds = new Set<string>([
+    ...(resolvedSnapshotScopes as string[]),
+    ...(resolvedReplaceScopes as string[]),
+  ]);
+  if (scopeIds.size === 0) {
+    // Preserve the legacy authorization check for an empty payload with no
+    // explicit replacement scopes (nothing is deleted, but the route still
+    // required manage at the requested/root scope).
+    const fallbackScope = resolveWritableScope(access, requested ?? access.rootScopeId);
+    if (!fallbackScope) {
+      res.status(400).json({ error: 'Invalid scope in snapshot import' });
+      return null;
+    }
+    scopeIds.add(fallbackScope);
+  }
+  for (const scopeId of scopeIds) {
+    if (!access.evaluator.can('boards.snapshots', 'manage', scopeId)) {
+      res.status(403).json({ error: 'Forbidden', resource: 'boards.snapshots', level: 'manage', scopeId });
+      return null;
+    }
+  }
+  return {
+    access,
+    snapshots: snapshots.map((snapshot, index) => ({
+      ...snapshot,
+      scopeCircleId: resolvedSnapshotScopes[index] as string,
+    })),
+    replaceScopes: parsed.replaceScopes ? [...new Set(resolvedReplaceScopes as string[])] : undefined,
+  };
+}
+
+function respondSnapshotImportError(res: Response, error: unknown, context: string): void {
+  if (error instanceof SnapshotImportSessionNotFoundError) {
+    res.status(404).json({ error: error.message });
+    return;
+  }
+  if (error instanceof SnapshotImportSessionLimitError) {
+    res.status(413).json({ error: error.message });
+    return;
+  }
+  console.error(context, error);
+  const message = error instanceof Error ? error.message : String(error);
+  res.status(500).json({ error: 'Failed to import board snapshots', details: message });
+}
+
+// Shared parse + cross-field validation for both the direct import routes and
+// the staged batch route so their payload contract cannot drift.
+function parseSnapshotImportRequest(req: Request, res: Response): SnapshotImportPayload | null {
   const parsed = importBoardSnapshotsSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Invalid snapshot import payload' });
+    res.status(400).json({ error: 'Invalid snapshot import payload' });
+    return null;
   }
   if (parsed.data.snapshots.some(snapshot => snapshot.boardType !== parsed.data.boardType)) {
-    return res.status(400).json({ error: 'Snapshot boardType mismatch' });
+    res.status(400).json({ error: 'Snapshot boardType mismatch' });
+    return null;
+  }
+  return parsed.data;
+}
+
+const handleBoardSnapshotImport = async (req: Request, res: Response) => {
+  const payload = parseSnapshotImportRequest(req, res);
+  if (!payload) return;
+  try {
+    const authorized = await authorizeSnapshotImportPayload(req, res, payload);
+    if (!authorized) return;
+    await db.importBoardSnapshots(
+      payload.boardType,
+      authorized.snapshots,
+      authorized.replaceScopes,
+    );
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error importing board snapshots:');
+  }
+};
+
+app.post('/api/board-snapshots/import', (req, res) => handleBoardSnapshotImport(req, res));
+// Dedicated route for multi-scope/scoped restores. Clients use it whenever they
+// send scopes/replaceScopes so a request routed to a pre-rollback replica 404s
+// instead of stripping those fields and collapsing every scope into root.
+app.post('/api/board-snapshots/import-scoped', (req, res) => handleBoardSnapshotImport(req, res));
+
+const isValidSnapshotImportSessionId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(value);
+
+// Atomic staged restore for multi-request backups: stage every batch without
+// touching live history, then replace all touched scopes/board types in one DB
+// transaction at commit. Older replicas 404 on these routes before any write
+// (fail closed) rather than partially applying a later batch.
+app.post('/api/board-snapshots/import-session', async (req: Request, res: Response) => {
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    const sessionId = crypto.randomUUID();
+    await db.createBoardSnapshotImportSession(sessionId, access.userId, Date.now());
+    res.json({ sessionId });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error creating board snapshot import session:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/batch', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
+  }
+  const payload = parseSnapshotImportRequest(req, res);
+  if (!payload) return;
+  try {
+    const authorized = await authorizeSnapshotImportPayload(req, res, payload);
+    if (!authorized) return;
+    await db.stageBoardSnapshotImportBatch(
+      sessionId,
+      authorized.access.userId,
+      payload.boardType,
+      authorized.snapshots,
+      authorized.replaceScopes,
+      Date.now(),
+    );
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error staging board snapshot import batch:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/commit', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
   }
   try {
     const access = await requireRequestState(req, res);
     if (!access) return;
-    const snapshots = parsed.data.snapshots as unknown as BoardSnapshot[];
-    const requested = requestedScope(req);
-    // Import replaces every snapshot for a board type in each touched scope, so
-    // authorize every scope actually present, not just the first snapshot. An
-    // explicit `?scope` pins the whole import to that single scope. Normalize the
-    // legacy 'root' sentinel and reject role nodes so an import cannot recreate
-    // stranded 'root' rows after the admin migration.
-    const resolvedScopes = (snapshots.length > 0 ? snapshots : [null]).map((snapshot) =>
-      resolveWritableScope(
-        access,
-        requested ?? (snapshot?.scopeCircleId ?? access.rootScopeId),
-      ),
-    );
-    if (resolvedScopes.some((scopeId) => !scopeId)) {
-      return res.status(400).json({ error: 'Invalid scope in snapshot import' });
+    const session = await db.getBoardSnapshotImportSession(sessionId, access.userId, Date.now());
+    if (!session) {
+      return res.status(404).json({ error: 'Board snapshot import session not found or expired.' });
     }
-    const scopeIds = new Set<string>(resolvedScopes as string[]);
-    for (const scopeId of scopeIds) {
+    // Re-authorize every scope staged in the session: permissions may have
+    // changed between staging and commit.
+    for (const scopeId of session.scopes) {
       if (!access.evaluator.can('boards.snapshots', 'manage', scopeId)) {
         return res.status(403).json({ error: 'Forbidden', resource: 'boards.snapshots', level: 'manage', scopeId });
       }
     }
-    await db.importBoardSnapshots(
-      parsed.data.boardType,
-      snapshots.map((snapshot, index) => ({ ...snapshot, scopeCircleId: resolvedScopes[index] as string })),
-    );
+    await db.commitBoardSnapshotImportSession(sessionId, access.userId, Date.now());
     res.json({ success: true });
   } catch (error: unknown) {
-    console.error('Error importing board snapshots:', error);
-    const message = error instanceof Error ? error.message : String(error);
-    res.status(500).json({ error: 'Failed to import board snapshots', details: message });
+    respondSnapshotImportError(res, error, 'Error committing board snapshot import session:');
+  }
+});
+
+app.post('/api/board-snapshots/import-session/:sessionId/abort', async (req: Request, res: Response) => {
+  const sessionId = req.params.sessionId;
+  if (!isValidSnapshotImportSessionId(sessionId)) {
+    return res.status(400).json({ error: 'Invalid snapshot import session id' });
+  }
+  try {
+    const access = await requireRequestState(req, res);
+    if (!access) return;
+    await db.abortBoardSnapshotImportSession(sessionId, access.userId);
+    res.json({ success: true });
+  } catch (error: unknown) {
+    respondSnapshotImportError(res, error, 'Error aborting board snapshot import session:');
   }
 });
 
@@ -3721,7 +4401,7 @@ app.put('/api/sprint-state', async (req: Request, res: Response) => {
     }
     const incoming = parsed.data as unknown as SprintStateEntity;
 
-    await withSprintStateLock(async () => {
+    await withSprintStateLock(scopeId, async () => {
       const current = await db.getSprintState(scopeId);
       if (current && !force) {
         if (current.updatedAt && baseUpdatedAt !== current.updatedAt) {
@@ -3897,7 +4577,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
           return Boolean(entity.sprintTarget) !== update.sprintTarget;
         });
       if (repairUpdates.length > 0) {
-        await withSprintStateLock(async () => {
+        await withSprintStateLock(scopeId, async () => {
           await db.bulkUpdateSprintTargets(repairUpdates);
           for (const update of repairUpdates) {
             const entity = repairById.get(update.id);
@@ -3914,10 +4594,10 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
       return;
     }
     // Gather the close inputs and the heavyweight analytics reads *before*
-    // acquiring the process-wide sprint-state lock. The critical section must
-    // only cover the state read-modify-write; running `listUsers`,
+    // acquiring this scope's sprint-state lock. The critical section must only
+    // cover the state read-modify-write; running `listUsers`,
     // `getAllQolSurveyResponses` or the per-sprint WHO-5 read inside it
-    // serializes every other sprint-state writer behind those scans.
+    // serializes the scope's other sprint-state writers behind those scans.
     const entities = (await db.getTasks(undefined, undefined, undefined, undefined, undefined, { scopeIds: [scopeId] })).data;
     const tasks = toSprintTasks(entities);
     const metricTasks = toMetricTasks(entities);
@@ -3937,18 +4617,18 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
       // record it, so gating capture here would make the stored numbers depend
       // on who closed.
       const { users, qli } = await resolveCloseAnalytics(db);
-      const who5 = await resolveSprintWho5(db, sprint.id);
+      const who5 = await resolveSprintWho5(db, scopeId, sprint.id);
       analytics = { users, qli, who5 };
     } catch (metricsError: unknown) {
       console.error('Error gathering sprint close analytics:', metricsError);
     }
-    // Compute the entire closed sprint before acquiring the process-wide lock:
+    // Compute the entire closed sprint before acquiring this scope's lock:
     // `applyClose` builds the burndown and curation snapshot (a per-day walk over
     // every task) and `captureSprintDrivingMetrics` builds task/ancestor/timer
-    // maps. Both are CPU work that must not serialize every other sprint-state
-    // writer. This mirrors the scheduler's compute-outside / write-inside split:
-    // only the compare-and-update and the dependent task-flag writes run under
-    // the lock.
+    // maps. Both are CPU work that must not serialize the scope's other
+    // sprint-state writers. This mirrors the scheduler's compute-outside /
+    // write-inside split: only the compare-and-update and the dependent
+    // task-flag writes run under the lock.
     const closed = applyClose(
       sprint,
       tasks,
@@ -4002,7 +4682,7 @@ app.post('/api/sprint-state/close', async (req: Request, res: Response) => {
     // writer closed (or otherwise changed) between our read and here is not
     // re-closed from a stale snapshot. Only after the state write lands do we
     // touch the derived task flags, matching the scheduler's ordering.
-    const applied = await withSprintStateLock(async () => {
+    const applied = await withSprintStateLock(scopeId, async () => {
       const written = await db.compareAndUpdateSprintState(
         { ...next, scopeCircleId: scopeId },
         state.updatedAt ?? null,
@@ -4109,7 +4789,7 @@ app.post('/api/sprint-state/reopen', async (req: Request, res: Response) => {
     // `compareAndUpdateSprintState` writes the artifact mirror verbatim (unlike
     // the merged `updateSprintState`), so clearing drivingMetrics/snapshot in
     // the reopened sprint also clears its `serverArtifacts` mirror.
-    const applied = await withSprintStateLock(async () => {
+    const applied = await withSprintStateLock(scopeId, async () => {
       const written = await db.compareAndUpdateSprintState(
         { ...next, scopeCircleId: scopeId },
         state.updatedAt ?? null,
@@ -4146,6 +4826,11 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
   try {
     const access = await requireRequestState(req, res);
     if (!access) return;
+    // The response now includes the caller's own raw answers for the queried
+    // userId, so its body depends on who is authenticated even though the URL
+    // does not. A shared cache must never reuse one contributor's answers for
+    // another caller requesting the same URL.
+    res.setHeader('Cache-Control', 'private, no-store');
     const { sprintId } = req.params;
     const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
     if (!userId) {
@@ -4158,17 +4843,22 @@ app.get('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) =
     const scopeId = authorizeScopedRead(access, 'sprints', req, res);
     if (!scopeId) return;
     const state = await db.getSprintState(scopeId);
-    if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
+    const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+    if (!sprint) {
       res.status(404).json({ error: 'Sprint not found' });
       return;
     }
-    const answers = await db.getSprintWellbeing(sprintId);
-    const answered = answers.some((entry) => entry.userId === userId);
-    res.json({
-      answered,
-      // The aggregate is team-level; individual answers are never returned.
-      aggregate: buildWellbeingAggregate(answers.map((entry) => entry.answers)),
-    });
+    const answers = await db.getSprintWellbeing(scopeId, sprintId);
+    const own = answers.find((entry) => entry.userId === userId);
+    res.json(
+      buildWellbeingStatus({
+        status: sprint.status,
+        hasResponse: Boolean(own),
+        // Never expose answers to anyone but the contributing user themselves.
+        ownAnswers: userId === access.userId ? own?.answers : undefined,
+        allAnswers: answers.map((entry) => entry.answers),
+      }),
+    );
   } catch (error: unknown) {
     console.error('Error reading sprint well-being:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -4192,17 +4882,45 @@ app.post('/api/sprint-wellbeing/:sprintId', async (req: Request, res: Response) 
     }
     const scopeId = authorizeScopedRead(access, 'sprints', req, res, req.body as Record<string, unknown>);
     if (!scopeId) return;
-    const state = await db.getSprintState(scopeId);
-    if (!state?.sprints.some((sprint) => sprint.id === sprintId)) {
+    // Serialize with this scope's sprint close/reopen writes so the open-status
+    // check and the upsert observe one consistent sprint state, without blocking
+    // other scopes behind a process-wide lock. Only the status read and the
+    // write run inside the lock; the aggregate read below runs after it.
+    const outcome = await withSprintStateLock(scopeId, async () => {
+      const state = await db.getSprintState(scopeId);
+      const sprint = state?.sprints.find((candidate) => candidate.id === sprintId);
+      if (!sprint) return { kind: 'not_found' as const };
+      // Check only whether the caller already has a response (narrow probe
+      // rather than reading every contributor's answers) and delegate to the
+      // shared predicate, so the editability rule has one source of truth.
+      const hasExisting = await db.hasSprintWellbeing(scopeId, sprintId, access.userId);
+      if (!canEditWellbeingResponse(sprint.status, hasExisting)) {
+        return { kind: 'closed' as const };
+      }
+      await db.submitSprintWellbeing(scopeId, sprintId, access.userId, answers as number[]);
+      return { kind: 'ok' as const, status: sprint.status };
+    });
+    if (outcome.kind === 'not_found') {
       res.status(404).json({ error: 'Sprint not found' });
       return;
     }
-    await db.submitSprintWellbeing(sprintId, access.userId, answers as number[]);
-    const stored = await db.getSprintWellbeing(sprintId);
-    res.json({
-      answered: true,
-      aggregate: buildWellbeingAggregate(stored.map((entry) => entry.answers)),
-    });
+    if (outcome.kind === 'closed') {
+      res.status(409).json({
+        error: 'Sprint is closed; well-being responses can no longer be edited',
+      });
+      return;
+    }
+    // Build the aggregate from the persisted rows rather than re-deriving the
+    // upsert merge in memory, so this response cannot drift from storage.
+    const stored = await db.getSprintWellbeing(scopeId, sprintId);
+    res.json(
+      buildWellbeingStatus({
+        status: outcome.status,
+        hasResponse: true,
+        ownAnswers: answers as number[],
+        allAnswers: stored.map((entry) => entry.answers),
+      }),
+    );
   } catch (error: unknown) {
     console.error('Error submitting sprint well-being:', error);
     const message = error instanceof Error ? error.message : String(error);
@@ -4418,7 +5136,7 @@ app.post('/api/sprint-state/start', async (req: Request, res: Response) => {
       'Invalid scope for sprint start',
     );
     if (!scopeId) return;
-    await withSprintStateLock(async () => {
+    await withSprintStateLock(scopeId, async () => {
       const state: SprintStateEntity = (await db.getSprintState(scopeId)) ?? createEmptySprintState(scopeId);
       const { sprintId, taskIds } = req.body as { sprintId?: string; taskIds?: string[] };
       const sprint = state.sprints.find((candidate) => candidate.id === sprintId);
@@ -4670,31 +5388,6 @@ app.delete('/api/circles/:id', async (req: Request, res: Response) => {
     console.error('Error deleting circle:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to delete circle', details: message });
-  }
-});
-
-app.post('/api/migrate-legacy-scopes', async (req: Request, res: Response) => {
-  try {
-    // Heavyweight data migration: require a workspace-level manage permission.
-    // The server does NOT run this at boot, so this endpoint is the only way to
-    // rewrite pre-upgrade `'root'` rows and must be triggered explicitly.
-    const access = await requireAccess(req, res, 'access', 'manage');
-    if (!access) return;
-    await db.migrateLegacyScopes(access.rootScopeId);
-    const stranded = await db.findStrandedLegacyScopes(access.rootScopeId);
-    if (stranded.length > 0) {
-      // A scoped board/sprint write happened before the migration, so the
-      // legacy 'root' row can no longer be renamed without discarding data. Do
-      // not report a clean success: tell the operator exactly what to reconcile.
-      return res.status(409).json({
-        error: 'Legacy "root" rows are shadowed by a real-root row and need manual reconciliation',
-        conflicts: stranded,
-      });
-    }
-    res.status(204).end();
-  } catch (error) {
-    console.error('Error migrating legacy scopes:', error);
-    res.status(500).json({ error: 'Failed to migrate legacy scopes' });
   }
 });
 
@@ -8650,6 +9343,29 @@ let httpServer: ReturnType<typeof app.listen> | null = null;
 let wsServer: WebSocketServer | null = null;
 let shuttingDown = false;
 
+// Slow-consumer guard for collaboration WebSockets. A client whose outbound
+// queue grows beyond this threshold is terminated instead of letting y-websocket
+// buffer updates indefinitely in memory (the Node analogue of evicting a
+// backpressured client). Set to 0 to disable.
+const WS_SLOW_CLIENT_BUFFER_BYTES = Math.max(
+  0,
+  Number.parseInt(process.env.P3FO_WS_MAX_BUFFERED_BYTES || '8388608', 10) || 0,
+);
+const WS_BACKPRESSURE_CHECK_MS = 5000;
+const WS_OPEN = 1;
+// Awareness is peer-controlled; cap each awareness frame so a single client
+// cannot force the server and every viewer to retain an unbounded payload.
+// Matches the client-side 512 KiB logo bound plus JSON/awareness overhead.
+const MAX_AWARENESS_MESSAGE_BYTES = 1024 * 1024;
+// Bound the transport itself so an oversized frame is rejected by `ws` before
+// it is buffered in memory. Sync updates may carry a whole board, so this is
+// larger than the awareness cap; override with P3FO_WS_MAX_PAYLOAD_BYTES.
+const WS_MAX_PAYLOAD_BYTES = Math.max(
+  MAX_AWARENESS_MESSAGE_BYTES,
+  Number.parseInt(process.env.P3FO_WS_MAX_PAYLOAD_BYTES || '', 10) ||
+    16 * 1024 * 1024,
+);
+
 /**
  * Stop accepting new HTTP connections and drain in-flight requests, but never
  * wait longer than `SHUTDOWN_TIMEOUT_MS`. Idle keep-alive sockets are closed
@@ -8713,6 +9429,52 @@ function isAllowedUpgradeOrigin(request: IncomingMessage): boolean {
   });
 }
 
+const DONE_RECURRENCE_RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
+let doneRecurrenceReconcileInFlight = false;
+
+/**
+ * Repair legacy Done+recurrence rows (written by pre-split replicas or restored
+ * backups) into a series template plus a Done occurrence. Runs on boot and then
+ * on a periodic sweep, so a legacy row written by an old replica after this
+ * process finished its boot scan is still repaired without any manual step.
+ * Steady-state sweeps probe a partial index (normally empty), and the
+ * cross-replica lock is non-blocking so a busy replica never queues timers.
+ */
+async function reconcileDoneRecurrenceSplits(rootScopeId: string): Promise<void> {
+  if (doneRecurrenceReconcileInFlight) return;
+  doneRecurrenceReconcileInFlight = true;
+  try {
+    await db.tryWithMigrationLock(async () => {
+      const { converted, conflicts, failures } = await backfillDoneRecurrenceSplits(db, {
+        rootScopeId,
+      });
+      if (converted > 0) {
+        console.log(
+          `Split ${converted} Done recurring task(s) into series template + Done occurrence rows`,
+        );
+      }
+      if (conflicts.length > 0) {
+        console.warn(
+          `Done-recurrence split skipped ${conflicts.length} conflicting row(s) whose occurrence id is already owned by another series or scope; resolve them manually (clear doneRecurrenceReconciledAt to retry): ${conflicts
+            .map((conflict) => `${conflict.taskId} -> ${conflict.exceptionId}`)
+            .join(', ')}`,
+        );
+      }
+      if (failures.length > 0) {
+        console.error(
+          `Done-recurrence split failed for ${failures.length} row(s); they remain queued for the next sweep: ${failures
+            .map((failure) => `${failure.taskId}: ${failure.message}`)
+            .join(', ')}`,
+        );
+      }
+    });
+  } catch (error) {
+    console.error('Done-recurrence split reconciliation failed; it will retry:', error);
+  } finally {
+    doneRecurrenceReconcileInFlight = false;
+  }
+}
+
 // Initialize database and start server
 async function startServer() {
   try {
@@ -8721,7 +9483,7 @@ async function startServer() {
     assertAuthConfiguration();
     if (demoOpenOwner()) {
       console.warn(
-        '[access] P3FO_DEMO_OPEN_OWNER=true: every trusted identity is granted Owner. ' +
+        '[access] P3FO_DEMO_OPEN_OWNER=true: every trusted identity is treated as Owner. ' +
           'This is a demo/kiosk switch and must never be enabled on a public workspace.',
       );
     }
@@ -8733,14 +9495,6 @@ async function startServer() {
     // bootstrap critical section single-writer across replicas.
     const root = await ensureWorkspaceRoot(db);
     const rootScopeId = root.id;
-    // The legacy-scope backfill is intentionally NOT run at startup: it rewrote
-    // legacy rows across ten tables in one transaction and blocked server
-    // readiness on large or locked tables. Operators can still trigger it on
-    // demand through the manager-only POST /api/migrate-legacy-scopes endpoint.
-    // We deliberately do not migrate at boot, but serving an upgraded workspace
-    // with un-migrated rows silently hides root-scoped boards/sprint state, so
-    // the pending/stranded checks run after `listen` (below) and make the
-    // migration loud without gating readiness on a full scan of large tables.
     // A poker reveal deadline persists on the vote, but its timer and readiness
     // set do not, so re-arm any armed round before serving traffic.
     await recoverPokerReveals();
@@ -8803,52 +9557,52 @@ async function startServer() {
     // orchestrator's startup grace; running it in the background keeps readiness
     // independent of the index build. Unique board indexes (needed by ON CONFLICT)
     // are already built in initialize().
-    //
-    // The legacy-scope probe is chained after the index build: on an upgraded
-    // database it scans the same large tables, and running it before `listen`
-    // (or before the indexes exist) blocked readiness on a full scan. It is
-    // diagnostic only, so it must never fail startup.
     void (async () => {
+      let scopeIndexesReady = false;
       try {
         await db.ensureScopeIndexes?.();
+        scopeIndexesReady = true;
       } catch (error: unknown) {
         console.error('Failed to build large-table scope indexes in background:', error);
       }
-      try {
-        if (await db.hasPendingLegacyScopes(rootScopeId)) {
-          console.warn(
-            '[migration] Legacy "root"-scoped rows are still present. Run POST /api/migrate-legacy-scopes before using scoped boards/sprints; a write before migration can leave historical rows stranded under the legacy scope.',
-          );
-        }
-        const stranded = await db.findStrandedLegacyScopes(rootScopeId);
-        if (stranded.length > 0) {
-          console.warn(
-            `[migration] Legacy "root" rows for ${stranded.join(', ')} are shadowed by a real-root row and were preserved for rollback. Reconcile them manually; they are not served to clients.`,
-          );
-        }
-        // A pre-RBAC workspace could have several top-level circles (rendered
-        // under a virtual root). Bootstrap picks/creates one organization root
-        // and the default root grant covers only its subtree, so any other
-        // parentless circle and its data fall outside every root grant. Make
-        // that loud instead of silently hiding the data.
-        const allCircles = await db.getCircles();
-        const siblingRoots = allCircles.filter(
-          (circle) => !circle.parentId && circle.id !== rootScopeId && circle.nodeType !== 'role',
+
+      // Reconcile legacy Done+recurrence rows only once the index build has
+      // succeeded: the sweep and its occurrence lookup rely on the
+      // `idx_tasks_done_recurrence_legacy` / `idx_tasks_seriesId` indexes, so
+      // running after a failed build would full-scan the tasks table every
+      // tick. A failed build is logged above and retried on the next restart.
+      // Keep rechecking on a periodic sweep so a row written by a pre-split
+      // replica during a rolling deploy is repaired after the boot scan too.
+      if (!scopeIndexesReady) {
+        console.warn(
+          'Skipping Done-recurrence split reconciliation until the background index build succeeds; restart after fixing the index build to reconcile legacy rows.',
         );
-        if (siblingRoots.length > 0) {
-          console.warn(
-            `[migration] ${siblingRoots.length} top-level circle(s) sit outside the workspace root (${siblingRoots
-              .map((circle) => circle.id)
-              .join(', ')}). Root grants do not cover them; reparent them under ${rootScopeId} or seed explicit grants before relying on scoped access.`,
-          );
-        }
+      } else {
+        void reconcileDoneRecurrenceSplits(rootScopeId);
+        setInterval(() => {
+          void reconcileDoneRecurrenceSplits(rootScopeId);
+        }, DONE_RECURRENCE_RECONCILE_INTERVAL_MS);
+      }
+      try {
+        await auditAutoProvisionedRootMemberGrants(rootScopeId);
       } catch (error) {
-        console.error('Failed to check for pending legacy scopes:', error);
+        console.error('Failed to audit auto-provisioned root Member grants:', error);
+      }
+      if (strictProvisioning()) {
+        // Older replicas can still write root Member grants during a rolling
+        // deploy/rollback window after this replica's boot audit, so keep
+        // re-checking while the gate is enabled.
+        const auditTimer = setInterval(() => {
+          void auditAutoProvisionedRootMemberGrants(rootScopeId).catch((error: unknown) => {
+            console.error('Failed to audit auto-provisioned root Member grants:', error);
+          });
+        }, 5 * 60 * 1000);
+        auditTimer.unref?.();
       }
     })();
 
     // Attach WebSocket server
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
     wsServer = wss;
 
     server.on('upgrade', async (request, socket, head) => {
@@ -8964,39 +9718,52 @@ async function startServer() {
       };
       const canWrite = wsAuth.p3foCanWrite !== false;
       const allowAwareness = wsAuth.p3foAllowAwareness === true;
-      if (!canWrite) {
-        const originalEmit = ws.emit.bind(ws);
-        ws.emit = ((event: string | symbol, ...args: unknown[]) => {
-          if (event === 'message') {
-            const raw = args[0];
-            // `setupWSConnection` sets `ws.binaryType = 'arraybuffer'` after this
-            // override is installed, so binary frames arrive as an ArrayBuffer
-            // (not a Uint8Array). Normalize every binary payload before
-            // inspecting it, otherwise the `instanceof Uint8Array` check is
-            // always false and the read-only gate silently forwards updates.
-            let data: Uint8Array | null = null;
-            if (raw instanceof Uint8Array) {
-              data = raw;
-            } else if (raw instanceof ArrayBuffer) {
-              data = new Uint8Array(raw);
-            } else if (ArrayBuffer.isView(raw)) {
-              data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-            }
-            // Allow sync step 1 ([0,0], a read request that asks the server for
-            // the current document state). Block everything else that can
-            // mutate shared state: sync step 2 and sync updates ([0,1]/[0,2])
-            // carry Yjs updates, and awareness messages ([1,...]) write
-            // presence state. Presence rooms opt awareness back in
-            // (`p3foAllowAwareness`): the room carries no resource maps, so a
-            // scope reader may publish awareness without a content write.
-            if (data && data.length >= 2) {
-              if (data[0] === 0 && data[1] !== 0) return false;
-              if (data[0] === 1 && !allowAwareness) return false;
+      const originalEmit = ws.emit.bind(ws);
+      let boundAwarenessClientId: number | null = null;
+      ws.emit = ((event: string | symbol, ...args: unknown[]) => {
+        if (event === 'message') {
+          const raw = args[0];
+          // `setupWSConnection` sets `ws.binaryType = 'arraybuffer'` after this
+          // override is installed, so binary frames arrive as an ArrayBuffer
+          // (not a Uint8Array). Normalize every binary payload before
+          // inspecting it, otherwise the `instanceof Uint8Array` check is
+          // always false and the read-only gate silently forwards updates.
+          let data: Uint8Array | null = null;
+          if (raw instanceof Uint8Array) {
+            data = raw;
+          } else if (raw instanceof ArrayBuffer) {
+            data = new Uint8Array(raw);
+          } else if (ArrayBuffer.isView(raw)) {
+            data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+          }
+          // Awareness is peer-controlled: bound each frame, require it to
+          // carry exactly one client id, and bind that id to this connection
+          // so a peer cannot accumulate unbounded presence state through
+          // repeated or spoofed client ids.
+          if (data && data[0] === 1) {
+            if (data.length > MAX_AWARENESS_MESSAGE_BYTES) return false;
+            const update = parseSingleClientAwarenessFrame(data);
+            if (!update) return false;
+            if (boundAwarenessClientId === null) {
+              boundAwarenessClientId = update.clientId;
+            } else if (update.clientId !== boundAwarenessClientId) {
+              return false;
             }
           }
-          return originalEmit(event, ...args);
-        }) as typeof ws.emit;
-      }
+          // Allow sync step 1 ([0,0], a read request that asks the server for
+          // the current document state). Block everything else that can
+          // mutate shared state: sync step 2 and sync updates ([0,1]/[0,2])
+          // carry Yjs updates, and awareness messages ([1,...]) write
+          // presence state. Presence rooms opt awareness back in
+          // (`p3foAllowAwareness`): the room carries no resource maps, so a
+          // scope reader may publish awareness without a content write.
+          if (!canWrite && data && data.length >= 2) {
+            if (data[0] === 0 && data[1] !== 0) return false;
+            if (data[0] === 1 && !allowAwareness) return false;
+          }
+        }
+        return originalEmit(event, ...args);
+      }) as typeof ws.emit;
 
       // Vote rooms (circle-scoped and public) keep the blind-reveal and
       // legacy-token scrubs. Attach them before the client's first sync so the
@@ -9036,6 +9803,19 @@ async function startServer() {
       }
 
       setupWSConnection(ws, req, { docName });
+
+      if (WS_SLOW_CLIENT_BUFFER_BYTES > 0) {
+        const backpressureTimer = setInterval(() => {
+          if (ws.readyState === WS_OPEN && ws.bufferedAmount > WS_SLOW_CLIENT_BUFFER_BYTES) {
+            console.warn(
+              `Terminating slow WebSocket client on ${docName}: ${ws.bufferedAmount} buffered bytes`,
+            );
+            ws.terminate();
+          }
+        }, WS_BACKPRESSURE_CHECK_MS);
+        backpressureTimer.unref?.();
+        ws.once('close', () => clearInterval(backpressureTimer));
+      }
     });
 
   } catch (error) {

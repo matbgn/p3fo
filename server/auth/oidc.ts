@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { jwtVerify } from 'jose';
-import { discoverOidc, getRemoteJwks } from './oidc-discovery.js';
+import { discoverOidc, getRemoteJwks, type OidcDiscoveryDocument } from './oidc-discovery.js';
 
 export interface OidcConfig {
   issuer: string;
@@ -45,6 +45,24 @@ export function getOidcConfig(): OidcConfig | null {
 }
 
 export const isOidcConfigured = (): boolean => getOidcConfig() !== null;
+
+/**
+ * Verify an OIDC JWT with the shared discovery cache, remote JWKS and the
+ * issuer/audience (the OIDC client id) checks. Used by both the interactive
+ * `id_token` login flow and the `/mcp` bearer-token path so their verification
+ * options cannot drift apart.
+ */
+export async function verifyOidcToken(
+  token: string,
+  config: OidcConfig,
+  discovery?: OidcDiscoveryDocument,
+) {
+  const resolved = discovery ?? (await discoverOidc(config.issuer));
+  return jwtVerify(token, getRemoteJwks(resolved.jwks_uri), {
+    issuer: config.issuer,
+    audience: config.clientId,
+  });
+}
 
 // The OIDC state cookie carries the nonce, PKCE verifier and returnTo, so its
 // HMAC key must not be a publicly known constant. When P3FO_SESSION_SECRET is
@@ -188,10 +206,7 @@ export async function completeLogin(input: {
   const tokens = (await tokenResponse.json()) as { id_token?: string };
   if (!tokens.id_token) throw new Error('OIDC token response has no id_token');
 
-  const verified = await jwtVerify(tokens.id_token, getRemoteJwks(discovery.jwks_uri), {
-    issuer: config.issuer,
-    audience: config.clientId,
-  });
+  const verified = await verifyOidcToken(tokens.id_token, config, discovery);
   if (verified.payload.nonce !== statePayload.nonce) throw new Error('OIDC nonce mismatch');
   const sub = verified.payload.sub;
   if (!sub) throw new Error('OIDC id_token has no sub');

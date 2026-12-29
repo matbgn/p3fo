@@ -1,14 +1,18 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DreamBoardEntity, DreamColumn, TimeFrame, DreamCard, CardGroup } from '@/lib/persistence-types';
-import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
+import { buildBoardGroupIndex, buildColumnItems, buildGroupByCardId, createVoteScoreComparator, removeCardFromGroups, removeCardsAndCleanLinks } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
+import { useCardCommentActions } from '@/hooks/useCardCommentActions';
+import { useBoardDragAndDrop } from '@/hooks/useBoardDragAndDrop';
+import { useBoardColumnActions } from '@/hooks/useBoardColumnActions';
+import { useBoardPresence } from '@/hooks/useBoardPresence';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useScope } from '@/hooks/useScope';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Lock, Unlock, Play, RotateCcw, Eye, EyeOff, Maximize2, Minimize2, ArrowUpRight, Plus, Trash2, Clock, Square, Minus, ThumbsUp, Link, Unlink, HatGlasses, MousePointer2, MousePointerClick, X } from 'lucide-react';
+import { Lock, Unlock, Play, RotateCcw, Eye, EyeOff, Maximize2, Minimize2, ArrowUpRight, Plus, Trash2, Clock, Square, Minus, ThumbsUp, Link, Unlink, HatGlasses, MousePointer2, MousePointerClick, X, Sparkles } from 'lucide-react';
 import {
   Popover,
   PopoverContent,
@@ -41,6 +45,17 @@ import { Label } from '@/components/ui/label';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { cardBelongsToUser, isCardAnonymous, isCardOwner, newCardOwnerFields, normalizeBoardCardOwnerFields, reassignedCardOwnerFields } from '@/lib/board-cards';
+import { confirmDialog } from '@/lib/confirm-modal';
+import { orderColumns } from '@/lib/column-order';
+import { syncDreamBoardToYjs } from '@/lib/board-yjs-sync';
+import { printBoardFromState } from '@/lib/board-print';
+import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
+import {
+  DREAM_COLUMN_TO_TIMEFRAME as COLUMN_TO_TIMEFRAME,
+  DREAM_TIMEFRAME_TO_COLUMN as TIMEFRAME_TO_COLUMN,
+  resolveEffectiveColumn,
+} from '@/lib/dream-timeframes';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -48,33 +63,28 @@ import { BoardHeader, FilterState } from './planView/BoardHeader';
 import { BoardColumn } from './planView/BoardColumn';
 import { CardView } from './planView/CardView';
 import { CardGroupView } from './planView/CardGroupView';
+import { BoardSessionMeta } from './planView/BoardSessionMeta';
+import { BoardLinkingBanner } from './planView/BoardLinkingBanner';
+import { BoardEmptySession, BoardLoadingState } from './planView/BoardStates';
+import { ColumnVotingToolbar, VotingPhaseBadge } from './planView/BoardStatus';
 import { useBoardTimer } from '@/hooks/useBoardTimer';
 import { useTasks } from '@/hooks/useTasks';
 import { useUsersContext } from '@/context/UsersContext';
 
 // Imports for collaboration
-import { isCollaborationEnabled, initializeCollaboration, transactResource, yDreamState, yDreamCards, yDreamColumns } from '@/lib/collaboration';
+import { isCollaborationEnabled, initializeCollaboration, yDreamState, yDreamCards, yDreamColumns } from '@/lib/collaboration';
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 
 // Voting Constants
 type VotingMode = 'THUMBS_UP' | 'THUMBS_UD_NEUTRAL' | 'POINTS' | 'MAJORITY_JUDGMENT';
 type VotingPhase = 'IDLE' | 'VOTING' | 'REVEALED';
 
-import { MJ_SCALE, votingModeLabel, mjGradeLabel } from './planView/constants';
+import { MJ_SCALE, votingModeLabel, mjGradeLabel, resolveBoardVotingPhase } from './planView/constants';
 import { BoardOptions, BoardTypeConfig } from './planView/BoardOptions';
 import { BoardHistoryButton } from './boardSnapshot/BoardHistoryDialog';
 import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
 
 // Default columns for Dream Board
-const DREAM_COLUMN_IDS = ['dreams', 'strengths', 'threats', 'levers', 'priorities'];
-
-function dreamColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
-    if (DREAM_COLUMN_IDS.includes(col.id)) {
-        return t(`dream.column.${col.id}`);
-    }
-    return col.title;
-}
-
 const DEFAULT_DREAM_COLUMNS: DreamColumn[] = [
   { id: 'dreams', title: 'Dreams', color: '#FFFFFF', isLocked: false },
   { id: 'strengths', title: 'Strengths', color: '#FACC15', isLocked: true },
@@ -83,11 +93,24 @@ const DEFAULT_DREAM_COLUMNS: DreamColumn[] = [
   { id: 'priorities', title: 'Priorities', color: '#60A5FA', isLocked: true },
 ];
 
+const DREAM_COLUMN_IDS = DEFAULT_DREAM_COLUMNS.map(col => col.id);
+const DEFAULT_DREAM_TITLES: Record<string, string> = Object.fromEntries(
+    DEFAULT_DREAM_COLUMNS.map(col => [col.id, col.title]),
+);
+
+function dreamColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
+    if (DREAM_COLUMN_IDS.includes(col.id) && (!col.title || col.title === DEFAULT_DREAM_TITLES[col.id])) {
+        return t(`dream.column.${col.id}`);
+    }
+    return col.title;
+}
+
 // Default board state
 const DEFAULT_DREAM_BOARD: DreamBoardEntity = {
   moderatorId: null,
   isSessionActive: false,
   columns: DEFAULT_DREAM_COLUMNS,
+  columnOrder: DREAM_COLUMN_IDS,
   cards: [],
   groups: [],
   timer: null,
@@ -100,24 +123,6 @@ const DEFAULT_DREAM_BOARD: DreamBoardEntity = {
   timeSortDirection: 'nearest',
   areCursorsVisible: true,
   showAllLinks: false,
-};
-
-// Column to time frame mapping for expanded mode
-const COLUMN_TO_TIMEFRAME: Record<string, TimeFrame> = {
-  'dreams': '3mo',
-  'strengths': '6mo',
-  'threats': '1y',
-  'levers': '2y',
-  'priorities': '4y',
-};
-
-// Time frame to column mapping for expanded mode
-const TIMEFRAME_TO_COLUMN: Record<TimeFrame, string> = {
-  '3mo': 'dreams',
-  '6mo': 'strengths',
-  '1y': 'threats',
-  '2y': 'levers',
-  '4y': 'priorities',
 };
 
 // Time frame order for sorting
@@ -201,15 +206,18 @@ interface DreamViewProps {
   onClose?: () => void;
   onPromoteToKanban?: (taskId: string) => void;
   focusModeHeaderContent?: React.ReactNode;
+  /** Whether the outer board view is the visible kept-alive tab. */
+  isActive?: boolean;
 }
 
-export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban, focusModeHeaderContent }) => {
+export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban, focusModeHeaderContent, isActive = true }) => {
   const { t } = useTranslation();
   const persistence = usePersistence();
   const { scopeId } = useScope();
   const { userId: currentUserId, userSettings } = useUserSettings();
   const { users } = useUsersContext();
   const { createTask } = useTasks();
+  const presenceParticipants = useBoardPresence('dream', isActive);
 
   const [boardState, setBoardState] = useState<DreamBoardEntity | null>(null);
   const [loading, setLoading] = useState(true);
@@ -220,6 +228,10 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   // Card Editing State
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [editingCardContent, setEditingCardContent] = useState('');
+
+  // Column editing/reordering state
+  const [editingColumnId, setEditingColumnId] = useState<string | null>(null);
+  const [editingColumnTitle, setEditingColumnTitle] = useState('');
 
   // Filter state
   const [filterState, setFilterState] = useState<FilterState>({
@@ -331,25 +343,32 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   // timeline view maps every card by its time frame, otherwise the native
   // column is authoritative. Derived at render time so displaying the board
   // never rewrites persisted placement.
-  const groupByCardId = useMemo(() => {
-    const map = new Map<string, CardGroup>();
-    for (const group of boardState?.groups || []) {
-      for (const id of group.cardIds) map.set(id, group);
-    }
-    return map;
-  }, [boardState?.groups]);
+  const groupByCardId = useMemo(
+    () => buildGroupByCardId(boardState?.groups || []),
+    [boardState?.groups],
+  );
 
-  const effectiveColumnForCard = useCallback((card: DreamCard): string => {
-    const group = groupByCardId.get(card.id);
-    if (group) return group.columnId;
-    if (!boardState?.isTimelineExpanded) return card.columnId;
-    return TIMEFRAME_TO_COLUMN[card.timeFrame] ?? card.columnId;
-  }, [boardState?.isTimelineExpanded, groupByCardId]);
+  const effectiveColumnForCard = useCallback(
+    (card: DreamCard): string =>
+      resolveEffectiveColumn(card, groupByCardId, Boolean(boardState?.isTimelineExpanded)),
+    [boardState?.isTimelineExpanded, groupByCardId],
+  );
+
+  const isColumnLocked = useCallback((columnId: string): boolean => {
+    if (boardState?.isTimelineExpanded) return false;
+    return !!boardState?.columns.find(c => c.id === columnId)?.isLocked;
+  }, [boardState]);
 
   // Reset votes for a specific column only
   const resetColumnVotes = async (columnId: string) => {
     if (!boardState || !isModerator) return;
-    if (!confirm(t('dream.resetColumnVotesConfirm', { column: dreamColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }))) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmResetTitle'),
+      description: t('dream.resetColumnVotesConfirm', { column: dreamColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }),
+      confirmLabel: t('board.reset'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
     const newCards = boardState.cards.map(c =>
       effectiveColumnForCard(c) === columnId ? { ...c, votes: {}, offlineVotes: {} } : c
     );
@@ -424,7 +443,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const moderatorId = yDreamState.get('moderatorId') as string | null;
     const isSessionActive = yDreamState.get('isSessionActive') as boolean;
     const columns = Array.from(yDreamColumns.values()) as DreamColumn[];
-    const cards = Array.from(yDreamCards.values()) as DreamCard[];
+    const cards = normalizeBoardCardOwnerFields(Array.from(yDreamCards.values()) as DreamCard[]);
     const timer = yDreamState.get('timer') as unknown as { isRunning: boolean; startTime: number; duration: number; } | null;
     const hiddenEdition = yDreamState.get('hiddenEdition') as boolean;
     const votingMode = (yDreamState.get('votingMode') as VotingMode) || 'THUMBS_UP';
@@ -437,22 +456,17 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const showOfflineVotesPanel = yDreamState.get('showOfflineVotesPanel') as boolean | undefined;
     const mjLabels = yDreamState.get('mjLabels') as Record<number, string> | undefined;
     const groups = yDreamState.get('groups') as CardGroup[] | undefined;
+    const columnOrder = yDreamState.get('columnOrder') as string[] | undefined;
 
-    // Ensure columns are complete (merge with defaults)
-    const sortedColumns = DEFAULT_DREAM_COLUMNS.map(defCol =>
-      columns.find(c => c.id === defCol.id) || { ...defCol }
-    );
-    // Update isLocked status from YJS if present, otherwise default
-    const finalColumns = sortedColumns.map(col => {
-      const yCol = columns.find(c => c.id === col.id);
-      return yCol ? yCol : col;
-    });
+    // Preserve saved/reordered columns and append any missing defaults.
+    const finalColumns = orderColumns(columns, DEFAULT_DREAM_COLUMNS, columnOrder);
 
 
     return {
       moderatorId: moderatorId ?? null,
       isSessionActive: isSessionActive ?? false,
       columns: finalColumns,
+      columnOrder: finalColumns.map(c => c.id),
       cards: cards,
       groups: groups || [],
       timer: timer ?? null,
@@ -471,49 +485,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   // Sync state to Yjs
   const syncBoardToYjs = useCallback((state: DreamBoardEntity) => {
-    if (!isCollaborationEnabled()) return;
-
-    transactResource('dream', () => {
-      // Sync State
-      yDreamState.set('moderatorId', state.moderatorId);
-      yDreamState.set('isSessionActive', state.isSessionActive);
-      yDreamState.set('timer', state.timer);
-      yDreamState.set('hiddenEdition', state.hiddenEdition);
-      yDreamState.set('votingMode', state.votingMode);
-      yDreamState.set('votingPhase', state.votingPhase);
-      yDreamState.set('areCursorsVisible', state.areCursorsVisible);
-      yDreamState.set('isTimelineExpanded', state.isTimelineExpanded);
-      yDreamState.set('timeSortDirection', state.timeSortDirection);
-      yDreamState.set('showAllLinks', state.showAllLinks);
-      if (state.showOfflineVotesPanel !== undefined) yDreamState.set('showOfflineVotesPanel', state.showOfflineVotesPanel);
-      if (state.maxPointsPerUser !== undefined) yDreamState.set('maxPointsPerUser', state.maxPointsPerUser);
-      if (state.mjLabels !== undefined) yDreamState.set('mjLabels', state.mjLabels);
-      yDreamState.set('groups', state.groups || []);
-
-      // Sync Columns
-      state.columns.forEach(col => {
-        yDreamColumns.set(col.id, col);
-      });
-
-      // Sync Cards
-      const currentYCardIds = Array.from(yDreamCards.keys());
-      const newCardIds = state.cards.map(c => c.id);
-
-      // Remove deleted cards
-      currentYCardIds.forEach(id => {
-        if (!newCardIds.includes(id as string)) {
-          yDreamCards.delete(id as string);
-        }
-      });
-
-      // Add/Update cards
-      state.cards.forEach(card => {
-        const existingCard = yDreamCards.get(card.id) as DreamCard;
-        if (!existingCard || JSON.stringify(existingCard) !== JSON.stringify(card)) {
-          yDreamCards.set(card.id, card);
-        }
-      });
-    });
+    syncDreamBoardToYjs(state);
   }, []);
 
   // Load board state
@@ -522,8 +494,19 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       try {
         // ALWAYS try to load from local persistence first for immediate display (Offline-First)
         const savedState = await persistence.getDreamBoardState(scopeId);
-        if (savedState) {
-          setBoardState(savedState);
+        const normalizedSavedState = savedState
+          ? (() => {
+              const finalColumns = orderColumns(savedState.columns, DEFAULT_DREAM_COLUMNS, savedState.columnOrder);
+              return {
+                ...savedState,
+                columns: finalColumns,
+                columnOrder: finalColumns.map(c => c.id),
+                cards: normalizeBoardCardOwnerFields(savedState.cards || []),
+              };
+            })()
+          : null;
+        if (normalizedSavedState) {
+          setBoardState(normalizedSavedState);
         } else {
           setBoardState(DEFAULT_DREAM_BOARD);
         }
@@ -536,9 +519,9 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
             setBoardState(newState);
             // We should also update local persistence with latest cloud state
             persistence.updateDreamBoardState(newState, scopeId);
-          } else if (savedState) {
+          } else if (normalizedSavedState) {
             // If Yjs is empty but we have local state, initialize Yjs from local
-            syncBoardToYjs(savedState);
+            syncBoardToYjs(normalizedSavedState);
           }
         }
       } catch (error) {
@@ -616,6 +599,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       cards: [],
       groups: [],
       columns: DEFAULT_DREAM_COLUMNS,
+      columnOrder: DREAM_COLUMN_IDS,
       timer: null,
       votingPhase: 'IDLE' as VotingPhase,
       areCursorsVisible: true,
@@ -627,7 +611,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   const boardConfig: BoardTypeConfig = {
     type: 'dream',
     exportData: () => boardState ? {
-      schemaVersion: 3,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       boardType: 'dream',
       ...boardState,
       cards: [...boardState.cards].sort((a, b) => {
@@ -637,7 +621,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
         if (aP && bP) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
         return 0;
       }),
-    } : { schemaVersion: 3, boardType: 'dream' },
+    } : { schemaVersion: CURRENT_SCHEMA_VERSION, boardType: 'dream' },
     importData: async (data: Record<string, unknown>) => {
       const boardData = data as unknown as DreamBoardEntity;
       const cards = (boardData.cards || []).map((c: DreamCard & { offlineVotes?: number | Record<string, number> }) => ({
@@ -646,9 +630,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
           ? c.offlineVotes > 0 ? { offline_1: c.offlineVotes } : {}
           : (c.offlineVotes || {}),
       }));
-      await saveBoard({ ...boardData, cards } as DreamBoardEntity);
+      const columns = orderColumns(boardData.columns ?? DEFAULT_DREAM_COLUMNS, DEFAULT_DREAM_COLUMNS, boardData.columnOrder);
+      const nextBoard = { ...boardData, columns, columnOrder: columns.map(c => c.id), cards } as DreamBoardEntity;
+      await saveBoard(nextBoard);
       if (isCollaborationEnabled()) {
-        syncBoardToYjs({ ...boardData, cards } as DreamBoardEntity);
+        syncBoardToYjs(nextBoard);
       }
     },
   };
@@ -750,7 +736,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   const resetVotes = async () => {
     if (!boardState || !isModerator) return;
-    if (!confirm(t('dream.resetAllVotesConfirm'))) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmResetTitle'),
+      description: t('dream.resetAllVotesConfirm'),
+      confirmLabel: t('board.reset'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
     const newCards = boardState.cards.map(c => ({ ...c, votes: {}, offlineVotes: {} }));
     await saveBoard({ ...boardState, cards: newCards, votingPhase: 'IDLE' as VotingPhase });
   };
@@ -824,8 +816,18 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     await saveBoard(newState);
   };
 
+  const { updateColumnTitle, updateColumnColor } = useBoardColumnActions<
+    DreamColumn,
+    DreamBoardEntity
+  >({
+    boardState,
+    saveBoard,
+    isModerator: !!isModerator,
+  });
+
   const addCard = useCallback(async (content: string, anonymous: boolean) => {
     if (!boardState) return;
+    if (activeColumnId && isColumnLocked(activeColumnId)) return;
 
     let targetTimeFrame: TimeFrame = '3mo';
     // Default to 'dreams' if collapsed and no specific logic, OR activeColumnId if collapsed
@@ -861,7 +863,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       id: `card-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
       columnId: targetColumnId,
       content,
-      authorId: anonymous ? null : currentUserId,
+      ...newCardOwnerFields(anonymous, currentUserId),
       votes: {},
       offlineVotes: {},
       isRevealed: true,
@@ -871,20 +873,22 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const newState = { ...boardState, cards: [...boardState.cards, newCard] };
     await saveBoard(newState);
     // setActiveColumnId(null); // Keep open for bulk insert
-  }, [boardState, currentUserId, activeColumnId, saveBoard]);
+  }, [boardState, currentUserId, activeColumnId, isColumnLocked, saveBoard]);
 
   const deleteCard = useCallback(async (cardId: string) => {
     if (!boardState) return;
+    const targetCard = boardState.cards.find(c => c.id === cardId);
+    if (targetCard && isColumnLocked(effectiveColumnForCard(targetCard))) return;
+    const confirmed = await confirmDialog({
+      title: t('board.confirmDeleteCardTitle'),
+      description: t('board.confirmDeleteCardDescription'),
+      confirmLabel: t('board.deleteCard'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (!confirmed) return;
 
-    // NEW: Clean up links. If cardId was in any other card's linkedCardIds, remove it.
-    const cleanedCards = boardState.cards
-      .filter(c => c.id !== cardId)
-      .map(c => {
-        if (c.linkedCardIds && c.linkedCardIds.includes(cardId)) {
-          return { ...c, linkedCardIds: c.linkedCardIds.filter(lid => lid !== cardId) };
-        }
-        return c;
-      });
+    // Clean up links. If cardId was in any other card's linkedCardIds, remove it.
+    const cleanedCards = removeCardsAndCleanLinks(boardState.cards, [cardId]);
 
     const newState = {
       ...boardState,
@@ -893,28 +897,43 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     };
     setSelectedCardIds(prev => prev.filter(id => id !== cardId));
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard, t]);
 
   const updateCardContent = useCallback(async (cardId: string, content: string) => {
     if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, content } : c) };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const updateCardTimeFrame = useCallback(async (cardId: string, timeFrame: TimeFrame) => {
     if (!boardState) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, timeFrame } : c) };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const updateCardAuthor = useCallback(async (cardId: string, authorId: string | null) => {
     if (!boardState) return;
-    const newState = { ...boardState, cards: boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c) };
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
+    const newState = {
+      ...boardState,
+      cards: boardState.cards.map(c =>
+        c.id === cardId
+          ? { ...c, ...reassignedCardOwnerFields(authorId) }
+          : c
+      ),
+    };
     await saveBoard(newState);
-  }, [boardState, saveBoard]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard]);
 
   const togglePinCard = useCallback(async (cardId: string) => {
     if (!boardState || !isModerator) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newState = {
       ...boardState,
       cards: boardState.cards.map(c => {
@@ -924,7 +943,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
       }),
     };
     await saveBoard(newState);
-  }, [boardState, saveBoard, isModerator]);
+  }, [boardState, effectiveColumnForCard, isColumnLocked, saveBoard, isModerator]);
 
   // ---- Grouping ----
   // Group placement lives on the group (`group.columnId`), resolved by
@@ -936,7 +955,9 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     toggleGroupSelection,
     groupHereFromCard,
     mergeSelectionIntoGroup,
-    ungroupCards,
+    groupCardsWithAnchor,
+    requestUngroup,
+    requestDeleteGroup,
     popCardFromGroupById,
     toggleGroupPinById,
     moveGroupToColumnById,
@@ -947,10 +968,24 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     selectedCardIds,
     setSelectedCardIds,
     getColumnId: card => effectiveColumnForCard(card),
+    isColumnLocked,
+  });
+
+  const { addCardComment, editCardComment, removeCardComment } = useCardCommentActions<
+    DreamCard,
+    DreamBoardEntity
+  >({
+    boardState,
+    saveBoard,
+    currentUserId,
+    isModerator: !!isModerator,
+    isCardLocked: card => isColumnLocked(effectiveColumnForCard(card)),
   });
 
   const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
     if (!boardState || !isModerator) return;
+    const card = boardState.cards.find(c => c.id === cardId);
+    if (card && isColumnLocked(effectiveColumnForCard(card))) return;
     const newCards = boardState.cards.map(c =>
       c.id === cardId ? { ...c, offlineVotes: newValue } : c
     );
@@ -980,51 +1015,51 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
   }, [boardState, currentUserId, saveBoard]);
 
   // Drag & Drop
-  const handleDragStart = (e: React.DragEvent, cardId: string) => e.dataTransfer.setData('text/plain', cardId);
-
-  const handleGroupDragStart = (e: React.DragEvent, groupId: string) =>
-    writeGroupDragData(e.dataTransfer, groupId);
-
-  const handleDragOver = (e: React.DragEvent) => e.preventDefault();
-
-  const handleDrop = async (e: React.DragEvent, targetColumnId: string) => {
-    e.preventDefault();
-    if (!boardState) return;
-
-    const groupId = e.dataTransfer.getData('groupId');
-    if (groupId) {
-      const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
-      const targetLocked = boardState.isTimelineExpanded ? false : targetColumn?.isLocked;
-      if (targetLocked) return;
-      await moveGroupToColumnById(groupId, targetColumnId);
-      return;
-    }
-
-    const cardId = e.dataTransfer.getData('text/plain');
-    if (!cardId) return;
-
-    const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
-    const targetLocked = boardState.isTimelineExpanded ? false : targetColumn?.isLocked;
-    if (targetLocked) return;
-
-    const newState = {
-      ...boardState,
-      // Dropping a card individually detaches it from any group, so a card that
-      // a filter exposed outside its group cannot remain a hidden member.
-      groups: removeCardFromGroups(boardState.groups || [], cardId),
-      // In the timeline view a drop changes only the card's time frame, never
-      // its native column, so collapsing the view restores its category.
-      cards: boardState.cards.map(card => {
-        if (card.id !== cardId) return card;
-        if (boardState.isTimelineExpanded) {
-          const timeFrame = COLUMN_TO_TIMEFRAME[targetColumnId];
+  const relocateCards = useCallback(
+    (board: DreamBoardEntity, cardIds: string[], columnId: string): DreamCard[] => {
+      const ids = new Set(cardIds);
+      return board.cards.map(card => {
+        if (!ids.has(card.id)) return card;
+        // In the timeline view a drop changes only the card's time frame, never
+        // its native column, so collapsing the view restores its category.
+        if (board.isTimelineExpanded) {
+          const timeFrame = COLUMN_TO_TIMEFRAME[columnId];
           return timeFrame ? { ...card, timeFrame } : card;
         }
-        return { ...card, columnId: targetColumnId };
-      }),
-    };
-    await saveBoard(newState);
-  };
+        return { ...card, columnId };
+      });
+    },
+    []
+  );
+
+  const {
+    columnDropTarget,
+    handleDragStart,
+    handleGroupDragStart,
+    handleDragOver,
+    handleDropOnCard,
+    handleDropOnGroup,
+    handleDrop,
+    handleColumnDragStart,
+    handleColumnDragOver,
+    clearColumnDropTarget,
+    resetColumnDrag,
+    handleColumnDrop,
+  } = useBoardDragAndDrop<DreamCard, DreamColumn, DreamBoardEntity>({
+    boardState,
+    isModerator: !!isModerator,
+    currentUserId,
+    selectedCardIds,
+    selectedCardIdSet,
+    isColumnLocked,
+    getColumnId: card => effectiveColumnForCard(card),
+    relocateCards,
+    saveBoard,
+    moveGroupToColumnById,
+    groupCardsWithAnchor,
+    skipSameColumnDrop: false,
+    canReorderColumns: !boardState?.isTimelineExpanded,
+  });
 
   // Filter Logic
   const filteredCards = useMemo(() => {
@@ -1033,8 +1068,8 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
     if (filterState.columns.length > 0) cards = cards.filter(c => filterState.columns.includes(c.columnId));
     if (filterState.userId) {
-      if (filterState.userId === 'UNASSIGNED') cards = cards.filter(c => !c.authorId);
-      else cards = cards.filter(c => c.authorId === filterState.userId);
+      if (filterState.userId === 'UNASSIGNED') cards = cards.filter(c => isCardAnonymous(c));
+      else cards = cards.filter(c => cardBelongsToUser(c, filterState.userId!));
     }
     if (filterState.minLikes > 0) {
       cards = cards.filter(c => Object.values(c.votes || {}).filter(v => v > 0).length + Object.values(c.offlineVotes || {}).filter(v => v > 0).length >= filterState.minLikes);
@@ -1089,6 +1124,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     const card1 = boardState.cards.find(c => c.id === sourceId);
     const card2 = boardState.cards.find(c => c.id === targetId);
     if (!card1 || !card2) return;
+    if (isColumnLocked(effectiveColumnForCard(card1)) || isColumnLocked(effectiveColumnForCard(card2))) return;
 
     const card1Links = card1.linkedCardIds || [];
     const card2Links = card2.linkedCardIds || [];
@@ -1117,6 +1153,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   // Promotion Helpers
   const openPromoteDialog = (card: DreamCard) => {
+    if (isColumnLocked(effectiveColumnForCard(card))) return;
     setCardToPromote(card);
     setPromoteDialogOpen(true);
   };
@@ -1238,8 +1275,14 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
     }
   };
 
-  if (loading) return <div>{t('common.loading')}</div>;
-  if (!boardState) return <div>{t('dream.errorLoadingBoard')}</div>;
+  if (loading) return <BoardLoadingState />;
+  if (!boardState) {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-6 text-sm text-muted-foreground">
+        {t('dream.errorLoadingBoard')}
+      </div>
+    );
+  }
 
   // Base card order specific to DreamView. Vote-score and pin ordering are
   // owned by `buildColumnItems` so the rule has a single implementation; here
@@ -1267,13 +1310,17 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
   if (!boardState?.isSessionActive) {
     return (
-      <div className="flex flex-col items-center justify-center h-full space-y-4">
-        <h2 className="text-2xl font-bold">{t('dream.title')}</h2>
-        <p className="text-muted-foreground">{t('dream.noModerator')}</p>
-        <Button onClick={startSession}>{t('dream.startSession')}</Button>
-      </div>
+      <BoardEmptySession
+        title={t('dream.title')}
+        description={t('dream.noModerator')}
+        actionLabel={t('dream.startSession')}
+        onStart={startSession}
+        icon={<Sparkles className="h-5 w-5" aria-hidden="true" />}
+      />
     );
   }
+
+  const effectiveVotingPhase = resolveBoardVotingPhase(boardState.columns, boardState.votingPhase);
 
   return (
     <div className="h-full w-full">
@@ -1337,6 +1384,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
           <BoardHeader
             title={t('dream.title')}
+            hideTitle
             focusModeRightExtra={focusModeHeaderContent}
             titleContent={
             boardState?.votingMode === 'POINTS' && boardState.votingPhase === 'VOTING' && (
@@ -1351,10 +1399,25 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
           tagOptions={TIME_FRAME_TAG_OPTIONS.map(o => ({ value: o.value, label: timeFrameLabel(t, o.value as TimeFrame) }))}
           sessionControls={
             <>
-              {/* Timer Display */}
-              <div className={`text-xl font-mono font-bold mr-4 ${boardState.timer?.isRunning && timeLeft <= 10 ? 'text-red-500 animate-pulse' : ''}`}>
-                {formatTime(timeLeft)}
-              </div>
+              <BoardSessionMeta
+                participants={presenceParticipants}
+                cards={boardState.cards}
+                users={users}
+                hiddenEdition={boardState.hiddenEdition}
+                currentUserId={currentUserId}
+                timeLabel={formatTime(timeLeft)}
+                timerWarning={!!boardState.timer?.isRunning && timeLeft <= 10}
+              />
+              <VotingPhaseBadge
+                phase={effectiveVotingPhase}
+                label={
+                  effectiveVotingPhase === 'VOTING'
+                    ? t('dream.votingOpen')
+                    : effectiveVotingPhase === 'REVEALED'
+                      ? t('dream.resultsRevealed')
+                      : t('dream.votingClosed')
+                }
+              />
 
               {isModerator && (
                 <>
@@ -1408,7 +1471,12 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     {boardState.hiddenEdition ? <EyeOff className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                     {boardState.hiddenEdition ? t('dream.hiddenMode') : t('dream.visibleMode')}
                   </Button>
-                  <Button variant="destructive" size="sm" onClick={() => setRestartDialogOpen(true)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-700 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                    onClick={() => setRestartDialogOpen(true)}
+                  >
                     <RotateCcw className="mr-2 h-4 w-4" /> {t('dream.restartSession')}
                   </Button>
                   <Button variant="outline" size="sm" onClick={() => {
@@ -1435,6 +1503,24 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     onToggleOfflineVotesPanel={(show) => saveBoard({ ...boardState, showOfflineVotesPanel: show })}
                     boardConfig={boardConfig}
                     isModerator={!!isModerator}
+                    onPrint={(options) => {
+                      if (!boardState) return;
+                      printBoardFromState({
+                        boardType: 'dream',
+                        title: t('dream.title'),
+                        columns: boardState.columns.map(col => ({
+                          ...col,
+                          title: boardState.isTimelineExpanded && COLUMN_TO_TIMEFRAME[col.id]
+                            ? timeFrameLabel(t, COLUMN_TO_TIMEFRAME[col.id])
+                            : dreamColumnTitle(t, col),
+                        })),
+                        board: boardState,
+                        users,
+                        isTimelineExpanded: boardState.isTimelineExpanded,
+                        viewerId: currentUserId,
+                        ...options,
+                      });
+                    }}
                   />
                 </>
               )}
@@ -1458,19 +1544,15 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                 onRestart={handleRestartSession}
               />
 
-              {!isModerator && boardState.isSessionActive && (
-                <div className="flex items-center gap-2 border-l pl-4 ml-2">
-                  <div className="px-3 py-1 bg-muted rounded-full text-xs font-semibold">
-                    {boardState.votingPhase === 'VOTING' && <span className="text-green-600 flex items-center gap-1"><Play className="h-3 w-3" /> {t('dream.votingOpen')}</span>}
-                    {boardState.votingPhase === 'IDLE' && <span className="text-muted-foreground">{t('dream.votingClosed')}</span>}
-                    {boardState.votingPhase === 'REVEALED' && <span className="text-blue-600 flex items-center gap-1"><Eye className="h-3 w-3" /> {t('dream.resultsRevealed')}</span>}
-                  </div>
-                </div>
-              )}
-
               {boardState.moderatorId !== currentUserId && (
-                <Button size="sm" variant="outline" onClick={() => {
-                  if (confirm(t('dream.becomeModeratorConfirm'))) {
+                <Button size="sm" variant="outline" onClick={async () => {
+                  const confirmed = await confirmDialog({
+                    title: t('dream.becomeModerator'),
+                    description: t('dream.becomeModeratorConfirm'),
+                    confirmLabel: t('dream.becomeModerator'),
+                    cancelLabel: t('common.cancel'),
+                  });
+                  if (confirmed) {
                     const newState = { ...boardState, moderatorId: currentUserId };
                     saveBoard(newState);
                   }
@@ -1493,7 +1575,7 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     </SelectContent>
                   </Select>
                   <Button size="sm" variant="outline" onClick={() => saveBoard({ ...boardState!, votingPhase: 'REVEALED' as VotingPhase })}><Eye className="h-3 w-3 mr-1" /> {t('dream.revealAll')}</Button>
-                  <Button size="sm" variant="outline" className="text-destructive border-destructive/50 hover:bg-destructive/10" onClick={resetVotes}><Trash2 className="h-3 w-3 mr-1" /> {t('dream.resetAllVotes')}</Button>
+                  <Button size="sm" variant="outline" className="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-700 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40" onClick={resetVotes}><Trash2 className="h-3 w-3 mr-1" /> {t('dream.resetAllVotes')}</Button>
                 </div>
               )}
               
@@ -1503,25 +1585,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
 
         {/* Linking mode banner */}
         {linkingCardId && (
-          <div className="bg-blue-100 dark:bg-blue-900/30 border border-blue-300 dark:border-blue-700 rounded-lg p-3 flex items-center justify-between mb-2 mx-4">
-            <div className="flex items-center gap-2">
-              <Link className="h-4 w-4 text-blue-600" />
-              <span className="text-sm font-medium text-blue-800 dark:text-blue-200">
-                {t('dream.linkingMode')}
-              </span>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setLinkingCardId(null)}
-              className="border-blue-300 text-blue-700 hover:bg-blue-200 dark:border-blue-600 dark:text-blue-300"
-            >
-              <X className="h-4 w-4 mr-1" /> {t('common.cancel')}
-            </Button>
-          </div>
+          <BoardLinkingBanner
+            message={t('dream.linkingMode')}
+            onCancel={() => setLinkingCardId(null)}
+          />
         )}
 
-        <div className="flex-grow flex space-x-4 overflow-x-auto relative" ref={boardContainerRef}>
+        <div className="board-scroll relative flex min-h-0 flex-1 gap-4 overflow-x-auto pb-1" ref={boardContainerRef}>
           {/* SVG overlay for link lines */}
           {(linkingCardId || boardState.showAllLinks) && linkLines.length > 0 && (
             <svg
@@ -1554,13 +1624,6 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
             </svg>
           )}
           {boardState.columns.map(column => {
-            // Determine width class
-            // Determine width class
-            let widthClass = "min-w-[300px] w-1/5";
-            if (boardState.isTimelineExpanded) {
-              widthClass = "min-w-[300px] w-1/5"; // All equal in expanded
-            }
-
             // Header action for Dreams column (Timeline toggle)
             let headerActions = null;
             if (column.id === 'dreams') {
@@ -1568,11 +1631,12 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-6 w-6"
+                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
                   onClick={toggleTimelineExpansion}
                   title={boardState.isTimelineExpanded ? t('dream.collapseTimeline') : t('dream.expandTimeline')}
+                  aria-label={boardState.isTimelineExpanded ? t('dream.collapseTimeline') : t('dream.expandTimeline')}
                 >
-                  {boardState.isTimelineExpanded ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+                  {boardState.isTimelineExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                 </Button>
               );
             }
@@ -1619,11 +1683,11 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                     label: timeFrameLabel(t, card.timeFrame),
                     className: (() => {
                       const colId = TIMEFRAME_TO_COLUMN[card.timeFrame];
-                      if (colId === 'dreams') return "bg-white text-black border border-gray-200";
+                      if (colId === 'dreams') return "bg-white text-black border border-border";
                       if (colId === 'strengths') return "bg-yellow-400 text-black";
                       if (colId === 'threats') return "bg-black text-white";
                       if (colId === 'levers') return "bg-green-400 text-black";
-                      if (colId === 'priorities') return "bg-blue-400 text-white";
+                      if (colId === 'priorities') return "bg-blue-400 text-slate-950";
                       return "bg-secondary text-secondary-foreground";
                     })(),
                     icon: <Clock className="h-3 w-3" />
@@ -1670,7 +1734,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                   onToggleSelect={inGroup ? undefined : () => toggleCardSelection(card.id)}
                   onGroupHere={inGroup ? undefined : () => groupHereFromCard(card.id)}
                   onDragStart={(e) => handleDragStart(e, card.id)}
-                  isDraggable={!displayColumn.isLocked && !linkingCardId && !inGroup}
+                  isDraggable={(!!isModerator || isCardOwner(card, currentUserId)) && !displayColumn.isLocked && !linkingCardId && !inGroup}
+                  onDropOnCard={isModerator && !inGroup ? (e) => handleDropOnCard(e, card.id) : undefined}
+                  isLocked={displayColumn.isLocked}
+                  boardType="dream"
+                  onAddComment={(content, anonymous) => addCardComment(card.id, content, anonymous)}
+                  onUpdateComment={(commentId, content) => editCardComment(card.id, commentId, content)}
+                  onDeleteComment={(commentId) => removeCardComment(card.id, commentId)}
                   columnMaxScore={colMaxScore}
                   mjLabels={column.mjLabels}
                 />
@@ -1695,11 +1765,13 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                       isSelected={item.cards.every(c => selectedCardIdSet.has(c.id))}
                       selectedCardIds={selectedCardIds}
                       onTogglePin={() => toggleGroupPinById(item.group.id)}
-                      onUngroup={() => ungroupCards(item.group.id)}
+                      onUngroup={() => requestUngroup(item.group.id)}
+                      onDeleteGroup={() => requestDeleteGroup(item.group.id)}
                       onPopout={(cardId) => popCardFromGroupById(item.group.id, cardId)}
                       onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                       onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
                       onDragStart={(e) => handleGroupDragStart(e, item.group.id)}
+                      onDropOnGroup={isModerator ? (e) => handleDropOnGroup(e, item.group.id) : undefined}
                       renderCard={(card) => renderCardView(card, true)}
                     />
                   ) : (
@@ -1716,52 +1788,44 @@ export const DreamView: React.FC<DreamViewProps> = ({ onClose, onPromoteToKanban
                 headerActions={headerActions}
                 sortOrder={columnSortOrder[column.id]}
                 onToggleSort={() => toggleColumnSort(column.id)}
-                onChangeColor={async (color) => {
-                  const newColumns = boardState.columns.map(c => c.id === column.id ? { ...c, color } : c);
-                  const newState = { ...boardState, columns: newColumns };
-                  setBoardState(newState);
-                  await saveBoard(newState);
+                onChangeColor={boardState.isTimelineExpanded ? undefined : (color) => updateColumnColor(column.id, color)}
+                isEditingTitle={editingColumnId === column.id}
+                editingTitleValue={editingColumnTitle}
+                onEditingTitleChange={setEditingColumnTitle}
+                onEditingTitleCommit={() => {
+                  if (editingColumnTitle.trim() && editingColumnTitle.trim() !== column.title) {
+                    updateColumnTitle(column.id, editingColumnTitle.trim());
+                  }
+                  setEditingColumnId(null);
                 }}
-                isEditingTitle={false} // Dream headers are static for now or add logic
-                votingToolbar={isModerator ? (
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-medium whitespace-nowrap">{votingModeLabel(t, colMode)}</span>
-                    {colMode === 'POINTS' && colPhase === 'VOTING' && (
-                      <span className="text-xs text-primary whitespace-nowrap">
-                        {t('dream.budget')}: {colPointsUsed}/{colMaxPoints || 10} {t('dream.pts')}
-                      </span>
-                    )}
-                    {colPhase === 'IDLE' && (
-                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => startColumnVoting(column.id)}><Play className="h-3 w-3 mr-1" /> {t('dream.vote')}</Button>
-                    )}
-                    {colPhase === 'VOTING' && (
-                      <Button size="sm" variant="secondary" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'IDLE')}><Square className="h-3 w-3 mr-1" /> {t('dream.stop')}</Button>
-                    )}
-                    {colPhase !== 'REVEALED' && (
-                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'REVEALED')}><Eye className="h-3 w-3 mr-1" /> {t('dream.reveal')}</Button>
-                    )}
-                    {colPhase === 'REVEALED' && (
-                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'IDLE')}><RotateCcw className="h-3 w-3 mr-1" /> {t('dream.revote')}</Button>
-                    )}
-                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs text-destructive border-destructive/50 hover:bg-destructive/10" onClick={() => resetColumnVotes(column.id)}><Trash2 className="h-3 w-3 mr-1" /> {t('dream.reset')}</Button>
-                    <Select value={colMode} onValueChange={(val: VotingMode) => setColumnVotingMode(column.id, val)} disabled={colPhase !== 'IDLE'}>
-                      <SelectTrigger className="w-[100px] h-6 text-xs px-1"><SelectValue placeholder={t('dream.mode')} /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="THUMBS_UP">{votingModeLabel(t, 'THUMBS_UP')}</SelectItem>
-                        <SelectItem value="THUMBS_UD_NEUTRAL">{t('dream.upDown')}</SelectItem>
-                        <SelectItem value="POINTS">{t('dream.points')}</SelectItem>
-                        <SelectItem value="MAJORITY_JUDGMENT">{t('dream.mj')}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1">
-                    <span className="text-xs text-muted-foreground">{votingModeLabel(t, colMode)}</span>
-                    {colPhase === 'VOTING' && <span className="text-[10px] text-green-600 flex items-center gap-0.5"><Play className="h-2.5 w-2.5" />{t('dream.open')}</span>}
-                    {colPhase === 'REVEALED' && <span className="text-[10px] text-blue-600 flex items-center gap-0.5"><Eye className="h-2.5 w-2.5" />{t('dream.revealed')}</span>}
-                    {colPhase === 'IDLE' && <span className="text-[10px] text-muted-foreground">{t('dream.closed')}</span>}
-                  </div>
-                )}
+                onEditingTitleCancel={() => setEditingColumnId(null)}
+                onTitleDoubleClick={boardState.isTimelineExpanded ? undefined : () => {
+                  setEditingColumnId(column.id);
+                  setEditingColumnTitle(column.title);
+                }}
+                onColumnDragStart={isModerator && !boardState.isTimelineExpanded ? (e) => handleColumnDragStart(e, column.id) : undefined}
+                onColumnDragOver={(e) => handleColumnDragOver(e, column.id)}
+                onColumnDragLeave={clearColumnDropTarget}
+                onColumnDragEnd={resetColumnDrag}
+                onColumnDrop={(e) => handleColumnDrop(e, column.id)}
+                isColumnDropTarget={columnDropTarget?.id === column.id}
+                columnDropPosition={columnDropTarget?.id === column.id ? columnDropTarget.position : null}
+                votingToolbar={
+                  <ColumnVotingToolbar
+                    prefix="dream"
+                    mode={colMode}
+                    phase={colPhase}
+                    pointsUsed={colPointsUsed}
+                    maxPoints={colMaxPoints || 10}
+                    isModerator={!!isModerator}
+                    onStartVoting={() => startColumnVoting(column.id)}
+                    onStopVoting={() => setColumnVotingPhase(column.id, 'IDLE')}
+                    onReveal={() => setColumnVotingPhase(column.id, 'REVEALED')}
+                    onRevote={() => setColumnVotingPhase(column.id, 'IDLE')}
+                    onResetVotes={() => resetColumnVotes(column.id)}
+                    onChangeMode={(mode) => setColumnVotingMode(column.id, mode)}
+                  />
+                }
               />
             );
           })}

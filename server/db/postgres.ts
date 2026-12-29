@@ -1,13 +1,13 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isPostgresForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
-import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { BOARD_SCOPE_TABLES, DEFAULTED_SCOPE_TABLES, SCOPE_COLUMN_ONLY_TABLES, SCOPED_TABLES } from './scope-tables.js';
+import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
   UserSettingsEntity,
@@ -40,9 +40,19 @@ import type {
   AccessGrantEntity,
 } from '../../src/lib/persistence-types.js';
 import {
+  accumulateSnapshotImportScopes,
+  assertSnapshotImportBatchWithinLimits,
   BoardSnapshotNotFoundError,
+  BOARD_SNAPSHOT_SELECT_COLUMNS,
+  isSnapshotImportSessionActive,
   MAX_SNAPSHOTS_PER_BOARD,
+  mergeSnapshotImportBatches,
+  parseSnapshotImportSessionScopes,
+  SNAPSHOT_IMPORT_SESSION_TTL_MS,
+  SnapshotImportSessionNotFoundError,
   nextSnapshotCreatedAt,
+  resolveSnapshotImportScopes,
+  snapshotRowToSnapshot,
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from '../../src/lib/board-snapshots.js';
@@ -275,15 +285,6 @@ export async function createPostgresClient(connectionString?: string): Promise<D
 }
 
 /**
- * Rows still carrying the legacy `'root'` sentinel (or NULL for tasks). The
- * sprintState branch only counts as pending when neither a legacy `'root'` nor
- * a real-root scoped row exists yet; gating it on the whole table let any
- * single circle's sprint write suppress the historical root sprint forever.
- * The statement text is shared with the SQLite client (see legacy-scopes.ts).
- */
-const LEGACY_SCOPES_PENDING_SQL = buildLegacyScopesPendingSql((index) => `$${index}`);
-
-/**
  * Fixed advisory-lock key that serializes the concurrent board-unique-index build
  * across replicas. Chosen once and never changed so all pods compete for it.
  */
@@ -299,9 +300,7 @@ const SCOPE_INDEX_ADVISORY_LOCK = 0x7033666f; // "p3fo"
 const LARGE_TABLE_INDEX_ADVISORY_LOCK = 0x70336671; // "p3fq"
 
 /** Large scope-filtered tables whose scope indexes are built after `listen`. */
-const SCOPE_INDEXED_TABLES = LEGACY_SCOPED_TABLES;
-/** One-row-per-scope board tables whose unique scope index is needed by ON CONFLICT. */
-const BOARD_SCOPE_TABLES = LEGACY_BOARD_TABLES;
+const SCOPE_INDEXED_TABLES = SCOPED_TABLES;
 
 interface ConcurrentIndexDefinition {
   name: string;
@@ -347,6 +346,14 @@ const ROOT_BOOTSTRAP_ADVISORY_LOCK = 0x70336670; // "p3fp"
  */
 const ACCESS_GRANT_ADVISORY_LOCK = 0x70336672; // "p3fr"
 
+/**
+ * Serializes Done-recurrence reconciliation across replicas. Kept distinct from
+ * the bootstrap lock so a long sweep cannot block workspace-root creation on
+ * another replica; acquired with `pg_try_advisory_lock` so a replica whose
+ * periodic tick loses the race skips instead of queuing a pooled connection.
+ */
+const MIGRATION_ADVISORY_LOCK = 0x70336673; // "p3fs"
+
 class PostgresClient implements DbClient {
   constructor(private pool: Pool) { }
 
@@ -362,6 +369,27 @@ class PostgresClient implements DbClient {
       await client
         .query('SELECT pg_advisory_unlock($1)', [ROOT_BOOTSTRAP_ADVISORY_LOCK])
         .catch(() => undefined);
+      client.release();
+    }
+  }
+
+  async tryWithMigrationLock<T>(fn: () => Promise<T>): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      const result = await client.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1) AS locked',
+        [MIGRATION_ADVISORY_LOCK],
+      );
+      if (!result.rows[0]?.locked) return false;
+      try {
+        await fn();
+      } finally {
+        await client
+          .query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK])
+          .catch(() => undefined);
+      }
+      return true;
+    } finally {
       client.release();
     }
   }
@@ -420,6 +448,7 @@ class PostgresClient implements DbClient {
         "seriesId" TEXT,
         "occurrenceDate" TEXT,
         "deletedAt" TIMESTAMP WITH TIME ZONE,
+        "doneRecurrenceReconciledAt" TIMESTAMP WITH TIME ZONE,
         CONSTRAINT "fk_tasks_parent" FOREIGN KEY ("parentId") REFERENCES "tasks" ("id") ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE
       )
     `);
@@ -611,6 +640,27 @@ class PostgresClient implements DbClient {
       )
     `);
 
+    // Staged snapshot imports: batches live here until an atomic commit applies
+    // every touched scope in one transaction.
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportSessions" (
+        "id" TEXT PRIMARY KEY,
+        "userId" TEXT NOT NULL,
+        "createdAt" BIGINT NOT NULL,
+        "totalBytes" BIGINT NOT NULL DEFAULT 0,
+        "scopes" JSONB NOT NULL DEFAULT '[]'
+      )
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportBatches" (
+        "sessionId" TEXT NOT NULL,
+        "seq" INTEGER NOT NULL,
+        "boardType" TEXT NOT NULL,
+        "payload" JSONB NOT NULL,
+        PRIMARY KEY ("sessionId", "seq")
+      )
+    `);
+
     // Create salaryBoard table (transparent salary system)
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "salaryBoard" (
@@ -619,14 +669,13 @@ class PostgresClient implements DbClient {
       )
     `);
 
-    // Sprint ceremony state
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS "sprintState" (
-        "id" INTEGER PRIMARY KEY DEFAULT 1,
-        "data" JSONB
-      )
-    `);
+    // Legacy pre-scope tables (`sprintState`, `legacyScopeMigrations`) are not
+    // created by fresh databases and are deliberately left untouched on
+    // existing ones instead of being dropped at boot: dropping them would
+    // destroy the only copy of historical sprint state and break rollback to a
+    // pre-upgrade replica.
 
+    // Sprint ceremony state (per scope)
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
         "scopeCircleId" TEXT PRIMARY KEY,
@@ -635,25 +684,18 @@ class PostgresClient implements DbClient {
       )
     `);
 
-    // Marker for one-off legacy-scope migrations whose source row is preserved
-    // for rollback. Keeping the legacy `sprintState` row lets a rolled-back
-    // pre-upgrade replica still read sprint ceremony state, while this marker
-    // distinguishes a completed copy from a skipped one in findStrandedLegacyScopes.
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS "legacyScopeMigrations" (
-        "name" TEXT PRIMARY KEY,
-        "completedAt" TEXT NOT NULL
-      )
-    `);
-
-    // Anonymous WHO-5 responses: one row per user per sprint, never exposed raw.
+    // Anonymous WHO-5 responses: one row per user per sprint, editable until the
+    // sprint closes and only ever returned to the contributing user. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key. Databases
+    // upgraded from pre-scope releases already finalized this key before this version.
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintWellbeing" (
+        "scopeCircleId" TEXT NOT NULL,
         "sprintId" TEXT NOT NULL,
         "userId" TEXT NOT NULL,
         "answers" JSONB NOT NULL,
         "submittedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY ("sprintId", "userId")
+        PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
       )
     `);
 
@@ -930,18 +972,20 @@ class PostgresClient implements DbClient {
     // previously ran right after `userSettings` and crashed a fresh database
     // ("relation does not exist") because votes/frameworks/boardSnapshots and
     // the board tables are created later in this method.
-    for (const table of ['tasks', 'votes', 'frameworks', 'boardSnapshots', 'reminders', 'pomodoroSessions', 'fertilizationBoard', 'dreamBoard', 'salaryBoard']) {
+    for (const table of DEFAULTED_SCOPE_TABLES) {
       // Default to the legacy 'root' scope so adding the column to an existing
       // table is metadata-only: Postgres fills existing rows with the default
       // instead of needing a full-table UPDATE on the first deploy.
       await this.pool.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT DEFAULT 'root'`);
     }
-    // Existing rows already received the legacy 'root' sentinel from
-    // `ADD COLUMN ... DEFAULT 'root'` above (metadata-only on Postgres), so no
-    // NULL normalization runs here. Re-running `UPDATE ... WHERE IS NULL` on
-    // every boot scanned each large table to rewrite nothing, and the goal is
-    // that legacy data is only normalized by POST /api/migrate-legacy-scopes.
-    // A straggling NULL (a pre-default write) is handled by that migration.
+    for (const table of SCOPE_COLUMN_ONLY_TABLES) {
+      // Per-user tables with no scope reader: no legacy default is needed,
+      // matching the SQLite schema.
+      await this.pool.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT`);
+    }
+    // Existing rows receive the default from `ADD COLUMN ... DEFAULT 'root'`
+    // above (metadata-only on Postgres), so no NULL-normalization scan runs on
+    // every boot.
     //
     // The one-row-per-scope boards use a surrogate primary key so several scopes
     // can coexist. Allocating it with MAX(id)+1 raced concurrent writers into a
@@ -1190,6 +1234,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await addColumn('tasks', 'seriesId', 'TEXT');
     await addColumn('tasks', 'occurrenceDate', 'TEXT');
     await addColumn('tasks', 'deletedAt', 'TIMESTAMP WITH TIME ZONE');
+    await addColumn('tasks', 'doneRecurrenceReconciledAt', 'TIMESTAMP WITH TIME ZONE');
 
     // Lazy backfill: before the temporal split, terminationDate was both the
     // deadline and the completion timestamp. Preserve both meanings for rows
@@ -1357,10 +1402,16 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.buildConcurrentIndexes(
       [
         ...LARGE_TABLE_SCOPE_INDEXES,
-        // The legacy-scope migration places role-linked tasks with an UPDATE
-        // filtered on `roleId`; without this index each role iteration is a
-        // full sequential scan of `tasks`.
-        { name: 'idx_tasks_roleId', definition: '"tasks"("roleId")' },
+        // Occurrence lookups (import/backfill) filter tasks by `seriesId`.
+        { name: 'idx_tasks_seriesId', definition: '"tasks"("seriesId")' },
+        // Partial index matching the periodic legacy Done-recurrence probe.
+        // The predicate includes `triageStatus = 'Done'` so active recurring
+        // templates (also `seriesId IS NULL` + `recurrence`) are not indexed;
+        // normally empty once reconciled, so the sweep is a cheap index lookup.
+        {
+          name: 'idx_tasks_done_recurrence_legacy',
+          definition: `"tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`,
+        },
       ],
       LARGE_TABLE_INDEX_ADVISORY_LOCK,
     );
@@ -1386,7 +1437,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | boolean | null | string[])[] = [];
@@ -1411,6 +1462,19 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     if (options?.parentId) {
       conditions.push(`"parentId" = $${paramIndex++}`);
       params.push(options.parentId);
+    }
+
+    if (options?.legacyDoneRecurrence) {
+      // Literal predicate matching `idx_tasks_done_recurrence_legacy` (a bound
+      // parameter would not let the planner prove the partial-index predicate)
+      // so the periodic legacy-row probe is an index scan, not a table scan.
+      conditions.push(LEGACY_DONE_RECURRENCE_PREDICATE);
+    }
+
+    if (options?.afterId !== undefined) {
+      // Keyset cursor for batch loops that mutate the filtered rows.
+      conditions.push(`"id" > $${paramIndex++}`);
+      params.push(options.afterId);
     }
 
     if (excludeStatuses && excludeStatuses.length > 0) {
@@ -1469,8 +1533,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     let sql = `SELECT * FROM "tasks"${whereClause}`;
     // Priority is ascending (1 = highest). Unprioritized tasks sort last so a
     // default listing starts with actionable work instead of archived/legacy
-    // low-value rows.
-    sql += ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
+    // low-value rows. A keyset cursor needs a stable id order instead.
+    sql += options?.afterId !== undefined
+      ? ' ORDER BY "id" ASC'
+      : ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
 
     if (pagination?.limit !== undefined) {
       sql += ` LIMIT $${paramIndex++}`;
@@ -1505,6 +1571,39 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       [Array.from(new Set(ids))],
     );
     return result.rows.map(row => this.mapTaskDbRowToEntity(row));
+  }
+
+  async getSeriesOccurrences(seriesIds: string[]): Promise<SeriesOccurrenceRow[]> {
+    if (seriesIds.length === 0) return [];
+    const result = await this.pool.query(
+      `SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt"
+       FROM (
+         SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt",
+                ROW_NUMBER() OVER (PARTITION BY "seriesId" ORDER BY "id") AS rn
+         FROM "tasks"
+         WHERE "seriesId" = ANY($1::text[])
+       ) ranked
+       WHERE rn <= 2`,
+      [Array.from(new Set(seriesIds))],
+    );
+    return result.rows
+      .filter((row) => typeof row.seriesId === 'string' && row.seriesId.length > 0)
+      .map((row) => ({
+        id: row.id as string,
+        seriesId: row.seriesId as string,
+        occurrenceDate: (row.occurrenceDate as string | null) ?? null,
+        triageStatus: row.triageStatus as string,
+        recurrence: (row.recurrence as string | null) ?? null,
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+      }));
+  }
+
+  async markDoneRecurrenceReconciled(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.pool.query(
+      'UPDATE "tasks" SET "doneRecurrenceReconciledAt" = NOW() WHERE "id" = ANY($1::text[])',
+      [Array.from(new Set(ids))],
+    );
   }
 
   async createTask(input: Partial<TaskEntity>): Promise<TaskEntity> {
@@ -1888,6 +1987,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return updated;
   }
 
+  async getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null> {
+    const result = await this.pool.query(
+      'SELECT "userId" FROM "userSettings" WHERE "oidcIssuer" = $1 AND "oidcSub" = $2 LIMIT 1',
+      [issuer, subject],
+    );
+    return (result.rows[0]?.userId as string | undefined) ?? null;
+  }
+
   async listUsers(): Promise<UserSettingsEntity[]> {
     const result = await this.pool.query('SELECT * FROM "userSettings"');
     return result.rows.map(row => this.mapUserSettingsDbRowToEntity(row));
@@ -2116,154 +2223,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.pool.query('DELETE FROM "filters" WHERE "id" = 1');
   }
 
-  async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
-    if (rootScopeId === 'root') return false;
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
-    const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
-    return pending.rows.length > 0;
-  }
-
-  async findStrandedLegacyScopes(rootScopeId: string): Promise<string[]> {
-    if (rootScopeId === 'root') return [];
-    const stranded: string[] = [];
-    // One-row-per-scope tables: the admin migration preserves a legacy 'root'
-    // row when a real-root row already exists (rollback safety), so it can no
-    // longer be renamed and must be reconciled by hand.
-    for (const table of LEGACY_ONE_ROW_TABLES) {
-      const row = await this.pool.query(
-        `SELECT 1 FROM "${table}" WHERE "scopeCircleId" = 'root' AND EXISTS (SELECT 1 FROM "${table}" WHERE "scopeCircleId" = $1)`,
-        [rootScopeId],
-      );
-      if (row.rows.length > 0) stranded.push(table);
-    }
-    // The legacy single-row `sprintState` is preserved after a successful copy
-    // so a rolled-back pre-upgrade replica still reads sprint ceremony state.
-    // The `legacyScopeMigrations` marker distinguishes that completed copy from a
-    // skipped one (a scoped sprint write created a real-root row first, so the
-    // historical state was shadowed and must be reconciled by hand).
-    const legacySprint = await this.pool.query(
-      `SELECT 1 FROM "sprintState"
-         WHERE "id" = 1 AND "data" IS NOT NULL
-           AND EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = $1)
-           AND NOT EXISTS (SELECT 1 FROM "legacyScopeMigrations" WHERE "name" = 'sprintState')`,
-      [rootScopeId],
-    );
-    if (legacySprint.rows.length > 0) stranded.push('sprintState');
-    return stranded;
-  }
-
-  async migrateLegacyScopes(rootScopeId: string): Promise<void> {
-    if (rootScopeId === 'root') return;
-    // Cheap idempotency guard: after the first successful migration there is
-    // nothing left under 'root' (or NULL for tasks), so skip the full-table
-    // UPDATEs and the per-role placement on every subsequent boot.
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
-    const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
-    if (pending.rows.length === 0) return;
-    // Do NOT wrap the whole rewrite in one BEGIN/COMMIT: after the DEFAULT
-    // 'root' backfill every pre-upgrade row matches, so these UPDATEs rewrite
-    // the entire tasks/votes/frameworks/boardSnapshots tables. One transaction
-    // held every touched row lock until commit and rolled the whole migration
-    // back on any failure. Each phase is idempotent, so split it into short
-    // per-phase transactions (mirroring the chunked SQLite migration); an
-    // interrupted run safely resumes on the next call.
-    const runInTransaction = async <T>(
-      fn: (client: PoolClient) => Promise<T>,
-    ): Promise<T> => {
-      const client = await this.pool.connect();
-      try {
-        await client.query('BEGIN');
-        const result = await fn(client);
-        await client.query('COMMIT');
-        return result;
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
-    };
-
-    // Phase 1: copy the legacy single-row sprint state into the scoped table.
-    // Only when no root-scoped destination row already exists. Preserve the
-    // legacy source row so a rolled-back pre-upgrade replica still reads sprint
-    // ceremony state; record completion in `legacyScopeMigrations` so a skipped
-    // copy (destination pre-existed) is still distinguishable from a successful
-    // one in findStrandedLegacyScopes.
-    await runInTransaction(async (client) => {
-      const copied = await client.query(
-        `INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
-         SELECT 'root', "data" FROM "sprintState"
-         WHERE "id" = 1 AND "data" IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" IN ('root', $1))
-         ON CONFLICT ("scopeCircleId") DO NOTHING`,
-        [rootScopeId],
-      );
-      if ((copied.rowCount ?? 0) > 0) {
-        await client.query(
-          `INSERT INTO "legacyScopeMigrations"("name", "completedAt")
-           VALUES ('sprintState', $1)
-           ON CONFLICT ("name") DO UPDATE SET "completedAt" = EXCLUDED."completedAt"`,
-          [new Date().toISOString()],
-        );
-      }
-    });
-
-    // Phase 2: place legacy role-linked tasks in the role's enclosing circle.
-    // Commit per role so a workspace with many role-linked tasks does not hold
-    // every touched row lock until the whole loop finishes; each UPDATE is
-    // idempotent and the phase resumes safely after an interruption.
-    const circles = (await this.pool.query('SELECT "id", "parentId", "nodeType" FROM "circles"')).rows as Array<{ id: string; parentId: string | null; nodeType: string }>;
-    const roleRows = (await this.pool.query('SELECT DISTINCT "roleId" FROM "tasks" WHERE "roleId" IS NOT NULL')).rows as Array<{ roleId: string }>;
-    for (const { roleId } of roleRows) {
-      const scopeId = nearestScopeId(circles, roleId);
-      if (!scopeId) continue;
-      await runInTransaction(async (client) => {
-        // Only the legacy sentinel/NULL is unmigrated. Including the real
-        // root scope id here would re-run the placement on every startup and
-        // silently pull a deliberately root-scoped role task into the role's
-        // circle each boot.
-        await client.query('UPDATE "tasks" SET "scopeCircleId" = $1 WHERE "roleId" = $2 AND ("scopeCircleId" IS NULL OR "scopeCircleId" = \'root\')', [scopeId, roleId]);
-      });
-    }
-
-    // Phase 3: rewrite each legacy-scoped table in bounded batches. Each batch
-    // commits separately so a large table does not hold every row lock until
-    // the whole table is rewritten; the phase is idempotent and resumes safely.
-    for (const table of LEGACY_SCOPED_TABLES) {
-      for (;;) {
-        const updated = await runInTransaction(async (client) => {
-          const result = await client.query(
-            `UPDATE "${table}" SET "scopeCircleId" = $1
-             WHERE "id" IN (SELECT "id" FROM "${table}" WHERE "scopeCircleId" = 'root' OR "scopeCircleId" IS NULL LIMIT $2)`,
-            [rootScopeId, LEGACY_MIGRATION_BATCH_SIZE],
-          );
-          return result.rowCount ?? 0;
-        });
-        if (updated === 0) break;
-      }
-    }
-
-    // Phase 4: rename the one-row-per-scope tables when no destination exists.
-    await runInTransaction(async (client) => {
-      const sprintTarget = await client.query('SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = $1', [rootScopeId]);
-      // If a destination row already exists, keep the legacy 'root' row instead
-      // of deleting it. Deleting silently discarded state that a mixed-version
-      // rollout could still write under 'root', and made rollback unsafe.
-      if (sprintTarget.rows.length === 0) {
-        await client.query(`UPDATE "sprintStateScoped" SET "scopeCircleId" = $1 WHERE "scopeCircleId" = 'root'`, [rootScopeId]);
-      }
-      for (const table of LEGACY_BOARD_TABLES) {
-        const target = await client.query(`SELECT 1 FROM "${table}" WHERE "scopeCircleId" = $1`, [rootScopeId]);
-        // Preserve the legacy 'root' row when a destination row exists (see
-        // sprint state note above).
-        if (target.rows.length === 0) {
-          await client.query(`UPDATE "${table}" SET "scopeCircleId" = $1 WHERE "scopeCircleId" = 'root'`, [rootScopeId]);
-        }
-      }
-    });
-  }
-
   // Fertilization Board
   async getFertilizationBoardState(scopeCircleId = 'root'): Promise<FertilizationBoardEntity | null> {
     const result = await this.pool.query('SELECT "data" FROM "fertilizationBoard" WHERE "scopeCircleId" = $1', [scopeCircleId]);
@@ -2271,6 +2230,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       return { ...result.rows[0].data, scopeCircleId };
     }
     return null;
+  }
+
+  async getFertilizationBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const result = await this.pool.query(
+      `SELECT "data"->'columnOrder' AS "columnOrder" FROM "fertilizationBoard" WHERE "scopeCircleId" = $1`,
+      [scopeCircleId],
+    );
+    return parseStoredColumnOrder(result.rows[0]?.columnOrder);
   }
 
   async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
@@ -2290,6 +2257,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return null;
   }
 
+  async getDreamBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const result = await this.pool.query(
+      `SELECT "data"->'columnOrder' AS "columnOrder" FROM "dreamBoard" WHERE "scopeCircleId" = $1`,
+      [scopeCircleId],
+    );
+    return parseStoredColumnOrder(result.rows[0]?.columnOrder);
+  }
+
   async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
     await this.pool.query(`
         INSERT INTO "dreamBoard" ("scopeCircleId", "data")
@@ -2299,27 +2274,42 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+  private async queryBoardSnapshots(
+    boardType: BoardSnapshotType,
+    scopeCircleId: string,
+    includeContent: boolean,
+  ): Promise<Record<string, unknown>[]> {
+    const columns = includeContent
+      ? `${BOARD_SNAPSHOT_SELECT_COLUMNS}, "data"`
+      : BOARD_SNAPSHOT_SELECT_COLUMNS;
     const result = await this.pool.query(
-      `SELECT "id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
-              "schemaVersion", "cardCount", "groupCount", "sizeBytes"
+      `SELECT ${columns}
        FROM "boardSnapshots"
        WHERE "boardType" = $1 AND COALESCE("scopeCircleId", 'root') = $2
        ORDER BY "createdAt" DESC, "id" DESC`,
       [boardType, scopeCircleId],
     );
-    return result.rows.map(row => snapshotRowToSummary(row));
+    return result.rows as Record<string, unknown>[];
+  }
+
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+    const rows = await this.queryBoardSnapshots(boardType, scopeCircleId, false);
+    return rows.map(row => snapshotRowToSummary(row));
+  }
+
+  async listBoardSnapshotsWithContent(
+    boardType: BoardSnapshotType,
+    scopeCircleId = 'root',
+  ): Promise<BoardSnapshot[]> {
+    const rows = await this.queryBoardSnapshots(boardType, scopeCircleId, true);
+    return rows.map(row => snapshotRowToSnapshot(row, row.data as BoardSnapshot['content']));
   }
 
   async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
     const result = await this.pool.query('SELECT * FROM "boardSnapshots" WHERE "id" = $1', [id]);
     if (result.rows.length === 0) return null;
     const row = result.rows[0];
-    return {
-      ...snapshotRowToSummary(row),
-      boardType: row.boardType as BoardSnapshotType,
-      content: row.data,
-    } as BoardSnapshot;
+    return snapshotRowToSnapshot(row, row.data as BoardSnapshot['content']);
   }
 
   private async pruneBoardSnapshots(
@@ -2424,22 +2414,183 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     }
   }
 
+  private async applyBoardSnapshotImportRows(
+    executor: Pick<PoolClient, 'query'>,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
+  ): Promise<void> {
+    const { replaceScopes: scopes, pruneScopes } = resolveSnapshotImportScopes(snapshots, replaceScopes);
+    for (const scope of scopes) {
+      await executor.query('DELETE FROM "boardSnapshots" WHERE "boardType" = $1 AND COALESCE("scopeCircleId", \'root\') = $2', [boardType, scope]);
+    }
+    for (const snapshot of snapshots) {
+      if (snapshot.boardType !== boardType) continue;
+      await this.insertBoardSnapshot(executor, withSnapshotMetrics(snapshot));
+    }
+    for (const scope of pruneScopes) {
+      await this.pruneBoardSnapshots(executor, boardType, scope);
+    }
+  }
+
   async importBoardSnapshots(
     boardType: BoardSnapshotType,
     snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
   ): Promise<void> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const scopes = new Set(snapshots.map((snapshot) => snapshot.scopeCircleId ?? 'root'));
-      for (const scope of scopes) {
-        await client.query('DELETE FROM "boardSnapshots" WHERE "boardType" = $1 AND COALESCE("scopeCircleId", \'root\') = $2', [boardType, scope]);
+      await this.applyBoardSnapshotImportRows(client, boardType, snapshots, replaceScopes);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async createBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cutoff = now - SNAPSHOT_IMPORT_SESSION_TTL_MS;
+      await client.query(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "createdAt" < $1)',
+        [cutoff],
+      );
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "createdAt" < $1', [cutoff]);
+      await client.query(
+        'INSERT INTO "boardSnapshotImportSessions" ("id", "userId", "createdAt", "totalBytes", "scopes") VALUES ($1, $2, $3, 0, $4)',
+        [sessionId, userId, now, '[]'],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async stageBoardSnapshotImportBatch(
+    sessionId: string,
+    userId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes: string[] | undefined,
+    now = Date.now(),
+  ): Promise<void> {
+    const payload = JSON.stringify({ snapshots, replaceScopes });
+    const payloadBytes = Buffer.byteLength(payload, 'utf8');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const sessionResult = await client.query(
+        'SELECT "userId", "createdAt", "totalBytes", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = $1 FOR UPDATE',
+        [sessionId],
+      );
+      const session = sessionResult.rows[0] as
+        | { userId: string; createdAt: string; totalBytes: string; scopes: unknown }
+        | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const snapshot of snapshots) {
-        if (snapshot.boardType !== boardType) continue;
-        await this.insertBoardSnapshot(client, withSnapshotMetrics(snapshot));
+      const countResult = await client.query(
+        'SELECT COUNT(*)::int AS "count" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1',
+        [sessionId],
+      );
+      const nextTotalBytes = assertSnapshotImportBatchWithinLimits(
+        Number(countResult.rows[0]?.count ?? 0),
+        Number(session.totalBytes),
+        payloadBytes,
+      );
+      const seqResult = await client.query(
+        'SELECT COALESCE(MAX("seq"), -1) + 1 AS "next" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1',
+        [sessionId],
+      );
+      const nextSeq = Number(seqResult.rows[0]?.next ?? 0);
+      await client.query(
+        'INSERT INTO "boardSnapshotImportBatches" ("sessionId", "seq", "boardType", "payload") VALUES ($1, $2, $3, $4)',
+        [sessionId, nextSeq, boardType, payload],
+      );
+      const scopes = accumulateSnapshotImportScopes(
+        parseSnapshotImportSessionScopes(session.scopes),
+        snapshots,
+        replaceScopes,
+      );
+      await client.query(
+        'UPDATE "boardSnapshotImportSessions" SET "totalBytes" = $1, "scopes" = $2 WHERE "id" = $3',
+        [nextTotalBytes, JSON.stringify(scopes), sessionId],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getBoardSnapshotImportSession(
+    sessionId: string,
+    userId: string,
+    now = Date.now(),
+  ): Promise<{ scopes: string[] } | null> {
+    const result = await this.pool.query(
+      'SELECT "userId", "createdAt", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = $1',
+      [sessionId],
+    );
+    const session = result.rows[0] as { userId: string; createdAt: string; scopes: unknown } | undefined;
+    if (!isSnapshotImportSessionActive(session, userId, now)) {
+      return null;
+    }
+    return { scopes: parseSnapshotImportSessionScopes(session.scopes) };
+  }
+
+  async commitBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const sessionResult = await client.query(
+        'SELECT "userId", "createdAt" FROM "boardSnapshotImportSessions" WHERE "id" = $1 FOR UPDATE',
+        [sessionId],
+      );
+      const session = sessionResult.rows[0] as { userId: string; createdAt: string } | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const scope of scopes) await this.pruneBoardSnapshots(client, boardType, scope);
+      const batchResult = await client.query(
+        'SELECT "boardType", "payload" FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1 ORDER BY "seq" ASC',
+        [sessionId],
+      );
+      const byBoard = mergeSnapshotImportBatches(
+        batchResult.rows as Array<{ boardType: BoardSnapshotType; payload: unknown }>,
+      );
+      for (const [boardType, entry] of byBoard) {
+        await this.applyBoardSnapshotImportRows(client, boardType, entry.snapshots, [...entry.replaceScopes]);
+      }
+      await client.query('DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" = $1', [sessionId]);
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = $1', [sessionId]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async abortBoardSnapshotImportSession(sessionId: string, userId: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "id" = $1 AND "userId" = $2)',
+        [sessionId, userId],
+      );
+      await client.query('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = $1 AND "userId" = $2', [sessionId, userId]);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -2586,10 +2737,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return (result.rowCount ?? 0) > 0;
   }
 
-  async getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]> {
+  async getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]> {
     const result = await this.pool.query(
-      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "sprintId" = $1',
-      [sprintId],
+      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "scopeCircleId" = $1 AND "sprintId" = $2',
+      [scopeCircleId, sprintId],
     );
     return result.rows.map((row) => ({
       userId: row.userId,
@@ -2598,12 +2749,31 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     }));
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void> {
+  async hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const result = await this.pool.query(
+      'SELECT 1 FROM "sprintWellbeing" WHERE "scopeCircleId" = $1 AND "sprintId" = $2 AND "userId" = $3 LIMIT 1',
+      [scopeCircleId, sprintId, userId],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void> {
     await this.pool.query(`
-        INSERT INTO "sprintWellbeing" ("sprintId", "userId", "answers")
-        VALUES ($1, $2, $3)
-        ON CONFLICT ("sprintId", "userId") DO NOTHING
-      `, [sprintId, userId, JSON.stringify(answers)]);
+        INSERT INTO "sprintWellbeing" ("scopeCircleId", "sprintId", "userId", "answers")
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT ("scopeCircleId", "sprintId", "userId") DO UPDATE SET
+          "answers" = EXCLUDED."answers",
+          "submittedAt" = NOW()
+      `, [scopeCircleId, sprintId, userId, JSON.stringify(answers)]);
   }
 
   async getSprintRetroContributions(
@@ -2888,6 +3058,29 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       ? await this.pool.query<AccessGrantDbRow>('SELECT * FROM "accessGrants" WHERE "userId" = $1 ORDER BY "createdAt" ASC', [userId])
       : await this.pool.query<AccessGrantDbRow>('SELECT * FROM "accessGrants" ORDER BY "createdAt" ASC');
     return result.rows.map((row) => this.mapAccessGrantRow(row));
+  }
+
+  async hasOwnerAccessGrant(rootScopeId: string): Promise<boolean> {
+    // Bounded existence check mirroring `hasOwnerGrant`: an allow Owner grant at
+    // the workspace root, including the legacy `'root'`/empty sentinels. LIMIT 1
+    // lets the database short-circuit instead of loading every Owner grant row.
+    const result = await this.pool.query(
+      `SELECT 1 FROM "accessGrants"
+       WHERE ${accessGrantRootAllowPredicate('$1', '$2')}
+       LIMIT 1`,
+      [OWNER_ROLE_ID, rootScopeId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number> {
+    const result = await this.pool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS "count" FROM "accessGrants"
+       WHERE ${accessGrantRootAllowPredicate('$1', '$2')}
+         AND "createdBy" = 'system'`,
+      [MEMBER_ROLE_ID, rootScopeId],
+    );
+    return result.rows[0]?.count ?? 0;
   }
 
   async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
@@ -4972,7 +5165,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       'salaryBoard',
       'boardSnapshots',
       'sprintStateScoped',
-      'sprintState',
       'votes',
       'voteResponses',
       'voteRankingSubmissions',
@@ -5003,8 +5195,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       await client.query('DROP TABLE IF EXISTS "boardSnapshots" CASCADE');
       await client.query('DROP TABLE IF EXISTS "salaryBoard" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintState" CASCADE');
-      await client.query('DROP TABLE IF EXISTS "sprintStateScoped" CASCADE');
       await client.query('DROP TABLE IF EXISTS "legacyScopeMigrations" CASCADE');
+      await client.query('DROP TABLE IF EXISTS "sprintStateScoped" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintWellbeing" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintRetroContribution" CASCADE');
       await client.query('DROP TABLE IF EXISTS "circles" CASCADE');

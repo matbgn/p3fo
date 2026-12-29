@@ -13,7 +13,7 @@ import { useUsersContext, UserWithTrigram } from "@/context/UsersContext";
 import { UserContext } from "@/context/UserContextDefinition";
 import { cn } from "@/lib/utils";
 import { eventBus } from "@/lib/events";
-import { generateTrigram } from "@/utils/userTrigrams";
+import { generateTrigram, splitUsername } from "@/utils/userTrigrams";
 
 export function UserSection({ inline = false }: { inline?: boolean }) {
   const { t } = useTranslation();
@@ -52,8 +52,10 @@ export function UserSection({ inline = false }: { inline?: boolean }) {
 
   if (!userSettings) return null;
 
-  const computeAutoTrigram = (username: string) =>
-    generateTrigram(username.split(' ')[0], username.split(' ').slice(1).join(' ') || '');
+  const computeAutoTrigram = (username: string) => {
+    const { firstName, lastName } = splitUsername(username);
+    return generateTrigram(firstName, lastName);
+  };
 
   const handleEditToggle = async () => {
     if (!isEditing) {
@@ -164,7 +166,7 @@ export function UserSection({ inline = false }: { inline?: boolean }) {
   const currentUser = users.find(u => u.userId === userContext?.userId);
   const displayInitial = isEditing
     ? (tempTrigram || t('userSection.noTrigram'))
-    : (userSettings.trigram || (currentUser as UserWithTrigram | undefined)?.trigram || generateTrigram(userSettings.username.split(' ')[0], userSettings.username.split(' ').slice(1).join(' ') || ''));
+    : (userSettings.trigram || (currentUser as UserWithTrigram | undefined)?.trigram || computeAutoTrigram(userSettings.username));
 
   const profileContent = (
         <div className="p-4">

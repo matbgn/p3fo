@@ -24,6 +24,44 @@ export type UserProfileRow = Pick<UserSettingsEntity, 'userId' | 'trigram' | 'us
  */
 export const POKER_BLIND_WARMUP_DAYS = 180;
 
+/**
+ * Literal SQL predicate selecting pre-split Done+recurrence rows that still
+ * need reconciliation. Shared by both adapters' queries and partial-index
+ * definitions so the SQL cannot drift from `hasRecurrenceRule` (TRIM rejects
+ * blank/'null'). The index additionally pins `deletedAt IS NULL` to match the
+ * sweep's `includeDeleted: false` condition.
+ */
+export const LEGACY_DONE_RECURRENCE_PREDICATE =
+  `"triageStatus" = 'Done' AND "seriesId" IS NULL AND "recurrence" IS NOT NULL AND TRIM("recurrence") NOT IN ('', 'null') AND "doneRecurrenceReconciledAt" IS NULL`;
+
+export const LEGACY_DONE_RECURRENCE_INDEX_PREDICATE =
+  `"deletedAt" IS NULL AND ${LEGACY_DONE_RECURRENCE_PREDICATE}`;
+
+/**
+ * SQL predicate matching an `accessGrants` row scoped to the workspace root,
+ * mirroring `normalizeRootScopeId` (explicit root id, legacy `'root'` sentinel
+ * or empty string). Shared by both adapters so the owner/auto-provision checks
+ * cannot drift between SQLite and Postgres.
+ */
+export function accessGrantRootScopePredicate(placeholder: string): string {
+  return `("scopeCircleId" = ${placeholder} OR "scopeCircleId" = 'root' OR "scopeCircleId" = '')`;
+}
+
+/**
+ * Complete SQL predicate matching an allow grant of a given role at the
+ * workspace root (including the legacy `'root'`/empty sentinels). This is the
+ * single SQL encoding of the owner/root-grant rule; both adapters build their
+ * existence and audit queries from it, and parity with the TypeScript
+ * `hasOwnerGrant` rule is asserted in
+ * `src/lib/sqlite-access-persistence.test.ts`.
+ */
+export function accessGrantRootAllowPredicate(
+  rolePlaceholder: string,
+  rootPlaceholder: string,
+): string {
+  return `"roleId" = ${rolePlaceholder} AND "effect" = 'allow' AND ${accessGrantRootScopePredicate(rootPlaceholder)}`;
+}
+
 export interface SprintWellbeingRecord {
   userId: string;
   answers: number[];
@@ -147,6 +185,16 @@ export interface PaginatedResponse<T> {
   total: number;
 }
 
+/** Lightweight occurrence row used to detect stopped templates / split repairs. */
+export type SeriesOccurrenceRow = {
+  id: string;
+  seriesId: string;
+  occurrenceDate: string | null;
+  triageStatus: string;
+  recurrence: string | null;
+  createdAt: string;
+};
+
 /**
  * Keep the legacy `terminationDate` mirror in sync with the split temporal
  * fields on server-side writes (API, MCP, import). The rule itself lives in
@@ -176,6 +224,25 @@ export interface VoteResponseUpsert {
 }
 
 // Define the database client interface
+/**
+ * Validate a stored board `columnOrder` value returned either parsed (Postgres
+ * jsonb) or as JSON text (SQLite json_extract). Returns undefined unless it is
+ * an array of column id strings.
+ */
+export function parseStoredColumnOrder(value: unknown): string[] | undefined {
+  let candidate = value;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return undefined;
+    }
+  }
+  return Array.isArray(candidate) && candidate.every(entry => typeof entry === 'string')
+    ? (candidate as string[])
+    : undefined;
+}
+
 export interface DbClient {
   initialize(): Promise<void>;
   /**
@@ -195,6 +262,15 @@ export interface DbClient {
   withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
 
   /**
+   * Try to run `fn` while holding the cross-replica migration/reconciliation
+   * lock. Returns false without running `fn` when another replica already holds
+   * it (the holder is doing the same reconciliation), so a periodic sweeper
+   * never blocks a pool connection waiting on another replica. SQLite always
+   * runs `fn` directly.
+   */
+  tryWithMigrationLock<T>(fn: () => Promise<T>): Promise<boolean>;
+
+  /**
    * Serialize access-grant mutations (`listAccessGrants` + validation +
    * `upsert`/`delete`) so the "at least one owner grant must remain" invariant
    * cannot be violated by two concurrent requests. Postgres holds a dedicated
@@ -210,11 +286,26 @@ export interface DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
+    // `afterId` is a keyset cursor: filter `"id" > afterId` and order by id
+    // (pass '' for the first page), so a mutation-heavy batch loop does not
+    // skip or re-read rows as earlier ones leave the filter.
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
   ): Promise<PaginatedResponse<TaskEntity>>;
   getTaskById(id: string): Promise<TaskEntity | null>;
   /** Load several tasks in one query so bulk authorization is not N+1. */
   getTasksByIds(ids: string[]): Promise<TaskEntity[]>;
+  /**
+   * Up to two occurrence rows (any status) per series template. Callers only
+   * distinguish 0 rows, 1 row (the split candidate) or more than 1, so a long
+   * series history is never loaded in full.
+   */
+  getSeriesOccurrences(seriesIds: string[]): Promise<SeriesOccurrenceRow[]>;
+  /**
+   * Stamp rows the Done-recurrence reconciliation intentionally leaves in
+   * place (historical stopped templates, unresolvable conflicts) so the
+   * periodic sweep stops selecting them.
+   */
+  markDoneRecurrenceReconciled(ids: string[]): Promise<void>;
   createTask(task: Partial<TaskEntity>): Promise<TaskEntity>;
   updateTask(id: string, data: Partial<TaskEntity>): Promise<TaskEntity | null>;
   deleteTask(id: string): Promise<void>;
@@ -225,6 +316,8 @@ export interface DbClient {
 
   // User settings
   getUserSettings(userId: string): Promise<UserSettingsEntity | null>;
+  /** Resolve a P3FO user id from the OIDC issuer+subject linked at first login. */
+  getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null>;
   updateUserSettings(userId: string, data: Partial<UserSettingsEntity>): Promise<UserSettingsEntity>;
   listUsers(): Promise<UserSettingsEntity[]>;
   /**
@@ -255,10 +348,12 @@ export interface DbClient {
 
   // Fertilization Board
   getFertilizationBoardState(scopeCircleId?: string): Promise<FertilizationBoardEntity | null>;
+  getFertilizationBoardColumnOrder(scopeCircleId?: string): Promise<string[] | undefined>;
   updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Dream Board
   getDreamBoardState(scopeCircleId?: string): Promise<DreamBoardEntity | null>;
+  getDreamBoardColumnOrder(scopeCircleId?: string): Promise<string[] | undefined>;
   updateDreamBoardState(state: DreamBoardEntity, scopeCircleId?: string): Promise<void>;
 
   // Salary Board
@@ -267,11 +362,45 @@ export interface DbClient {
 
   // Board snapshots (content history for the Dream and Fertilization boards)
   listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
+  /** Full snapshot content for one board type and scope, newest first. */
+  listBoardSnapshotsWithContent(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshot[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
   deleteBoardSnapshot(id: string): Promise<void>;
-  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+  /**
+   * Replaces stored history for `replaceScopes` when provided (an empty array
+   * appends without deleting); otherwise replaces the scopes present in
+   * `snapshots` (legacy behavior).
+   */
+  importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
+  ): Promise<void>;
+  /**
+   * Staged snapshot import: accumulate per-batch payloads without modifying live
+   * history, then replace every touched scope/board type in a single DB
+   * transaction at commit. Throws `SnapshotImportSessionNotFoundError` when the
+   * session is missing, expired or owned by another user, and
+   * `SnapshotImportSessionLimitError` when the session caps are exceeded.
+   */
+  createBoardSnapshotImportSession(sessionId: string, userId: string, now?: number): Promise<void>;
+  stageBoardSnapshotImportBatch(
+    sessionId: string,
+    userId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes: string[] | undefined,
+    now?: number,
+  ): Promise<void>;
+  getBoardSnapshotImportSession(
+    sessionId: string,
+    userId: string,
+    now?: number,
+  ): Promise<{ scopes: string[] } | null>;
+  commitBoardSnapshotImportSession(sessionId: string, userId: string, now?: number): Promise<void>;
+  abortBoardSnapshotImportSession(sessionId: string, userId: string): Promise<void>;
 
   // Sprint ceremony
   getSprintState(scopeCircleId?: string): Promise<SprintStateEntity | null>;
@@ -301,9 +430,20 @@ export interface DbClient {
     scopeCircleId?: string,
   ): Promise<boolean>;
 
-  // Sprint well-being (raw answers stay on the server; only aggregates leave)
-  getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]>;
-  submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void>;
+  // Sprint well-being (scoped by `scopeCircleId`: sprint ids are only unique per scope)
+  getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]>;
+  /** Whether `userId` already has a response for (scope, sprint). */
+  hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean>;
+  submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void>;
 
   // Per-user attributed retrospective contributions (revealed when the sprint closes).
   // Scoped by `scopeCircleId`: sprint ids are only unique per scope, so the
@@ -344,16 +484,6 @@ export interface DbClient {
   importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }>;
 
   // Auth sessions
-  migrateLegacyScopes(rootScopeId: string): Promise<void>;
-  /** True when pre-upgrade `'root'` rows still need POST /api/migrate-legacy-scopes. */
-  hasPendingLegacyScopes(rootScopeId: string): Promise<boolean>;
-  /**
-   * One-row-per-scope tables where a legacy `'root'` row is shadowed by a
-   * real-root row. The migration preserves the legacy row for rollback safety,
-   * so it must be reconciled manually rather than being served.
-   */
-  findStrandedLegacyScopes(rootScopeId: string): Promise<string[]>;
-
   createSession(session: SessionRecord): Promise<void>;
   getSession(idHash: string): Promise<SessionRecord | null>;
   touchSession(idHash: string, lastSeenAt: string): Promise<void>;
@@ -366,6 +496,18 @@ export interface DbClient {
   deleteAccessRole(roleId: string): Promise<void>;
   importAccessRoles(roles: AccessRoleEntity[]): Promise<void>;
   listAccessGrants(userId?: string): Promise<AccessGrantEntity[]>;
+  /**
+   * Whether an allow Owner grant exists at the workspace root, including the
+   * legacy `'root'` sentinel. Targeted existence query so the zero-grant
+   * access-state path does not load the whole grants table.
+   */
+  hasOwnerAccessGrant(rootScopeId: string): Promise<boolean>;
+  /**
+   * Count legacy auto-provisioned Member grants at the workspace root (created
+   * by `system`). Used by the startup audit when strict provisioning is enabled
+   * so grants written by older replicas during a rolling deploy are surfaced.
+   */
+  countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number>;
   upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity>;
   deleteAccessGrant(grantId: string): Promise<void>;
   importAccessGrants(grants: AccessGrantEntity[]): Promise<void>;

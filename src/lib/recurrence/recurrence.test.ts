@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   adjustSeriesForAnchorMove,
+  completionPending,
+  completionNextAfterPending,
+  countsFromCompletion,
+  doneTaskRecurrenceConversion,
   dueDateForOccurrence,
   expandSeriesForRange,
   filterWorkflowTasks,
   firstRuleDate,
-  isOccurrence,
   isOccurrenceDate,
   isSeriesTemplate,
   matchesRule,
@@ -17,6 +20,7 @@ import {
   repairDateKey,
   ruleSummary,
 } from './engine';
+import { isOwnedOccurrence, isSeriesStopTransition, resolveDoneRecurrenceAnchor, resolveDoneRecurrenceCompletion } from './done-series';
 import type { Task } from '@/hooks/useTasks';
 
 function makeSeries(overrides: Partial<Task> = {}): Task {
@@ -260,8 +264,6 @@ describe('recurrence classification', () => {
   it('distinguishes series templates from exceptions', () => {
     expect(isSeriesTemplate(makeSeries())).toBe(true);
     expect(isSeriesTemplate(makeException('2026-03-02'))).toBe(false);
-    expect(isOccurrence(makeException('2026-03-02'))).toBe(true);
-    expect(isOccurrence(makeSeries())).toBe(false);
   });
 
   it('stops expanding a Done series template without exposing it as a task', () => {
@@ -271,6 +273,16 @@ describe('recurrence classification', () => {
     expect(filterWorkflowTasks([doneSeries])).toEqual([]);
     expect(expandSeriesForRange(doneSeries, [], '2026-03-01', '2026-03-31')).toEqual([]);
     expect(nextOccurrenceDate(doneSeries, '2026-03-01')).toBeNull();
+  });
+
+  it('stops expanding a Dropped or Archived series template', () => {
+    for (const triageStatus of ['Dropped', 'Archived'] as const) {
+      const terminalSeries = makeSeries({ triageStatus });
+
+      expect(expandSeriesForRange(terminalSeries, [], '2026-03-01', '2026-03-31')).toEqual([]);
+      expect(isOccurrenceDate(terminalSeries, '2026-03-02')).toBe(false);
+      expect(nextOccurrenceDate(terminalSeries, '2026-03-01')).toBeNull();
+    }
   });
 
   it('hides templates and their descendants from workflow views', () => {
@@ -355,5 +367,550 @@ describe('occurrence id parsing and validation', () => {
 
     const deleted = makeSeries({ deletedAt: 1 });
     expect(isOccurrenceDate(deleted, '2026-03-09')).toBe(false);
+  });
+});
+
+describe('repeat after completion', () => {
+  const EVERY_21 = { type: 'afterCompletion' as const, every: 21 };
+
+  function localNoon(key: string): number {
+    const [year, month, day] = key.split('-').map(Number);
+    return new Date(year, month - 1, day, 12, 0, 0, 0).getTime();
+  }
+
+  function completionSeries(overrides: Partial<Task> = {}): Task {
+    return makeSeries({
+      id: 'haircut',
+      title: 'Haircut',
+      plannedDate: '2026-12-19',
+      recurrence: EVERY_21,
+      ...overrides,
+    });
+  }
+
+  function cut(
+    occurrenceDate: string,
+    doneOn: string | null,
+    overrides: Partial<Task> = {},
+  ): Task {
+    return makeException(occurrenceDate, {
+      id: occurrenceId('haircut', occurrenceDate),
+      plannedDate: occurrenceDate,
+      seriesId: 'haircut',
+      occurrenceDate,
+      triageStatus: doneOn ? 'Done' : 'Ready',
+      completedAt: doneOn ? localNoon(doneOn) : undefined,
+      ...overrides,
+    });
+  }
+
+  function pendingDate(series: Task, exceptions: Task[]): string | null {
+    const pending = completionPending(series, exceptions);
+    return pending ? pending.task.plannedDate ?? pending.occurrenceDate : null;
+  }
+
+  it('normalizes and parses a completion rule only', () => {
+    const rule = normalizeRecurrence(EVERY_21, '2026-12-19');
+    expect(rule).toEqual(EVERY_21);
+    expect(countsFromCompletion(rule)).toBe(true);
+    expect(parseStoredRecurrence('{"type":"afterCompletion","every":21}')).toEqual(EVERY_21);
+    // Older readers reject this unknown type, and the retired `from` encoding
+    // must never be silently reinterpreted as a scheduled daily series.
+    expect(
+      parseStoredRecurrence('{"type":"daily","every":21,"from":"completion"}'),
+    ).toBeNull();
+    expect(() =>
+      normalizeRecurrence(
+        { type: 'daily', every: 21, from: 'completion' } as unknown as ReturnType<
+          typeof normalizeRecurrence
+        >,
+        '2026-12-19',
+      ),
+    ).toThrow(/from/);
+    expect(ruleSummary(EVERY_21)).toBe('Every 21 days after completion');
+    expect(ruleSummary({ type: 'afterCompletion', every: 1 })).toBe(
+      'Every day after completion',
+    );
+  });
+
+  it('first pending is the series anchor', () => {
+    const series = completionSeries();
+    expect(completionPending(series, [])).toMatchObject({
+      kind: 'occurrence',
+      occurrenceDate: '2026-12-19',
+    });
+    expect(pendingDate(series, [])).toBe('2026-12-19');
+  });
+
+  it('counts from the day a task was completed, late or early', () => {
+    const series = completionSeries();
+    expect(pendingDate(series, [cut('2026-12-19', '2026-12-28')])).toBe('2027-01-18');
+    expect(pendingDate(series, [cut('2026-12-19', '2026-12-15')])).toBe('2027-01-05');
+  });
+
+  it('can produce the next date before the series anchor when done early', () => {
+    const series = completionSeries({
+      plannedDate: '2027-01-01',
+      recurrence: { type: 'afterCompletion', every: 2 },
+    });
+    expect(pendingDate(series, [cut('2027-01-01', '2026-12-28')])).toBe('2026-12-30');
+    const items = expandSeriesForRange(series, [cut('2027-01-01', '2026-12-28')], '2026-12-28', '2026-12-30');
+    expect(items.map((item) => item.plannedDate)).toEqual(['2026-12-30']);
+  });
+
+  it('skips a date already used by an exception', () => {
+    const series = completionSeries({ plannedDate: '2027-01-18' });
+    expect(pendingDate(series, [cut('2027-01-18', '2026-12-28')])).toBe('2027-01-19');
+  });
+
+  it('stops after the first occurrence when until equals the anchor', () => {
+    const series = completionSeries({
+      plannedDate: '2027-01-01',
+      recurrence: { type: 'afterCompletion', every: 2, until: '2027-01-01' },
+    });
+    expect(pendingDate(series, [])).toBe('2027-01-01');
+    expect(pendingDate(series, [cut('2027-01-01', '2026-12-28')])).toBeNull();
+  });
+
+  it('returns to the pending date on un-complete', () => {
+    const series = completionSeries();
+    const done = cut('2026-12-19', '2026-12-28');
+    expect(pendingDate(series, [done])).toBe('2027-01-18');
+    expect(pendingDate(series, [{ ...done, triageStatus: 'Ready', completedAt: undefined }])).toBe(
+      '2026-12-19',
+    );
+  });
+
+  it('advances past a skipped occurrence from its own date', () => {
+    const series = completionSeries();
+    const skipped = cut('2026-12-19', null, { triageStatus: 'Dropped', deletedAt: 1 });
+    expect(pendingDate(series, [skipped])).toBe('2027-01-09');
+  });
+
+  it('keeps a deleted done occurrence counting from the day it was done', () => {
+    const series = completionSeries();
+    const deletedDone = cut('2026-12-19', '2026-12-28', { deletedAt: 1 });
+    expect(pendingDate(series, [deletedDone])).toBe('2027-01-18');
+  });
+
+  it('returns a moved pending exception at its own date', () => {
+    const series = completionSeries();
+    const moved = cut('2026-12-19', null, { plannedDate: '2026-12-30' });
+    const pending = completionPending(series, [moved]);
+    expect(pending?.kind).toBe('exception');
+    expect(pending?.task.plannedDate).toBe('2026-12-30');
+  });
+
+  it('picks the earliest occurrence date among several undone exceptions', () => {
+    const series = completionSeries();
+    const second = cut('2027-01-18', null, { plannedDate: '2027-01-20' });
+    const first = cut('2026-12-19', null);
+    expect(completionPending(series, [second, first])?.task.id).toBe(first.id);
+  });
+
+  it('ends before the next date when until is earlier', () => {
+    const series = completionSeries({
+      recurrence: { type: 'afterCompletion', every: 21, until: '2027-01-17' },
+    });
+    expect(pendingDate(series, [cut('2026-12-19', '2026-12-28')])).toBeNull();
+  });
+
+  it('uses the newest duplicate exception row', () => {
+    const series = completionSeries();
+    const older = cut('2026-12-19', null, { updatedAt: 1 });
+    const newer = cut('2026-12-19', '2026-12-28', { updatedAt: 2 });
+    expect(pendingDate(series, [older, newer])).toBe('2027-01-18');
+    expect(pendingDate(series, [newer, older])).toBe('2027-01-18');
+  });
+
+  it('accepts only the pending date for materialisation', () => {
+    const series = completionSeries();
+    const done = cut('2026-12-19', '2026-12-28');
+    expect(isOccurrenceDate(series, '2026-12-19', [done])).toBe(false);
+    expect(isOccurrenceDate(series, '2027-01-18', [done])).toBe(true);
+    expect(isOccurrenceDate(series, '2027-02-08', [done])).toBe(false);
+  });
+
+  it('shows the pending occurrence in its range and projects later dates when asked', () => {
+    const series = completionSeries();
+    const pendingOnly = expandSeriesForRange(series, [], '2026-12-01', '2027-02-28');
+    expect(pendingOnly.map((item) => item.plannedDate)).toEqual(['2026-12-19']);
+    expect(pendingOnly[0].projected).toBeUndefined();
+
+    const projected = expandSeriesForRange(series, [], '2026-12-28', '2027-02-28', {
+      projectFrom: '2026-12-28',
+    });
+    expect(projected.map((item) => item.plannedDate)).toEqual([
+      '2027-01-09',
+      '2027-01-30',
+      '2027-02-20',
+    ]);
+    expect(projected.every((item) => item.projected === true)).toBe(true);
+    expect(projected[0].pendingId).toBe(occurrenceId('haircut', '2026-12-19'));
+  });
+
+  it('shows an overdue pending occurrence on today when a today key is given', () => {
+    const series = completionSeries();
+    const items = expandSeriesForRange(series, [], '2026-12-28', '2027-01-03', {
+      today: '2026-12-28',
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0].plannedDate).toBe('2026-12-28');
+    expect(items[0].occurrenceDate).toBe('2026-12-19');
+  });
+
+  it('shows an overdue pending exception on today when a today key is given', () => {
+    const series = completionSeries();
+    const pendingException = cut('2026-12-19', null);
+    const items = expandSeriesForRange(
+      series,
+      [pendingException],
+      '2026-12-28',
+      '2027-01-03',
+      { today: '2026-12-28' },
+    );
+    expect(items.map((item) => item.plannedDate)).toEqual(['2026-12-28']);
+    expect(items[0].id).toBe(pendingException.id);
+    expect(items[0].occurrenceDate).toBe('2026-12-19');
+  });
+
+  it('leaves a pending exception moved to Unscheduled out of day columns', () => {
+    const series = completionSeries();
+    const unscheduled = cut('2026-12-19', null, { plannedDate: null });
+    const items = expandSeriesForRange(
+      series,
+      [unscheduled],
+      '2026-12-28',
+      '2027-01-03',
+      { today: '2026-12-28' },
+    );
+    expect(items.find((item) => item.id === unscheduled.id)).toBeUndefined();
+  });
+
+  it('does not let an unscheduled pending exception stale date hide projections', () => {
+    const series = completionSeries({
+      plannedDate: '2027-01-18',
+      recurrence: { type: 'afterCompletion', every: 7 },
+    });
+    const today = '2026-12-28';
+    const unscheduled = cut('2027-01-18', null, { plannedDate: null });
+    const items = expandSeriesForRange(
+      series,
+      [unscheduled],
+      today,
+      '2027-01-31',
+      { today, projectFrom: today },
+    );
+    expect(completionNextAfterPending(series, [unscheduled], today)).toBe('2027-01-04');
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2027-01-04',
+      '2027-01-11',
+      '2027-01-25',
+    ]);
+    expect(items.every((item) => item.projected === true)).toBe(true);
+  });
+
+  it('anchors overdue projections on today and never duplicates the pending day', () => {
+    const series = completionSeries();
+    const items = expandSeriesForRange(series, [], '2026-12-28', '2027-02-28', {
+      today: '2026-12-28',
+      projectFrom: '2026-12-28',
+    });
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2026-12-28',
+      '2027-01-18',
+      '2027-02-08',
+    ]);
+    expect(items[0].projected).toBeUndefined();
+    expect(items.slice(1).every((item) => item.projected === true)).toBe(true);
+    expect(items[1].plannedDate).toBe(completionNextAfterPending(series, [], '2026-12-28'));
+
+    const daily = completionSeries({
+      recurrence: { type: 'afterCompletion', every: 1 },
+    });
+    const dailyItems = expandSeriesForRange(daily, [], '2026-12-28', '2026-12-31', {
+      today: '2026-12-28',
+      projectFrom: '2026-12-28',
+    });
+    expect(dailyItems.map((item) => item.plannedDate)).toEqual([
+      '2026-12-28',
+      '2026-12-29',
+      '2026-12-30',
+      '2026-12-31',
+    ]);
+  });
+
+  it('resolves the next occurrence from exception history', () => {
+    const series = completionSeries();
+    const done = cut('2026-12-19', '2026-12-28');
+    expect(nextOccurrenceDate(series, '2026-12-28', [done])).toBe('2027-01-18');
+    expect(nextOccurrenceDate(series, '2026-12-28', [])).toBe('2026-12-19');
+  });
+
+  it('previews the next date after completing the pending one today', () => {
+    const series = completionSeries();
+    expect(completionNextAfterPending(series, [], '2026-12-28')).toBe('2027-01-18');
+  });
+
+  it('previews the next date for a draft series without an id', () => {
+    const draft = completionSeries({ id: '', plannedDate: '2026-12-28' });
+    expect(completionNextAfterPending(draft, [], '2026-12-28')).toBe('2027-01-18');
+  });
+
+  it('falls back to terminationDate for a legacy Done occurrence', () => {
+    const series = completionSeries();
+    const legacy = cut('2026-12-19', null, {
+      triageStatus: 'Done',
+      completedAt: undefined,
+      terminationDate: localNoon('2026-12-28'),
+    });
+    expect(pendingDate(series, [legacy])).toBe('2027-01-18');
+  });
+
+  it('projects a future pending completion repeat from its planned date like the preview', () => {
+    const series = completionSeries({ plannedDate: '2027-01-05' });
+    const today = '2026-12-28';
+    const items = expandSeriesForRange(series, [], today, '2027-01-31', {
+      today,
+      projectFrom: today,
+    });
+    expect(items.map((item) => item.plannedDate)).toEqual(['2027-01-05', '2027-01-26']);
+    expect(items[1].plannedDate).toBe(completionNextAfterPending(series, [], today));
+  });
+
+  it('never projects dates at or before a future pending occurrence', () => {
+    const series = completionSeries({
+      plannedDate: '2027-01-05',
+      recurrence: { type: 'afterCompletion', every: 2 },
+    });
+    const today = '2026-12-28';
+    const items = expandSeriesForRange(series, [], today, '2027-01-10', {
+      today,
+      projectFrom: today,
+    });
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2027-01-05',
+      '2027-01-07',
+      '2027-01-09',
+    ]);
+  });
+
+  it('does not duplicate the pending card when a future pending repeat is projected', () => {
+    const series = completionSeries({
+      plannedDate: '2027-01-04',
+      recurrence: { type: 'afterCompletion', every: 7 },
+    });
+    const today = '2026-12-28';
+    const items = expandSeriesForRange(series, [], today, '2027-01-17', {
+      today,
+      projectFrom: today,
+    });
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2027-01-04',
+      '2027-01-11',
+    ]);
+    expect(items[1].plannedDate).toBe(completionNextAfterPending(series, [], today));
+  });
+
+  it('projects the preview date for a future pending occurrence', () => {
+    const series = completionSeries({ plannedDate: '2027-01-18' });
+    const today = '2026-12-28';
+    const items = expandSeriesForRange(series, [], today, '2027-02-28', {
+      today,
+      projectFrom: today,
+    });
+    expect(items.map((item) => item.plannedDate)).toEqual([
+      '2027-01-18',
+      '2027-02-08',
+    ]);
+    expect(items[1].plannedDate).toBe(completionNextAfterPending(series, [], today));
+  });
+});
+
+describe('a done task that is given a rule', () => {
+  const AFTER_21 = { type: 'afterCompletion' as const, every: 21 };
+
+  function localNoon(key: string): number {
+    const [year, month, day] = key.split('-').map(Number);
+    return new Date(year, month - 1, day, 12, 0, 0, 0).getTime();
+  }
+
+  function donePlain(overrides: Partial<Task> = {}): Task {
+    const completedAt = localNoon('2026-12-28');
+    return makeSeries({
+      id: 'haircut',
+      title: 'Haircut',
+      plannedDate: '2026-12-19',
+      recurrence: null,
+      seriesId: null,
+      occurrenceDate: null,
+      triageStatus: 'Done',
+      completedAt,
+      terminationDate: completedAt,
+      ...overrides,
+    });
+  }
+
+  it('keeps the task done in an exception and counts completion from the done day', () => {
+    const timer = [{ startTime: 1, endTime: 2 }];
+    const task = donePlain({ timer });
+    const conversion = doneTaskRecurrenceConversion(task, AFTER_21, '2026-12-19');
+    expect(conversion).not.toBeNull();
+    expect(conversion!.seriesPatch).toMatchObject({
+      recurrence: AFTER_21,
+      plannedDate: '2026-12-19',
+      seriesId: null,
+      occurrenceDate: null,
+      triageStatus: 'Ready',
+      completedAt: undefined,
+      terminationDate: undefined,
+      timer: [],
+    });
+    expect(conversion!.exception).toMatchObject({
+      id: 'haircut:2026-12-19',
+      seriesId: 'haircut',
+      occurrenceDate: '2026-12-19',
+      plannedDate: '2026-12-19',
+      recurrence: null,
+      triageStatus: 'Done',
+      completedAt: task.completedAt,
+      createdAt: task.createdAt,
+      timer,
+    });
+    const series = { ...task, ...conversion!.seriesPatch } as Task;
+    expect(completionPending(series, [conversion!.exception])?.occurrenceDate).toBe(
+      '2027-01-18',
+    );
+  });
+
+  it('counts from the occurrence date when the done task has no completion timestamp', () => {
+    const task = donePlain({ completedAt: undefined, terminationDate: undefined });
+    const conversion = doneTaskRecurrenceConversion(task, AFTER_21, '2026-12-19')!;
+    expect(conversion.exception.completedAt).toBeUndefined();
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    expect(completionPending(series, [conversion.exception])?.occurrenceDate).toBe('2027-01-09');
+  });
+
+  it('stays done with a fixed-date rule and keeps the calendar cadence', () => {
+    const task = donePlain();
+    const conversion = doneTaskRecurrenceConversion(
+      task,
+      { type: 'daily', every: 7, until: '2027-01-02' },
+      '2026-12-19',
+    )!;
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    const items = expandSeriesForRange(series, [conversion.exception], '2026-12-19', '2027-01-02');
+    expect(items.map((item) => item.plannedDate).sort()).toEqual([
+      '2026-12-19',
+      '2026-12-26',
+      '2027-01-02',
+    ]);
+  });
+
+  it('keeps its day when the fixed rule skips its anchor date', () => {
+    const task = donePlain();
+    const conversion = doneTaskRecurrenceConversion(
+      task,
+      { type: 'monthly', day: 5 },
+      '2026-12-19',
+    )!;
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    const items = expandSeriesForRange(series, [conversion.exception], '2026-12-19', '2027-02-28');
+    expect(items.map((item) => item.plannedDate).sort()).toEqual([
+      '2026-12-19',
+      '2027-01-05',
+      '2027-02-05',
+    ]);
+  });
+
+  it('resolves the anchor from the planned date, completion day, then today', () => {
+    const today = new Date(2026, 11, 29, 12, 0, 0, 0);
+    expect(
+      resolveDoneRecurrenceAnchor(
+        { plannedDate: '2026-12-19', completedAt: '2026-12-28T12:00:00Z' },
+        today,
+      ),
+    ).toBe('2026-12-19');
+    expect(
+      resolveDoneRecurrenceAnchor(
+        { plannedDate: '2026-02-30', completedAt: '2026-12-28T12:00:00Z' },
+        today,
+      ),
+    ).toBe('2026-12-28');
+    expect(
+      resolveDoneRecurrenceAnchor({ terminationDate: '2026-12-27T12:00:00Z' }, today),
+    ).toBe('2026-12-27');
+    expect(resolveDoneRecurrenceAnchor({}, today)).toBe('2026-12-29');
+  });
+
+  it('treats blank or invalid completion timestamps as absent', () => {
+    expect(
+      resolveDoneRecurrenceCompletion('', '2026-12-28T12:00:00Z'),
+    ).toEqual({
+      completedAt: '2026-12-28T12:00:00Z',
+      terminationDate: '2026-12-28T12:00:00Z',
+    });
+    expect(resolveDoneRecurrenceCompletion('not-a-date', null)).toEqual({
+      completedAt: null,
+      terminationDate: null,
+    });
+  });
+
+  it('returns null for active tasks and occurrences', () => {
+    expect(
+      doneTaskRecurrenceConversion(
+        donePlain({ triageStatus: 'Ready', completedAt: undefined }),
+        AFTER_21,
+        '2026-12-19',
+      ),
+    ).toBeNull();
+    expect(
+      doneTaskRecurrenceConversion(donePlain({ seriesId: 'other' }), AFTER_21, '2026-12-19'),
+    ).toBeNull();
+  });
+
+  it('leaves an already-recurring done template (stopped series) untouched', () => {
+    expect(
+      doneTaskRecurrenceConversion(
+        donePlain({ recurrence: { type: 'daily', every: 1 } }),
+        AFTER_21,
+        '2026-12-19',
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('stopping a series template', () => {
+  const template = {
+    recurrence: { type: 'daily' as const, every: 1 },
+    seriesId: null,
+    triageStatus: 'Ready',
+  };
+
+  it('clears the rule when a live template moves to a terminal status', () => {
+    expect(isSeriesStopTransition(template, 'Done')).toBe(true);
+    expect(isSeriesStopTransition(template, 'Dropped')).toBe(true);
+    expect(isSeriesStopTransition(template, 'Archived')).toBe(true);
+  });
+
+  it('clears a rule left on a terminal task that is then marked Done', () => {
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Dropped' }, 'Done')).toBe(true);
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Archived' }, 'Done')).toBe(true);
+  });
+
+  it('does not treat resume, non-templates or already-stopped rows as a stop', () => {
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Done' }, 'Ready')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Done' }, 'Dropped')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, recurrence: null }, 'Done')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, seriesId: 's' }, 'Done')).toBe(false);
+    expect(isSeriesStopTransition(template, 'Ready')).toBe(false);
+    expect(isSeriesStopTransition(template, 'WIP')).toBe(false);
+  });
+
+  it('only accepts an occurrence owned by the same series and date', () => {
+    const occurrence = { seriesId: 's', occurrenceDate: '2026-03-02' };
+    expect(isOwnedOccurrence(occurrence, 's', '2026-03-02')).toBe(true);
+    expect(isOwnedOccurrence(occurrence, 'other', '2026-03-02')).toBe(false);
+    expect(isOwnedOccurrence(occurrence, 's', '2026-03-09')).toBe(false);
   });
 });

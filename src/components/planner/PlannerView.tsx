@@ -15,6 +15,7 @@ import {
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 import { addDaysToKey, addWeeks, combineDateKeyAndTime, parseDateKey, startOfDay, weekDateKeys } from '@/lib/planner/dates';
 import { compareDayOrder } from '@/lib/planner/position';
+import { formatDayLabel } from '@/lib/planner/format';
 import { plannerPlacementDate } from '@/lib/planner/placement';
 import { edgeDropDate, type WeekDirection } from '@/lib/planner/drop';
 import type { Task } from '@/hooks/useTasks';
@@ -36,7 +37,8 @@ import { RecurringStrip } from './RecurringStrip';
 import { QuickAddTaskDialog, type QuickAddTaskInput } from './QuickAddTaskDialog';
 import { TaskColorPalette } from './TaskColorPalette';
 import { useWorkspaceTaxonomy } from '@/hooks/useWorkspaceTaxonomy';
-import { expandSeriesForRange, isOccurrence, isSeriesTemplate } from '@/lib/recurrence/engine';
+import { completionNextAfterDone, completionPending, completionPendingPlannedDate, countsFromCompletion, expandSeriesForRange, groupExceptionsBySeries, isSeriesTemplate, parseOccurrenceId } from '@/lib/recurrence/engine';
+import { isTerminalTask } from '@/lib/sprint-types';
 import type { Filters } from '@/components/FilterControls';
 import { getDefaultFilters, mergeViewFilters, taskMatchesFilters, validateFilters } from '@/lib/filter-merge';
 import { loadFiltersFromSessionStorage, subscribeToFilterChanges } from '@/lib/filter-storage';
@@ -185,21 +187,10 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     [circles, rawRootTasks, displayFilters],
   );
 
-  const recurrenceExceptions = React.useMemo(
-    () => allTasks.filter((task) => isOccurrence(task)),
+  const exceptionsBySeries = React.useMemo(
+    () => groupExceptionsBySeries(allTasks),
     [allTasks],
   );
-
-  const exceptionsBySeries = React.useMemo(() => {
-    const map = new Map<string, Task[]>();
-    for (const exception of recurrenceExceptions) {
-      if (!exception.seriesId) continue;
-      const list = map.get(exception.seriesId);
-      if (list) list.push(exception);
-      else map.set(exception.seriesId, [exception]);
-    }
-    return map;
-  }, [recurrenceExceptions]);
 
   const plainRootTasks = React.useMemo(
     () => rawRootTasks.filter(
@@ -212,9 +203,22 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     const byIdByDay = new Map<string, Map<string, Task>>();
     for (const day of days) byIdByDay.set(day, new Map());
 
+    // Exceptions (materialised occurrences) are already in `plainRootTasks`,
+    // placed by their effective day (completion day for done cards). Remember
+    // them so expansion does not add the same card a second time on its
+    // original planned date.
+    const placedIds = new Set<string>();
     for (const task of plainRootTasks) {
       const placement = plannerPlacementDate(task);
-      if (placement) byIdByDay.get(placement)?.set(task.id, task);
+      const dayTasks = placement ? byIdByDay.get(placement) : undefined;
+      if (dayTasks) {
+        dayTasks.set(task.id, task);
+        placedIds.add(task.id);
+      } else if (task.triageStatus === 'Done') {
+        // A Done exception lives on its completion day (possibly outside this
+        // week), so expansion must not re-add it at its original planned date.
+        placedIds.add(task.id);
+      }
     }
 
     const weekStart = days[0];
@@ -222,15 +226,18 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     if (weekStart && weekEnd) {
       for (const series of seriesTemplates) {
         // Expand once over the whole week instead of once per day; each
-        // expansion scans the series' own exceptions.
+        // expansion scans the series' own exceptions. Completion-based series
+        // also show overdue pending items on today and project later dates.
         const occurrences = expandSeriesForRange(
           series,
           exceptionsBySeries.get(series.id) ?? [],
           weekStart,
           weekEnd,
+          { today, projectFrom: today },
         );
 
         for (const occurrence of occurrences) {
+          if (placedIds.has(occurrence.id)) continue;
           if (occurrence.plannedDate) {
             byIdByDay.get(occurrence.plannedDate)?.set(occurrence.id, occurrence);
           }
@@ -244,7 +251,7 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     }
 
     return result;
-  }, [days, exceptionsBySeries, plainRootTasks, seriesTemplates]);
+  }, [days, exceptionsBySeries, plainRootTasks, seriesTemplates, today]);
 
   const unscheduled = React.useMemo(
     () => plainRootTasks
@@ -273,7 +280,13 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
   const resolveTaskId = React.useCallback(async (task: Task): Promise<string | null> => {
     if (task.seriesId && task.occurrenceDate && !allTasks.some((candidate) => candidate.id === task.id)) {
-      return materializeRecurringOccurrence(task.seriesId, task.occurrenceDate);
+      // A pending completion repeat shown on today keeps its original
+      // occurrence date; carry that display date into the materialised row.
+      const overrides: Partial<Task> =
+        task.plannedDate && task.plannedDate !== task.occurrenceDate
+          ? { plannedDate: task.plannedDate }
+          : {};
+      return materializeRecurringOccurrence(task.seriesId, task.occurrenceDate, overrides);
     }
     return task.id;
   }, [allTasks, materializeRecurringOccurrence]);
@@ -293,10 +306,75 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     if (id) setSelectedTaskId(id);
   }, [resolveTaskId]);
 
+  const showUndoToast = React.useCallback((title: string, undo: () => void) => {
+    toast({
+      title,
+      action: (
+        <ToastAction
+          altText="Undo"
+          onClick={undo}
+        >
+          Undo
+        </ToastAction>
+      ),
+    });
+  }, [toast]);
+
+  const openProjectedTask = React.useCallback(async (task: Task) => {
+    if (!task.projected || !task.pendingId) return;
+    const existing = allTasks.find((candidate) => candidate.id === task.pendingId);
+    if (existing) {
+      await openTask(existing);
+      return;
+    }
+    const occurrence = parseOccurrenceId(task.pendingId);
+    if (!occurrence) return;
+    const series = allTasks.find((candidate) => candidate.id === occurrence.seriesId);
+    if (!series) return;
+    const pending = completionPending(series, exceptionsBySeries.get(series.id) ?? []);
+    if (!pending) return;
+    // Resolve through the single openTask/resolveTaskId path so the pending
+    // display date and materialisation rules cannot drift from TaskRow clicks.
+    await openTask({
+      ...pending.task,
+      plannedDate: completionPendingPlannedDate(pending, today),
+    });
+  }, [allTasks, exceptionsBySeries, openTask, today]);
+
   const toggleTaskDone = React.useCallback(async (task: Task) => {
     const id = await resolveTaskId(task);
-    if (id) await toggleDone(id);
-  }, [resolveTaskId, toggleDone]);
+    if (!id) return;
+    const current = allTasks.find((candidate) => candidate.id === id) ?? task;
+    // `toggleDone` activates an inactive row (Done/Dropped/Archived) instead of
+    // completing it, so only show the "Done. Next" toast when it became Done.
+    const becameDone = !isTerminalTask(current);
+    await toggleDone(id);
+
+    if (becameDone && task.seriesId) {
+      const series = allTasks.find((candidate) => candidate.id === task.seriesId);
+      if (series && countsFromCompletion(series.recurrence)) {
+        const exceptions = (exceptionsBySeries.get(series.id) ?? []).filter(
+          (candidate) => candidate.id !== id,
+        );
+        const nextDate = completionNextAfterDone(
+          series,
+          exceptions,
+          { ...current, id },
+          task.occurrenceDate ?? '',
+          Date.now(),
+        );
+        if (nextDate) {
+          const locale = typeof document !== 'undefined' ? document.documentElement.lang : undefined;
+          showUndoToast(
+            t('planner.repeatDoneNext', { date: formatDayLabel(nextDate, locale) }),
+            () => {
+              void toggleDone(id);
+            },
+          );
+        }
+      }
+    }
+  }, [allTasks, exceptionsBySeries, resolveTaskId, showUndoToast, t, toggleDone]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -327,20 +405,6 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
     });
   }, [allTasks.length, bulkCarryOverPlannedTasks, restoreTaskSnapshots, t, today, toast]);
 
-
-  const showUndoToast = React.useCallback((title: string, undo: () => void) => {
-    toast({
-      title,
-      action: (
-        <ToastAction
-          altText="Undo"
-          onClick={undo}
-        >
-          Undo
-        </ToastAction>
-      ),
-    });
-  }, [toast]);
 
   const handleCreateQuickTask = React.useCallback(async (input: QuickAddTaskInput) => {
     const plannedDate = input.plannedDate ?? newTaskDate;
@@ -501,6 +565,7 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
             users={users}
             onQuickAdd={(date) => setNewTaskDate(date)}
             onOpen={(task) => void openTask(task)}
+            onOpenProjected={(task) => void openProjectedTask(task)}
             onToggleDone={(task) => void toggleTaskDone(task)}
             onContextMenu={openMenu}
             onDropTaskId={(taskId, date) => void updatePlannedDate(taskId, date)}
@@ -529,6 +594,7 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
         <RecurringStrip
           series={seriesTemplates}
+          exceptionsBySeries={exceptionsBySeries}
           onOpen={(task) => void openTask(task)}
           onStop={(task) => {
             void stopRecurrence(task.id).then(() => toast({ title: `Stopped repeating “${task.title}”` }));

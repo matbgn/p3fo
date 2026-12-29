@@ -1,4 +1,5 @@
 import type {
+  BoardSnapshot,
   BoardSnapshotSummary,
   BoardSnapshotTrigger,
   BoardSnapshotType,
@@ -10,15 +11,163 @@ import type {
   FertilizationCard,
 } from './persistence-types';
 import { migrateOfflineVotes } from './board-migrations.js';
+import { maskAnonymousComments } from './card-comments.js';
+import { isCardAnonymous } from './board-cards.js';
+import { resolveColumnOrder } from './column-order.js';
 import { CURRENT_SCHEMA_VERSION } from './schema-version.js';
 
 export const MAX_SNAPSHOTS_PER_BOARD = 25;
 export const MAX_SNAPSHOT_TITLE_LENGTH = 120;
 export const MAX_SNAPSHOT_PAYLOAD_BYTES = 5 * 1024 * 1024; // server reject
 export const MAX_SNAPSHOT_TOTAL_BYTES = 3 * 1024 * 1024; // browser budget
+// Snapshot import request limits shared by the server schema/body parser and
+// the client batcher so tightening one side cannot let the other send an
+// oversized request mid-restore.
+export const MAX_SNAPSHOTS_PER_IMPORT = 1000;
+export const MAX_SCOPES_PER_IMPORT = 1000;
+export const MAX_SNAPSHOT_IMPORT_BODY_BYTES = 10 * 1024 * 1024;
+// Upper bound for the single-response `includeContent` snapshot listing. Above
+// this the route returns summaries and the client fetches content lazily, so a
+// scope's whole history can never be serialized into one blocking response.
+export const MAX_SNAPSHOT_INLINE_CONTENT_BYTES = 16 * 1024 * 1024;
+// Staged restore sessions make a multi-request snapshot restore atomic: batches
+// are accumulated without touching live history, then applied in one DB
+// transaction. Bound their lifetime and size so abandoned sessions cannot grow
+// without limit.
+export const SNAPSHOT_IMPORT_SESSION_TTL_MS = 60 * 60 * 1000;
+export const MAX_SNAPSHOT_IMPORT_SESSION_BYTES = 256 * 1024 * 1024;
+export const MAX_SNAPSHOT_IMPORT_SESSION_BATCHES = 1000;
+
+export const BOARD_SNAPSHOT_TYPES = ['dream', 'fertilization'] as const satisfies readonly BoardSnapshotType[];
+
+/** Raised when a staged snapshot import session is missing, expired or owned by another user. */
+export class SnapshotImportSessionNotFoundError extends Error {
+  constructor() {
+    super('Board snapshot import session not found or expired.');
+    this.name = 'SnapshotImportSessionNotFoundError';
+  }
+}
+
+/** Raised when a staged snapshot import session exceeds its batch or byte cap. */
+export class SnapshotImportSessionLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SnapshotImportSessionLimitError';
+  }
+}
 
 export type BoardSnapshotContent = DreamSnapshotContent | FertilizationSnapshotContent;
 export type AnyBoardEntity = DreamBoardEntity | FertilizationBoardEntity;
+
+/**
+ * Resolve which scopes a snapshot import deletes and which scopes must be
+ * re-pruned after inserting the payload. Shared by the SQLite, Postgres and
+ * browser adapters so the destructive replacement rule cannot drift between
+ * backends. An explicit empty `replaceScopes` list appends without deleting.
+ */
+export function resolveSnapshotImportScopes(
+  snapshots: readonly BoardSnapshot[],
+  replaceScopes?: readonly string[],
+): { replaceScopes: Set<string>; pruneScopes: Set<string> } {
+  const snapshotScopes = snapshots.map(snapshot => snapshot.scopeCircleId ?? 'root');
+  const scopesToReplace = new Set(replaceScopes ?? snapshotScopes);
+  return {
+    replaceScopes: scopesToReplace,
+    pruneScopes: new Set([...scopesToReplace, ...snapshotScopes]),
+  };
+}
+
+/** Parse the persisted `scopes` column of an import session (array or JSON string). */
+export function parseSnapshotImportSessionScopes(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((scope): scope is string => typeof scope === 'string');
+  }
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((scope): scope is string => typeof scope === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A staged import session is usable only by its owner and within the TTL.
+ * Shared by the Postgres and SQLite adapters so the policy cannot drift.
+ */
+export function isSnapshotImportSessionActive<T extends { userId: string; createdAt: unknown }>(
+  session: T | undefined,
+  userId: string,
+  now: number,
+): session is T {
+  return Boolean(session) &&
+    session!.userId === userId &&
+    now - Number(session!.createdAt) <= SNAPSHOT_IMPORT_SESSION_TTL_MS;
+}
+
+/**
+ * Validate a staged batch against the session's batch-count and byte caps and
+ * return the new accumulated byte total. Shared across adapters.
+ */
+export function assertSnapshotImportBatchWithinLimits(
+  batchCount: number,
+  totalBytes: number,
+  payloadBytes: number,
+): number {
+  if (batchCount >= MAX_SNAPSHOT_IMPORT_SESSION_BATCHES) {
+    throw new SnapshotImportSessionLimitError(
+      `Snapshot import session exceeded the maximum of ${MAX_SNAPSHOT_IMPORT_SESSION_BATCHES} batches.`,
+    );
+  }
+  if (totalBytes + payloadBytes > MAX_SNAPSHOT_IMPORT_SESSION_BYTES) {
+    throw new SnapshotImportSessionLimitError(
+      'Staged board snapshot import exceeds the session size limit; restore it in smaller backups.',
+    );
+  }
+  return totalBytes + payloadBytes;
+}
+
+/** Accumulate the scopes touched by a staged import batch. */
+export function accumulateSnapshotImportScopes(
+  storedScopes: readonly string[],
+  snapshots: readonly BoardSnapshot[],
+  replaceScopes?: readonly string[],
+): string[] {
+  const scopes = new Set<string>(storedScopes);
+  for (const snapshot of snapshots) scopes.add(snapshot.scopeCircleId ?? 'root');
+  for (const scope of replaceScopes ?? []) scopes.add(scope);
+  return [...scopes];
+}
+
+export interface SnapshotImportBatchRow {
+  boardType: BoardSnapshotType;
+  payload: unknown;
+}
+
+/**
+ * Merge every staged batch of a session into one entry per board type,
+ * collecting the scopes that must be replaced. Shared by both SQL adapters.
+ */
+export function mergeSnapshotImportBatches(
+  rows: readonly SnapshotImportBatchRow[],
+): Map<BoardSnapshotType, { snapshots: BoardSnapshot[]; replaceScopes: Set<string> }> {
+  const byBoard = new Map<BoardSnapshotType, { snapshots: BoardSnapshot[]; replaceScopes: Set<string> }>();
+  for (const row of rows) {
+    const parsed = (typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload) as {
+      snapshots: BoardSnapshot[];
+      replaceScopes?: string[];
+    };
+    const entry = byBoard.get(row.boardType) ?? { snapshots: [], replaceScopes: new Set<string>() };
+    entry.snapshots.push(...parsed.snapshots);
+    for (const scope of resolveSnapshotImportScopes(parsed.snapshots, parsed.replaceScopes).replaceScopes) {
+      entry.replaceScopes.add(scope);
+    }
+    byBoard.set(row.boardType, entry);
+  }
+  return byBoard;
+}
 
 /** Raised when a snapshot was written by a newer app schema than we support. */
 export class SnapshotSchemaVersionError extends Error {
@@ -86,6 +235,7 @@ export function extractBoardSnapshotContent(
     const dream = board as DreamBoardEntity;
     return {
       columns: dream.columns ?? [],
+      columnOrder: dream.columnOrder,
       cards: dream.cards ?? [],
       groups: dream.groups ?? [],
       hiddenEdition: dream.hiddenEdition ?? false,
@@ -105,6 +255,7 @@ export function extractBoardSnapshotContent(
   const fertilization = board as FertilizationBoardEntity;
   return {
     columns: fertilization.columns ?? [],
+    columnOrder: fertilization.columnOrder,
     cards: fertilization.cards ?? [],
     groups: fertilization.groups ?? [],
     hiddenEdition: fertilization.hiddenEdition ?? false,
@@ -150,6 +301,7 @@ export function mergeSnapshotContentIntoBoard(
     const dreamContent = content as DreamSnapshotContent;
     return {
       ...dreamContent,
+      columnOrder: resolveColumnOrder(dreamContent.columns, dreamContent.columnOrder),
       groups: dreamContent.groups ?? [],
       moderatorId: current.moderatorId,
       isSessionActive: current.isSessionActive,
@@ -161,6 +313,7 @@ export function mergeSnapshotContentIntoBoard(
   const fertilizationContent = content as FertilizationSnapshotContent;
   return {
     ...fertilizationContent,
+    columnOrder: resolveColumnOrder(fertilizationContent.columns, fertilizationContent.columnOrder),
     groups: fertilizationContent.groups ?? [],
     moderatorId: current.moderatorId,
     isSessionActive: current.isSessionActive,
@@ -209,12 +362,13 @@ export function defaultSnapshotTitle(
  */
 export function isCardHiddenFromViewer(
   hiddenEdition: boolean,
-  card: Pick<FertilizationCard, 'authorId' | 'isRevealed'>,
+  card: Pick<FertilizationCard, 'authorId' | 'isRevealed' | 'ownerId'>,
   viewerId: string | null,
 ): boolean {
   if (!hiddenEdition || card.isRevealed) return false;
-  if (card.authorId == null) return true;
-  return card.authorId !== viewerId;
+  const ownerId = card.authorId ?? card.ownerId ?? null;
+  if (ownerId == null) return true;
+  return ownerId !== viewerId;
 }
 
 /**
@@ -260,24 +414,46 @@ export function maskSnapshotContentForViewer(
   viewerId: string | null,
 ): BoardSnapshotContent {
   const cloned = cloneContent(content) as BoardSnapshotContent;
-  if (isSnapshotModerator(currentBoard, viewerId)) return cloned;
+  const maskVisibleCard = (card: FertilizationCard): FertilizationCard => {
+    const withMaskedComments = card.comments?.length
+      ? { ...card, comments: maskAnonymousComments(card.comments) }
+      : card;
+    if (isCardAnonymous(withMaskedComments)) {
+      // Anonymous cards keep internal ownership in shared/raw board data for
+      // editing; masked preview/export content hides it for display.
+      return { ...withMaskedComments, authorId: null, ownerId: null, isAnonymous: true };
+    }
+    return withMaskedComments;
+  };
 
-  const hiddenMode = snapshotHiddenMode(cloned, currentBoard);
-  if (!hiddenMode) return cloned;
-
+  // Moderators and visible-mode snapshots only need anonymous ownership hidden.
+  const hiddenMode =
+    !isSnapshotModerator(currentBoard, viewerId) && snapshotHiddenMode(cloned, currentBoard);
   const cards = cloned.cards as FertilizationCard[];
-  const maskedCards = cards.map(card => {
-    if (!isCardHiddenFromViewer(hiddenMode, card, viewerId)) return card;
+  if (!hiddenMode) {
     return {
-      ...card,
-      content: '',
-      authorId: null,
-      votes: {},
-      offlineVotes: {},
-      linkedCardIds: [],
-      promotedTaskId: null,
-      factTag: undefined,
-    };
+      ...cloned,
+      cards: cards.map(maskVisibleCard),
+    } as BoardSnapshotContent;
+  }
+
+  const maskedCards = cards.map(card => {
+    if (isCardHiddenFromViewer(hiddenMode, card, viewerId)) {
+      return {
+        ...card,
+        content: '',
+        authorId: null,
+        ownerId: null,
+        isAnonymous: true,
+        votes: {},
+        offlineVotes: {},
+        linkedCardIds: [],
+        promotedTaskId: null,
+        factTag: undefined,
+        comments: [],
+      };
+    }
+    return maskVisibleCard(card);
   });
   return { ...cloned, cards: maskedCards } as BoardSnapshotContent;
 }
@@ -327,6 +503,14 @@ export function withSnapshotMetrics<T extends { content: BoardSnapshotContent }>
   };
 }
 
+/**
+ * Column list shared by every board-snapshot summary/full query so a schema
+ * change cannot drift between list, detail and content reads across adapters.
+ */
+export const BOARD_SNAPSHOT_SELECT_COLUMNS =
+  '"id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger", ' +
+  '"schemaVersion", "cardCount", "groupCount", "sizeBytes"';
+
 /** Map a raw DB row (camelCase columns) to a snapshot summary. */
 export function snapshotRowToSummary(row: Record<string, unknown>): BoardSnapshotSummary {
   return {
@@ -343,6 +527,18 @@ export function snapshotRowToSummary(row: Record<string, unknown>): BoardSnapsho
     sizeBytes: Number(row.sizeBytes),
     scopeCircleId: typeof row.scopeCircleId === 'string' ? row.scopeCircleId : 'root',
   };
+}
+
+/** Map a raw DB row and its already-parsed content to a full snapshot. */
+export function snapshotRowToSnapshot(
+  row: Record<string, unknown>,
+  content: BoardSnapshot['content'],
+): BoardSnapshot {
+  return {
+    ...snapshotRowToSummary(row),
+    boardType: row.boardType as BoardSnapshotType,
+    content,
+  } as BoardSnapshot;
 }
 
 /**

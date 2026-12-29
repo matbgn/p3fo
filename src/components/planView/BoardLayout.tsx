@@ -9,7 +9,7 @@ interface BoardLayoutProps {
 export const BoardLayout: React.FC<BoardLayoutProps> = ({ children, className = '' }) => {
     const { isFocusMode } = useFocusMode();
     return (
-        <div className={`h-full flex flex-col ${isFocusMode ? '' : 'space-y-4 p-4'} ${className}`}>
+        <div className={`flex h-full min-h-0 flex-col ${isFocusMode ? '' : 'gap-3 p-3 sm:p-4'} ${className}`}>
             {children}
         </div>
     );

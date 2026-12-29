@@ -106,6 +106,15 @@ export interface SprintWellbeingAggregate {
   updatedAt: string;
 }
 
+export interface SprintWellbeingStatus {
+  answered: boolean;
+  /** The caller's own answers, only while they are allowed to edit them. */
+  answers?: number[];
+  /** Whether the contributor may create or edit their response for this sprint. */
+  editable: boolean;
+  aggregate: SprintWellbeingAggregate | null;
+}
+
 export interface SprintRetro {
   /**
    * Legacy shared retro notes, kept for sprints captured before per-person
@@ -325,10 +334,24 @@ export function who5RawScore(answers: number[]): number {
 }
 
 /**
- * Aggregate anonymous WHO-5 answers. The result is all the UI is allowed to
- * see; per-user answers never leave the server. A single respondent is enough
- * (a solo team's score is still meaningful); the result is `null` only when
- * nobody has answered.
+ * Whether a WHO-5 response may be created or edited for a sprint status. A
+ * first submission is still accepted on a closed sprint, but an existing
+ * response can no longer be changed once the sprint closes. Kept as one
+ * predicate so the HTTP route, the browser adapter and the ceremony overlay
+ * cannot disagree about when an edit is rejected.
+ */
+export function canEditWellbeingResponse(
+  status: SprintStatus,
+  hasExistingResponse: boolean,
+): boolean {
+  return !hasExistingResponse || status !== 'closed';
+}
+
+/**
+ * Aggregate anonymous WHO-5 answers. The result is all the team sees; a user's
+ * own answers are returned to that contributor only so they can edit them
+ * before close. A single respondent is enough (a solo team's score is still
+ * meaningful); the result is `null` only when nobody has answered.
  */
 export function buildWellbeingAggregate(
   answersByUser: number[][],
@@ -336,6 +359,28 @@ export function buildWellbeingAggregate(
   if (answersByUser.length === 0) return null;
   const aggregate = aggregateWellbeing(answersByUser);
   return aggregate.count === 0 ? null : aggregate;
+}
+
+/**
+ * Compose the per-caller well-being status. The exposure rule lives here so the
+ * HTTP routes and the browser adapter cannot drift: the aggregate is always
+ * team-level, and a caller's own answers are returned only while an existing
+ * response is still editable (a first submission on a closed sprint is accepted
+ * but never echoed back as editable).
+ */
+export function buildWellbeingStatus(params: {
+  status: SprintStatus;
+  hasResponse: boolean;
+  ownAnswers?: number[];
+  allAnswers: number[][];
+}): SprintWellbeingStatus {
+  const answersEditable = params.hasResponse && canEditWellbeingResponse(params.status, true);
+  return {
+    answered: params.hasResponse,
+    ...(answersEditable && params.ownAnswers ? { answers: [...params.ownAnswers] } : {}),
+    editable: canEditWellbeingResponse(params.status, params.hasResponse),
+    aggregate: buildWellbeingAggregate(params.allAnswers),
+  };
 }
 
 export function aggregateWellbeing(
@@ -854,7 +899,9 @@ export function isDoneInRange(
 }
 
 /** A terminal task cannot be carried into another sprint. */
-export function isTerminalTask(task: SprintTaskLike | undefined): boolean {
+export function isTerminalTask(
+  task: Pick<SprintTaskLike, 'triageStatus'> | undefined,
+): boolean {
   if (!task) return false;
   return (
     task.triageStatus === 'Done' ||

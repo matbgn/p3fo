@@ -1,5 +1,62 @@
 # Changelog
 
+## v1.4.1 (2026-12-29)
+
+---
+
+## v1.4.0 (2026-12-29)
+
+### Features
+
+- **user mgmt:** add inline username editing in user list (114afed)
+- **planner:** add completion-based daily repeat (70b7e59)
+
+### Bug Fixes
+
+- **planner:** split done recurrence into series (830e3c0)
+
+---
+
+## v1.3.0 (2026-12-28)
+
+### Features
+
+- **auth:** require explicit grants for new users (de8f452)
+
+---
+
+## v1.2.1 (2026-12-28)
+
+### Bug Fixes
+
+- **users:** guarantee unique trigram generation (e29e86c)
+- **common:** restore multi-scope backup export/import (5aa03fa)
+- **sprints:** allow editing own WHO-5 responses (8b2f44f)
+
+---
+
+## v1.2.0 (2026-12-22)
+
+### Features
+
+- **board:** add printable board export with comment and author options (ea9be25)
+- **board:** add column rename, color picker, and drag reorder (35cd1ba)
+- **board:** add comments shortcut to offline-vote panel (04aae00)
+- **board:** show live participant roster from presence (f39ace4)
+- **board:** add card comments with anonymous option (01d2a64)
+- **board:** preserve anonymous card ownership while hiding author (abc4464)
+- **board:** enforce column locks on card mutations (b68cb43)
+- **board:** confirm destructive actions and delete groups atomically (9e6496b)
+- **board:** drag cards and groups to move or merge (52edea4)
+
+### Bug Fixes
+
+- **board:** hide group pin action while column is locked (5f17090)
+- **collaboration:** terminate slow WebSocket clients with excess backpressure (22e3108)
+- **types:** remove duplicate columnOrder field (bb62d7f)
+
+---
+
 ## v1.1.0 (2026-12-14)
 
 ### Features
@@ -88,58 +145,5 @@
 - **planner:** support quick-add syntax in scratch search (6564fa2)
 - **voting:** improve scheduling coverage heatmap (d912ddb)
 - **voting:** name presence-only participants (32453f7)
-
----
-
-## v0.43.0 (2026-11-25)
-
-### Features
-
-- **voting:** add scheduling vote mode (452e931)
-- **voting:** add event attendance RSVP mode (73ee059)
-
----
-
-## v0.42.0 (2026-11-24)
-
-### Features
-
-- **timer:** add cross-device tracking and restore (b20446d)
-
-### Bug Fixes
-
-- **timer dial:** render timer splash as modal dialog (6d58884)
-- **planner:** show done tasks on completion day (796b6fd)
-- **timer dial:** isolate dialog interactions from draggable cards (54d06fb)
-
----
-
-## v0.41.0 (2026-11-20)
-
-### Features
-
-- **voting:** add live drafts and participation (f473e57)
-
----
-
-## v0.40.0 (2026-11-12)
-
-### Features
-
-- **planner:** add day hover card and filter sync (17c8c5f)
-- **comparative tool:** add comparative vote UI (6db33b7)
-- **comparative tool:** add ranking export menu (d9f0590)
-- **comparative tool:** add live ranking ballot API (49dd113)
-- **comparative tool:** persist and back up ranking ballots (be4f41e)
-- **comparative tool:** add weighted partial-ranking vote engine (4a7aacf)
-
-### Bug Fixes
-
-- **common:** add dedicated all-day due time for tasks (d432ef3)
-- **planner:** clear planned and due times in the UI (53fe839)
-
----
-
-## v0.39.2 (2026-11-08)
 
 ---

@@ -1,38 +1,30 @@
-import { jwtVerify } from 'jose';
 import type { Request } from 'express';
-import { discoverOidc, getRemoteJwks } from './oidc-discovery.js';
+import { getOidcConfig, verifyOidcToken } from './oidc.js';
 
-interface McpAuthConfig {
+export interface McpAuthResult {
   issuer: string;
-  audience: string;
-  serviceUserId: string;
+  subject: string;
+  claims: Record<string, unknown>;
 }
 
-const getConfig = (): McpAuthConfig | null => {
-  const issuer = process.env.P3FO_OIDC_ISSUER;
-  const audience = process.env.P3FO_MCP_OIDC_AUDIENCE;
-  const serviceUserId = process.env.P3FO_MCP_SERVICE_USER_ID;
-  if (!issuer || !audience || !serviceUserId) return null;
-  return { issuer: issuer.replace(/\/$/, ''), audience, serviceUserId };
-};
-
-export async function resolveMcpAuth(req: Request): Promise<{ userId: string; claims: Record<string, unknown> } | null> {
-  const config = getConfig();
+export async function resolveMcpAuth(req: Request): Promise<McpAuthResult | null> {
+  const config = getOidcConfig();
   if (!config) return null;
   const authorization = req.get('Authorization');
   if (!authorization?.startsWith('Bearer ')) return null;
   const token = authorization.slice(7);
 
-  // Discovery and JWKS fetching are shared with the interactive login flow so
-  // the endpoint, cache TTL and jwks_uri handling cannot drift between the two
-  // bearer-token and id_token verification paths.
-  const discovery = await discoverOidc(config.issuer);
-  const verified = await jwtVerify(token, getRemoteJwks(discovery.jwks_uri), {
-    issuer: config.issuer,
-    audience: config.audience,
-  });
+  // Verification is shared with the interactive login flow so the discovery
+  // endpoint, cache TTL, issuer and audience (the OIDC client id) cannot drift
+  // between the two bearer-token and id_token verification paths.
+  const verified = await verifyOidcToken(token, config);
+  const subject = verified.payload.sub;
+  if (typeof subject !== 'string' || !subject) return null;
+  const issuer =
+    typeof verified.payload.iss === 'string' ? verified.payload.iss : config.issuer;
   return {
-    userId: config.serviceUserId,
+    issuer,
+    subject,
     claims: verified.payload as Record<string, unknown>,
   };
 }

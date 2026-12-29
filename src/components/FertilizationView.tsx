@@ -3,12 +3,16 @@ import { useTranslation } from 'react-i18next';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useScope } from '@/hooks/useScope';
 import { FertilizationBoardEntity, FertilizationCard, FertilizationColumn, FactTag, CardGroup } from '@/lib/persistence-types';
-import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, writeGroupDragData } from '@/lib/board-groups';
+import { buildBoardGroupIndex, buildColumnItems, createVoteScoreComparator, removeCardFromGroups, removeCardsAndCleanLinks } from '@/lib/board-groups';
 import { useCardGroupActions } from '@/hooks/useCardGroupActions';
+import { useCardCommentActions } from '@/hooks/useCardCommentActions';
+import { useBoardDragAndDrop } from '@/hooks/useBoardDragAndDrop';
+import { useBoardColumnActions } from '@/hooks/useBoardColumnActions';
+import { useBoardPresence } from '@/hooks/useBoardPresence';
 import { usePersistence } from '@/hooks/usePersistence';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Lock, Unlock, Eye, EyeOff, Play, RotateCcw, Link, Unlink, ArrowUpRight, Minus, Clock, Square, Info, Plus, X, Trash2, ThumbsUp, HatGlasses, MousePointer2, MousePointerClick } from 'lucide-react';
+import { Lock, Unlock, Eye, EyeOff, Play, RotateCcw, Link, Unlink, ArrowUpRight, Minus, Clock, Square, Info, Plus, X, Trash2, ThumbsUp, HatGlasses, MousePointer2, MousePointerClick, PartyPopper } from 'lucide-react';
 import { useTasks } from '@/hooks/useTasks';
 import { useUsersContext } from '@/context/UsersContext';
 import { Label } from '@/components/ui/label';
@@ -38,6 +42,12 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { aStarTextSearch } from '@/lib/a-star-search';
+import { cardBelongsToUser, isCardAnonymous, isCardOwner, newCardOwnerFields, normalizeBoardCardOwnerFields, reassignedCardOwnerFields } from '@/lib/board-cards';
+import { confirmDialog } from '@/lib/confirm-modal';
+import { orderColumns } from '@/lib/column-order';
+import { syncFertilizationBoardToYjs } from '@/lib/board-yjs-sync';
+import { printBoardFromState } from '@/lib/board-print';
+import { CURRENT_SCHEMA_VERSION } from '@/lib/schema-version';
 
 // Board Components
 import { BoardLayout } from './planView/BoardLayout';
@@ -45,9 +55,13 @@ import { BoardHeader, FilterState, ColumnOption } from './planView/BoardHeader';
 import { BoardColumn } from './planView/BoardColumn';
 import { CardView } from './planView/CardView';
 import { CardGroupView } from './planView/CardGroupView';
+import { BoardSessionMeta } from './planView/BoardSessionMeta';
+import { BoardLinkingBanner } from './planView/BoardLinkingBanner';
+import { BoardEmptySession, BoardLoadingState } from './planView/BoardStates';
+import { ColumnVotingToolbar, VotingPhaseBadge } from './planView/BoardStatus';
 
 // Imports for collaboration
-import { isCollaborationEnabled, initializeCollaboration, transactResource, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
+import { isCollaborationEnabled, initializeCollaboration, yFertilizationState, yFertilizationCards, yFertilizationColumns } from '@/lib/collaboration';
 import { PERSISTENCE_CONFIG } from "@/lib/persistence-config";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 import { useBoardTimer } from '@/hooks/useBoardTimer';
@@ -56,19 +70,10 @@ import { useBoardTimer } from '@/hooks/useBoardTimer';
 type VotingMode = 'THUMBS_UP' | 'THUMBS_UD_NEUTRAL' | 'POINTS' | 'MAJORITY_JUDGMENT';
 type VotingPhase = 'IDLE' | 'VOTING' | 'REVEALED';
 
-import { MJ_SCALE, votingModeLabel, mjGradeLabel } from './planView/constants';
+import { MJ_SCALE, votingModeLabel, mjGradeLabel, resolveBoardVotingPhase } from './planView/constants';
 import { BoardOptions, BoardTypeConfig } from './planView/BoardOptions';
 import { BoardHistoryButton } from './boardSnapshot/BoardHistoryDialog';
 import { RestartSessionDialog } from './boardSnapshot/RestartSessionDialog';
-
-const FERTILIZATION_COLUMN_IDS = ['facts', 'satisfactions', 'discomfort', 'levers', 'priorities'];
-
-function fertilizationColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
-    if (FERTILIZATION_COLUMN_IDS.includes(col.id)) {
-        return t(`fertilization.column.${col.id}`);
-    }
-    return col.title;
-}
 
 // Default columns
 const DEFAULT_COLUMNS: FertilizationColumn[] = [
@@ -79,18 +84,33 @@ const DEFAULT_COLUMNS: FertilizationColumn[] = [
     { id: 'priorities', title: 'Priorities', color: '#60A5FA', isLocked: true },
 ];
 
+const FERTILIZATION_COLUMN_IDS = DEFAULT_COLUMNS.map(col => col.id);
+const DEFAULT_FERTILIZATION_TITLES: Record<string, string> = Object.fromEntries(
+    DEFAULT_COLUMNS.map(col => [col.id, col.title]),
+);
+
+function fertilizationColumnTitle(t: (key: string, opts?: Record<string, unknown>) => string, col: { id: string; title: string }): string {
+    if (FERTILIZATION_COLUMN_IDS.includes(col.id) && (!col.title || col.title === DEFAULT_FERTILIZATION_TITLES[col.id])) {
+        return t(`fertilization.column.${col.id}`);
+    }
+    return col.title;
+}
+
 interface FertilizationViewProps {
     onClose?: () => void;
     onPromoteToKanban?: (taskId: string) => void;
+    /** Whether the outer board view is the visible kept-alive tab. */
+    isActive?: boolean;
 }
 
-export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, onPromoteToKanban }) => {
+export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, onPromoteToKanban, isActive = true }) => {
     const { t } = useTranslation();
     const persistence = usePersistence();
     const { scopeId } = useScope();
     const { userId: currentUserId, userSettings } = useUserSettings();
     const { createTask, createTasksBatch } = useTasks();
     const { users } = useUsersContext();
+    const presenceParticipants = useBoardPresence('fertilization', isActive);
 
     const [boardState, setBoardState] = useState<FertilizationBoardEntity | null>(null);
     const [loading, setLoading] = useState(true);
@@ -121,7 +141,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const FACT_TAG_OPTIONS = [
         { value: 'A', label: t('fertilization.factTag.A'), letter: 'A', className: 'bg-green-400 text-black px-1 rounded font-bold' },
         { value: 'N', label: t('fertilization.factTag.N'), letter: 'NA', className: 'bg-black text-white px-1 rounded font-bold' },
-        { value: 'K', label: t('fertilization.factTag.K'), letter: 'K', className: 'bg-white text-black border border-gray-200 px-1 rounded font-bold' },
+        { value: 'K', label: t('fertilization.factTag.K'), letter: 'K', className: 'bg-white text-black border border-border px-1 rounded font-bold' },
         { value: 'P', label: t('fertilization.factTag.P'), letter: 'P', className: 'bg-yellow-400 text-black px-1 rounded font-bold' },
     ];
 
@@ -184,7 +204,13 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     // Reset votes for a specific column only
     const resetColumnVotes = async (columnId: string) => {
         if (!boardState || !isModerator) return;
-        if (!confirm(t('fertilization.resetColumnVotesConfirm', { column: fertilizationColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }))) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmResetTitle'),
+            description: t('fertilization.resetColumnVotesConfirm', { column: fertilizationColumnTitle(t, boardState.columns.find(c => c.id === columnId) ?? { id: columnId, title: columnId }) }),
+            confirmLabel: t('board.reset'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newCards = boardState.cards.map(c =>
             c.columnId === columnId ? { ...c, votes: {}, offlineVotes: {} } : c
         );
@@ -271,9 +297,9 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         // Apply user filter
         if (filterState.userId !== null) {
             if (filterState.userId === 'UNASSIGNED') {
-                cards = cards.filter(card => card.authorId === null || card.authorId === '');
+                cards = cards.filter(card => isCardAnonymous(card));
             } else {
-                cards = cards.filter(card => card.authorId === filterState.userId);
+                cards = cards.filter(card => cardBelongsToUser(card, filterState.userId!));
             }
         }
 
@@ -320,49 +346,50 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         }
     }, []);
 
+    // Reconstruct state from Yjs
+    const reconstructStateFromYjs = useCallback((): FertilizationBoardEntity => {
+        const moderatorId = yFertilizationState.get('moderatorId') as string | null;
+        const isSessionActive = yFertilizationState.get('isSessionActive') as boolean;
+        const timer = yFertilizationState.get('timer') as unknown as { isRunning: boolean; startTime: number; duration: number; } | null;
+        const hiddenEdition = yFertilizationState.get('hiddenEdition') as boolean;
+        const votingMode = (yFertilizationState.get('votingMode') as VotingMode) || 'THUMBS_UP';
+        const votingPhase = (yFertilizationState.get('votingPhase') as VotingPhase) || 'IDLE';
+        const areCursorsVisible = yFertilizationState.get('areCursorsVisible') as boolean ?? true;
+        const showAllLinks = yFertilizationState.get('showAllLinks') as boolean ?? false;
+        const maxPointsPerUser = yFertilizationState.get('maxPointsPerUser') as number | undefined;
+        const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
+        const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
+        const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
+        const columnOrder = yFertilizationState.get('columnOrder') as string[] | undefined;
+
+        const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
+        const sortedColumns = orderColumns(columns, DEFAULT_COLUMNS, columnOrder);
+        const cards = normalizeBoardCardOwnerFields(
+            Array.from(yFertilizationCards.values()) as FertilizationCard[],
+        );
+
+        return {
+            moderatorId: moderatorId ?? null,
+            isSessionActive: isSessionActive ?? false,
+            timer: timer ?? null,
+            hiddenEdition: hiddenEdition ?? true,
+            votingMode,
+            votingPhase,
+            areCursorsVisible,
+            showAllLinks,
+            maxPointsPerUser,
+            mjLabels,
+            showOfflineVotesPanel,
+            columns: sortedColumns,
+            columnOrder: sortedColumns.map(c => c.id),
+            cards: cards,
+            groups: groups || []
+        };
+    }, []);
+
     // Sync state to Yjs
     const syncBoardToYjs = useCallback((state: FertilizationBoardEntity) => {
-        if (!isCollaborationEnabled()) return;
-
-        transactResource('fertilization', () => {
-            // Sync State
-            yFertilizationState.set('moderatorId', state.moderatorId);
-            yFertilizationState.set('isSessionActive', state.isSessionActive);
-            yFertilizationState.set('timer', state.timer);
-            yFertilizationState.set('hiddenEdition', state.hiddenEdition);
-            yFertilizationState.set('votingMode', state.votingMode);
-            yFertilizationState.set('votingPhase', state.votingPhase);
-            yFertilizationState.set('areCursorsVisible', state.areCursorsVisible);
-            yFertilizationState.set('showAllLinks', state.showAllLinks);
-            if (state.maxPointsPerUser !== undefined) yFertilizationState.set('maxPointsPerUser', state.maxPointsPerUser);
-            if (state.mjLabels !== undefined) yFertilizationState.set('mjLabels', state.mjLabels);
-            if (state.showOfflineVotesPanel !== undefined) yFertilizationState.set('showOfflineVotesPanel', state.showOfflineVotesPanel);
-            yFertilizationState.set('groups', state.groups || []);
-
-            // Sync Columns
-            state.columns.forEach(col => {
-                yFertilizationColumns.set(col.id, col);
-            });
-
-            // Sync Cards
-            const currentYCardIds = Array.from(yFertilizationCards.keys());
-            const newCardIds = state.cards.map(c => c.id);
-
-            // Remove deleted cards
-            currentYCardIds.forEach(id => {
-                if (!newCardIds.includes(id as string)) {
-                    yFertilizationCards.delete(id as string);
-                }
-            });
-
-            // Add/Update cards
-            state.cards.forEach(card => {
-                const existingCard = yFertilizationCards.get(card.id) as FertilizationCard;
-                if (!existingCard || JSON.stringify(existingCard) !== JSON.stringify(card)) {
-                    yFertilizationCards.set(card.id, card);
-                }
-            });
-        });
+        syncFertilizationBoardToYjs(state);
     }, []);
 
     // Observer for Yjs updates
@@ -370,47 +397,8 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         if (!isCollaborationEnabled()) return;
 
         const observer = () => {
-            // Reconstruct state from Yjs
-            const moderatorId = yFertilizationState.get('moderatorId') as string | null;
-            const isSessionActive = yFertilizationState.get('isSessionActive') as boolean;
-            const timer = yFertilizationState.get('timer') as unknown as { isRunning: boolean; startTime: number; duration: number; } | null;
-            const hiddenEdition = yFertilizationState.get('hiddenEdition') as boolean;
-            const votingMode = (yFertilizationState.get('votingMode') as VotingMode) || 'THUMBS_UP';
-            const votingPhase = (yFertilizationState.get('votingPhase') as VotingPhase) || 'IDLE';
-            const areCursorsVisible = yFertilizationState.get('areCursorsVisible') as boolean ?? true;
-            const showAllLinks = yFertilizationState.get('showAllLinks') as boolean ?? false;
-
-            const maxPointsPerUser = yFertilizationState.get('maxPointsPerUser') as number | undefined;
-            const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
-            const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
-            const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
-
-            const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
-            const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
-                columns.find(c => c.id === defCol.id) || defCol
-            );
-
-            const cards = Array.from(yFertilizationCards.values()) as FertilizationCard[];
-
-            if (columns.length > 0) {
-                const newState: FertilizationBoardEntity = {
-                    moderatorId: moderatorId ?? null,
-                    isSessionActive: isSessionActive ?? false,
-                    timer: timer ?? null,
-                    hiddenEdition: hiddenEdition ?? true,
-                    votingMode,
-                    votingPhase,
-                    areCursorsVisible,
-                    showAllLinks,
-                    maxPointsPerUser,
-                    mjLabels,
-                    showOfflineVotesPanel,
-                    columns: sortedColumns,
-                    cards: cards,
-                    groups: groups || []
-                };
-                setBoardState(newState);
-            }
+            if (yFertilizationColumns.size === 0) return;
+            setBoardState(reconstructStateFromYjs());
         };
 
         yFertilizationState.observe(observer);
@@ -422,7 +410,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             yFertilizationCards.unobserve(observer);
             yFertilizationColumns.unobserve(observer);
         };
-    }, []);
+    }, [reconstructStateFromYjs]);
 
     // Load board state (Initial load)
     useEffect(() => {
@@ -435,6 +423,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                         moderatorId: null,
                         isSessionActive: false,
                         columns: DEFAULT_COLUMNS,
+                        columnOrder: FERTILIZATION_COLUMN_IDS,
                         cards: [],
                         timer: null,
                         hiddenEdition: true,
@@ -447,46 +436,20 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                     };
                     await persistence.updateFertilizationBoardState(savedState, scopeId);
                 }
+                const finalColumns = orderColumns(savedState.columns, DEFAULT_COLUMNS, savedState.columnOrder);
+                savedState = {
+                    ...savedState,
+                    columns: finalColumns,
+                    columnOrder: finalColumns.map(c => c.id),
+                    cards: normalizeBoardCardOwnerFields(savedState.cards || []),
+                };
                 setBoardState(savedState);
 
                 // Then check for collaboration override
                 if (isCollaborationEnabled()) {
                     // If Yjs has data, use it
                     if (yFertilizationColumns.size > 0) {
-                        const moderatorId = yFertilizationState.get('moderatorId') as string | null;
-                        const isSessionActive = yFertilizationState.get('isSessionActive') as boolean;
-                        const timer = yFertilizationState.get('timer') as unknown as { isRunning: boolean; startTime: number; duration: number; } | null;
-                        const hiddenEdition = yFertilizationState.get('hiddenEdition') as boolean;
-                        const votingMode = (yFertilizationState.get('votingMode') as VotingMode) || 'THUMBS_UP';
-                        const votingPhase = (yFertilizationState.get('votingPhase') as VotingPhase) || 'IDLE';
-                        const areCursorsVisible = yFertilizationState.get('areCursorsVisible') as boolean ?? true;
-                        const showAllLinks = yFertilizationState.get('showAllLinks') as boolean ?? false;
-                        const maxPointsPerUser = yFertilizationState.get('maxPointsPerUser') as number | undefined;
-                        const mjLabels = yFertilizationState.get('mjLabels') as Record<number, string> | undefined;
-                        const showOfflineVotesPanel = yFertilizationState.get('showOfflineVotesPanel') as boolean | undefined;
-                        const groups = yFertilizationState.get('groups') as CardGroup[] | undefined;
-                        const columns = Array.from(yFertilizationColumns.values()) as FertilizationColumn[];
-                        const sortedColumns = DEFAULT_COLUMNS.map(defCol =>
-                            columns.find(c => c.id === defCol.id) || defCol
-                        );
-                        const cards = Array.from(yFertilizationCards.values()) as FertilizationCard[];
-
-                        const newState: FertilizationBoardEntity = {
-                            moderatorId: moderatorId ?? null,
-                            isSessionActive: isSessionActive ?? false,
-                            timer: timer ?? null,
-                            hiddenEdition: hiddenEdition ?? true,
-                            votingMode,
-                            votingPhase,
-                            areCursorsVisible,
-                            showAllLinks,
-                            maxPointsPerUser,
-                            mjLabels,
-                            showOfflineVotesPanel,
-                            columns: sortedColumns,
-                            cards: cards,
-                            groups: groups || []
-                        };
+                        const newState = reconstructStateFromYjs();
                         setBoardState(newState);
                         // Sync back to local persistence
                         await persistence.updateFertilizationBoardState(newState, scopeId);
@@ -503,7 +466,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             }
         };
         loadBoard();
-    }, [persistence, syncBoardToYjs, scopeId]);
+    }, [persistence, reconstructStateFromYjs, syncBoardToYjs, scopeId]);
 
     // Sync cursor visibility to CursorOverlay
     useEffect(() => {
@@ -525,6 +488,10 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await persistence.updateFertilizationBoardState(newState, scopeId);
     }, [persistence, syncBoardToYjs, scopeId]);
 
+    const isColumnLocked = useCallback((columnId: string): boolean =>
+        !!boardState?.columns.find(c => c.id === columnId)?.isLocked,
+        [boardState]);
+
     const startSession = async () => {
         if (!boardState) return;
         const newState = {
@@ -544,6 +511,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             cards: [],
             groups: [],
             columns: DEFAULT_COLUMNS,
+            columnOrder: FERTILIZATION_COLUMN_IDS,
             timer: null,
             hiddenEdition: true,
             votingMode: 'THUMBS_UP',
@@ -558,19 +526,40 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const resetVotes = async () => {
         if (!boardState || !isModerator) return;
-        if (!confirm('Are you sure you want to reset all votes? This will clear every vote but keep all cards.')) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmResetTitle'),
+            description: t('fertilization.resetAllVotesConfirm'),
+            confirmLabel: t('board.reset'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newCards = boardState.cards.map(c => ({ ...c, votes: {}, offlineVotes: {} }));
         await saveBoard({ ...boardState, cards: newCards, votingPhase: 'IDLE' });
     };
 
     const becomeModerator = async () => {
         if (!boardState) return;
-        if (!confirm('⚠️ Warning: You are about to take over as moderator.\n\nThis should only be done if the current moderator has left the session or is unavailable.\n\nAre you sure you want to become the moderator?')) return;
+        const confirmed = await confirmDialog({
+            title: t('fertilization.becomeModerator'),
+            description: t('fertilization.becomeModeratorConfirm'),
+            confirmLabel: t('fertilization.becomeModerator'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
         const newState = { ...boardState, moderatorId: currentUserId };
         await saveBoard(newState);
     };
 
     const isModerator = boardState?.moderatorId === currentUserId;
+
+    const { updateColumnTitle, updateColumnColor } = useBoardColumnActions<
+        FertilizationColumn,
+        FertilizationBoardEntity
+    >({
+        boardState,
+        saveBoard,
+        isModerator: !!isModerator,
+    });
     const currentUserLabel = userSettings?.username?.trim() || currentUserId;
 
     const handleRestoreBoard = useCallback(async (next: FertilizationBoardEntity) => {
@@ -583,7 +572,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const boardConfig: BoardTypeConfig = {
         type: 'fertilization',
         exportData: () => boardState ? {
-            schemaVersion: 3,
+            schemaVersion: CURRENT_SCHEMA_VERSION,
             boardType: 'fertilization',
             ...boardState,
             cards: [...boardState.cards].sort((a, b) => {
@@ -593,7 +582,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                 if (aP && bP) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
                 return 0;
             }),
-        } : { schemaVersion: 3, boardType: 'fertilization' },
+        } : { schemaVersion: CURRENT_SCHEMA_VERSION, boardType: 'fertilization' },
         importData: async (data: Record<string, unknown>) => {
             const boardData = data as unknown as FertilizationBoardEntity;
             const cards = (boardData.cards || []).map((c: FertilizationCard & { offlineVotes?: number | Record<string, number> }) => ({
@@ -602,9 +591,11 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                     ? c.offlineVotes > 0 ? { offline_1: c.offlineVotes } : {}
                     : (c.offlineVotes || {}),
             }));
-            await saveBoard({ ...boardData, cards } as FertilizationBoardEntity);
+            const columns = orderColumns(boardData.columns ?? DEFAULT_COLUMNS, DEFAULT_COLUMNS, boardData.columnOrder);
+            const nextBoard = { ...boardData, columns, columnOrder: columns.map(c => c.id), cards } as FertilizationBoardEntity;
+            await saveBoard(nextBoard);
             if (isCollaborationEnabled()) {
-                syncBoardToYjs({ ...boardData, cards } as FertilizationBoardEntity);
+                syncBoardToYjs(nextBoard);
             }
         },
     };
@@ -624,11 +615,12 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const addCard = async (content: string, anonymous: boolean, tag?: FactTag) => {
         if (!boardState || !content.trim() || !activeColumnId) return;
+        if (isColumnLocked(activeColumnId)) return;
         const newCard: FertilizationCard = {
             id: crypto.randomUUID(),
             columnId: activeColumnId,
             content: content,
-            authorId: anonymous ? null : currentUserId,
+            ...newCardOwnerFields(anonymous, currentUserId),
             votes: {},
             offlineVotes: {},
             isRevealed: !boardState.hiddenEdition,
@@ -643,16 +635,18 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
     const deleteCard = async (cardId: string) => {
         if (!boardState) return;
+        const target = boardState.cards.find(c => c.id === cardId);
+        if (target && isColumnLocked(target.columnId)) return;
+        const confirmed = await confirmDialog({
+            title: t('board.confirmDeleteCardTitle'),
+            description: t('board.confirmDeleteCardDescription'),
+            confirmLabel: t('board.deleteCard'),
+            cancelLabel: t('common.cancel'),
+        });
+        if (!confirmed) return;
 
-        // NEW: Clean up links. If cardId was in any other card's linkedCardIds, remove it.
-        const cleanedCards = boardState.cards
-            .filter(c => c.id !== cardId)
-            .map(c => {
-                if (c.linkedCardIds && c.linkedCardIds.includes(cardId)) {
-                    return { ...c, linkedCardIds: c.linkedCardIds.filter(lid => lid !== cardId) };
-                }
-                return c;
-            });
+        // Clean up links. If cardId was in any other card's linkedCardIds, remove it.
+        const cleanedCards = removeCardsAndCleanLinks(boardState.cards, [cardId]);
 
         setSelectedCardIds(prev => prev.filter(id => id !== cardId));
         await saveBoard({
@@ -668,32 +662,35 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
     const [editingCardId, setEditingCardId] = useState<string | null>(null);
     const [editingCardContent, setEditingCardContent] = useState('');
 
-    const updateColumnTitle = async (columnId: string, title: string) => {
-        if (!boardState || !isModerator) return;
-        const newColumns = boardState.columns.map(c => c.id === columnId ? { ...c, title } : c);
-        await saveBoard({ ...boardState, columns: newColumns });
-    };
+    const isCardLocked = useCallback((cardId: string): boolean => {
+        const card = boardState?.cards.find(c => c.id === cardId);
+        return !!card && isColumnLocked(card.columnId);
+    }, [boardState, isColumnLocked]);
 
     const updateCardContent = async (cardId: string, content: string) => {
-        if (!boardState) return;
+        if (!boardState || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, content } : c);
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const updateCardAuthor = async (cardId: string, authorId: string | null) => {
-        if (!boardState) return;
-        const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, authorId } : c);
+        if (!boardState || isCardLocked(cardId)) return;
+        const newCards = boardState.cards.map(c =>
+            c.id === cardId
+                ? { ...c, ...reassignedCardOwnerFields(authorId) }
+                : c
+        );
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const updateCardFactTag = async (cardId: string, factTag: FactTag) => {
-        if (!boardState) return;
+        if (!boardState || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => c.id === cardId ? { ...c, factTag } : c);
         await saveBoard({ ...boardState, cards: newCards });
     };
 
     const togglePinCard = async (cardId: string) => {
-        if (!boardState || !isModerator) return;
+        if (!boardState || !isModerator || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c => {
             if (c.id !== cardId) return c;
             const isPinned = c.pinnedAt != null;
@@ -728,7 +725,9 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         toggleGroupSelection,
         groupHereFromCard,
         mergeSelectionIntoGroup,
-        ungroupCards,
+        groupCardsWithAnchor,
+        requestUngroup,
+        requestDeleteGroup,
         popCardFromGroupById,
         toggleGroupPinById,
         moveGroupToColumnById,
@@ -739,6 +738,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         selectedCardIds,
         setSelectedCardIds,
         getColumnId: card => card.columnId,
+        isColumnLocked,
         relocateCards: relocateGroupMembers,
         promoteCards: promoteGroupCards,
     });
@@ -748,6 +748,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         const card1 = boardState.cards.find(c => c.id === cardId1);
         const card2 = boardState.cards.find(c => c.id === cardId2);
         if (!card1 || !card2) return;
+        if (isColumnLocked(card1.columnId) || isColumnLocked(card2.columnId)) return;
 
         const card1Links = card1.linkedCardIds || [];
         const card2Links = card2.linkedCardIds || [];
@@ -797,6 +798,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
 
 
     const openPromoteDialog = (card: FertilizationCard) => {
+        if (isColumnLocked(card.columnId)) return;
         setCardToPromote(card);
         setPromoteDialogOpen(true);
     };
@@ -962,8 +964,19 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await saveBoard({ ...boardState, cards: newCards });
     };
 
+    const { addCardComment, editCardComment, removeCardComment } = useCardCommentActions<
+        FertilizationCard,
+        FertilizationBoardEntity
+    >({
+        boardState,
+        saveBoard,
+        currentUserId,
+        isModerator: !!isModerator,
+        isCardLocked: card => isCardLocked(card.id),
+    });
+
     const updateOfflineVotes = async (cardId: string, newValue: Record<string, number>) => {
-        if (!boardState || !isModerator) return;
+        if (!boardState || !isModerator || isCardLocked(cardId)) return;
         const newCards = boardState.cards.map(c =>
             c.id === cardId ? { ...c, offlineVotes: newValue } : c
         );
@@ -1043,48 +1056,34 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         );
     };
 
-    const handleDragStart = (e: React.DragEvent, cardId: string) => e.dataTransfer.setData('cardId', cardId);
-
-    const handleGroupDragStart = (e: React.DragEvent, groupId: string) =>
-        writeGroupDragData(e.dataTransfer, groupId);
-
-    const handleDragOver = (e: React.DragEvent) => e.preventDefault();
-
-    const handleDrop = async (e: React.DragEvent, targetColumnId: string) => {
-        e.preventDefault();
-        if (!boardState) return;
-
-        const groupId = e.dataTransfer.getData('groupId');
-        if (groupId) {
-            const targetColumn = boardState.columns.find(c => c.id === targetColumnId);
-            if (targetColumn?.isLocked) return;
-            // Group lookup, same-column guard, relocation and Priorities
-            // promotion all live in the shared hook so grouping and dragging
-            // cannot diverge.
-            await moveGroupToColumnById(groupId, targetColumnId);
-            return;
-        }
-
-        const cardId = e.dataTransfer.getData('cardId');
-        if (!cardId) return;
-        const card = boardState.cards.find(c => c.id === cardId);
-        if (!card) return;
-        if (card.columnId === targetColumnId) return;
-
-        if (targetColumnId === 'priorities') {
-            await promoteGroupCards([card], targetColumnId);
-        }
-        await saveBoard({
-            ...boardState,
-            // Reuse the shared relocation mapping so a single-card drop and a
-            // group move stay one source of truth.
-            cards: relocateGroupMembers(boardState, [cardId], targetColumnId),
-            // Dropping a card individually detaches it from any group, so a card
-            // that a filter exposed outside its group cannot remain a hidden
-            // member (which would otherwise pull it back on the next render).
-            groups: removeCardFromGroups(boardState.groups || [], cardId),
-        });
-    };
+    const {
+        columnDropTarget,
+        handleDragStart,
+        handleGroupDragStart,
+        handleDragOver,
+        handleDropOnCard,
+        handleDropOnGroup,
+        handleDrop,
+        handleColumnDragStart,
+        handleColumnDragOver,
+        clearColumnDropTarget,
+        resetColumnDrag,
+        handleColumnDrop,
+    } = useBoardDragAndDrop<FertilizationCard, FertilizationColumn, FertilizationBoardEntity>({
+        boardState,
+        isModerator: !!isModerator,
+        currentUserId,
+        selectedCardIds,
+        selectedCardIdSet,
+        isColumnLocked,
+        getColumnId: card => card.columnId,
+        relocateCards: relocateGroupMembers,
+        promoteCards: promoteGroupCards,
+        saveBoard,
+        moveGroupToColumnById,
+        groupCardsWithAnchor,
+        skipSameColumnDrop: true,
+    });
 
     const onTimerExpire = useCallback(async () => {
         if (!boardState || !boardState.timer) return;
@@ -1143,17 +1142,21 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
         await saveBoard({ ...boardState, cards: newCards });
     };
 
-    if (loading) return <div>{t('common.loading')}</div>;
+    if (loading) return <BoardLoadingState />;
 
     if (!boardState?.isSessionActive) {
         return (
-            <div className="flex flex-col items-center justify-center h-full space-y-4">
-                <h2 className="text-2xl font-bold">{t('fertilization.title')}</h2>
-                <p className="text-muted-foreground">{t('fertilization.noModerator')}</p>
-                <Button onClick={startSession}>{t('fertilization.startSession')}</Button>
-            </div>
+            <BoardEmptySession
+                title={t('fertilization.title')}
+                description={t('fertilization.noModerator')}
+                actionLabel={t('fertilization.startSession')}
+                onStart={startSession}
+                icon={<PartyPopper className="h-5 w-5" aria-hidden="true" />}
+            />
         );
     }
+
+    const effectiveVotingPhase = resolveBoardVotingPhase(boardState.columns, boardState.votingPhase);
 
     return (
         <FocusModeProvider viewId="celebration">
@@ -1231,10 +1234,25 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                 tagOptions={FACT_TAG_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
                 sessionControls={
                     <>
-                        {/* Timer Display */}
-                        <div className={`text-xl font-mono font-bold mr-4 ${boardState.timer?.isRunning && timeLeft <= 10 ? 'text-red-500 animate-pulse' : ''}`}>
-                            {formatTime(timeLeft)}
-                        </div>
+                        <BoardSessionMeta
+                            participants={presenceParticipants}
+                            cards={boardState.cards}
+                            users={users}
+                            hiddenEdition={boardState.hiddenEdition}
+                            currentUserId={currentUserId}
+                            timeLabel={formatTime(timeLeft)}
+                            timerWarning={!!boardState.timer?.isRunning && timeLeft <= 10}
+                        />
+                        <VotingPhaseBadge
+                            phase={effectiveVotingPhase}
+                            label={
+                                effectiveVotingPhase === 'VOTING'
+                                    ? t('fertilization.votingOpen')
+                                    : effectiveVotingPhase === 'REVEALED'
+                                        ? t('fertilization.resultsRevealed')
+                                        : t('fertilization.votingClosed')
+                            }
+                        />
                         {isModerator && (
                             <>
                                 {boardState.timer?.isRunning ? (
@@ -1283,7 +1301,12 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                     {boardState.hiddenEdition ? <EyeOff className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                                     {boardState.hiddenEdition ? t('fertilization.hiddenMode') : t('fertilization.visibleMode')}
                                 </Button>
-                                <Button variant="destructive" size="sm" onClick={() => setRestartDialogOpen(true)}>
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-700 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                                    onClick={() => setRestartDialogOpen(true)}
+                                >
                                     <RotateCcw className="mr-2 h-4 w-4" /> {t('fertilization.restartSession')}
                                 </Button>
                                 <Button variant="outline" size="sm" onClick={() => saveBoard({ ...boardState, areCursorsVisible: !boardState.areCursorsVisible })}>
@@ -1292,16 +1315,6 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 </Button>
                             </>
                         )}
-                        {!isModerator && boardState.isSessionActive && (
-                            <div className="flex items-center gap-2 border-l pl-4 ml-2">
-                                <div className="px-3 py-1 bg-muted rounded-full text-xs font-semibold">
-                                    {boardState.votingPhase === 'VOTING' && <span className="text-green-600 flex items-center gap-1"><Play className="h-3 w-3" /> {t('fertilization.votingOpen')}</span>}
-                                    {boardState.votingPhase === 'IDLE' && <span className="text-muted-foreground">{t('fertilization.votingClosed')}</span>}
-                                    {boardState.votingPhase === 'REVEALED' && <span className="text-blue-600 flex items-center gap-1"><Eye className="h-3 w-3" /> {t('fertilization.resultsRevealed')}</span>}
-                                </div>
-                            </div>
-                        )}
-
                         {isModerator && (
                             <Button variant={boardState.showAllLinks ? "secondary" : "outline"} size="sm" onClick={() => {
                                 const newState = { ...boardState, showAllLinks: !boardState.showAllLinks };
@@ -1317,6 +1330,18 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                             onToggleOfflineVotesPanel={(show) => saveBoard({ ...boardState, showOfflineVotesPanel: show })}
                             boardConfig={boardConfig}
                             isModerator={!!isModerator}
+                            onPrint={(options) => {
+                                if (!boardState) return;
+                                printBoardFromState({
+                                    boardType: 'fertilization',
+                                    title: t('fertilization.title'),
+                                    columns: boardState.columns.map(col => ({ ...col, title: fertilizationColumnTitle(t, col) })),
+                                    board: boardState,
+                                    users,
+                                    viewerId: currentUserId,
+                                    ...options,
+                                });
+                            }}
                         />
 
                         <BoardHistoryButton
@@ -1359,7 +1384,7 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                         </SelectContent>
                                     </Select>
                                     <Button size="sm" variant="outline" onClick={() => saveBoard({ ...boardState!, votingPhase: 'REVEALED' })}><Eye className="h-3 w-3 mr-1" /> {t('fertilization.revealAll')}</Button>
-                                    <Button size="sm" variant="outline" className="text-destructive border-destructive/50 hover:bg-destructive/10" onClick={resetVotes}><Trash2 className="h-3 w-3 mr-1" /> {t('fertilization.resetAllVotes')}</Button>
+                                    <Button size="sm" variant="outline" className="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-700 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40" onClick={resetVotes}><Trash2 className="h-3 w-3 mr-1" /> {t('fertilization.resetAllVotes')}</Button>
                                 </div>
                             )
                         }
@@ -1368,28 +1393,14 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
             />
 
             {/* Linking mode banner */}
-            {
-                linkingCardId && (
-                    <div className="bg-blue-100 dark:bg-blue-900/30 border border-blue-300 dark:border-blue-700 rounded-lg p-3 flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                            <Link className="h-4 w-4 text-blue-600" />
-                            <span className="text-sm font-medium text-blue-800 dark:text-blue-200">
-                                {t('fertilization.linkingMode')}
-                            </span>
-                        </div>
-                        <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setLinkingCardId(null)}
-                            className="border-blue-300 text-blue-700 hover:bg-blue-200 dark:border-blue-600 dark:text-blue-300"
-                        >
-                            <X className="h-4 w-4 mr-1" /> {t('common.cancel')}
-                        </Button>
-                    </div>
-                )
-            }
+            {linkingCardId && (
+                <BoardLinkingBanner
+                    message={t('fertilization.linkingMode')}
+                    onCancel={() => setLinkingCardId(null)}
+                />
+            )}
 
-            <div className="flex-grow flex space-x-4 overflow-x-auto relative" ref={boardContainerRef}>
+            <div className="board-scroll relative flex min-h-0 flex-1 gap-4 overflow-x-auto pb-1" ref={boardContainerRef}>
                 {/* SVG overlay for link lines */}
                 {(linkingCardId || boardState.showAllLinks) && linkLines.length > 0 && (
                     <svg
@@ -1519,7 +1530,13 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 onToggleSelect={inGroup ? undefined : () => toggleCardSelection(card.id)}
                                 onGroupHere={inGroup ? undefined : () => groupHereFromCard(card.id)}
                                 onDragStart={(e) => handleDragStart(e, card.id)}
-                                isDraggable={!column.isLocked && !linkingCardId && !inGroup}
+                                isDraggable={(!!isModerator || isCardOwner(card, currentUserId)) && !column.isLocked && !linkingCardId && !inGroup}
+                                onDropOnCard={isModerator && !inGroup ? (e) => handleDropOnCard(e, card.id) : undefined}
+                                isLocked={column.isLocked}
+                                boardType="fertilization"
+                                onAddComment={(content, anonymous) => addCardComment(card.id, content, anonymous)}
+                                onUpdateComment={(commentId, content) => editCardComment(card.id, commentId, content)}
+                                onDeleteComment={(commentId) => removeCardComment(card.id, commentId)}
                                 columnMaxScore={colMaxScore}
                                 mjLabels={column.mjLabels}
                                 factTagOptions={column.id === 'facts' ? FACT_TAG_OPTIONS : undefined}
@@ -1546,11 +1563,13 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                         isSelected={item.cards.every(c => selectedCardIdSet.has(c.id))}
                                         selectedCardIds={selectedCardIds}
                                         onTogglePin={() => toggleGroupPinById(item.group.id)}
-                                        onUngroup={() => ungroupCards(item.group.id)}
+                                        onUngroup={() => requestUngroup(item.group.id)}
+                                        onDeleteGroup={() => requestDeleteGroup(item.group.id)}
                                         onPopout={(cardId) => popCardFromGroupById(item.group.id, cardId)}
                                         onToggleSelect={() => toggleGroupSelection(item.cards.map(c => c.id))}
                                         onGroupHere={() => mergeSelectionIntoGroup(item.group.id)}
                                         onDragStart={(e) => handleGroupDragStart(e, item.group.id)}
+                                        onDropOnGroup={isModerator ? (e) => handleDropOnGroup(e, item.group.id) : undefined}
                                         renderCard={(card) => renderCardView(card, true)}
                                     />
                                 ) : (
@@ -1586,45 +1605,30 @@ export const FertilizationView: React.FC<FertilizationViewProps> = ({ onClose, o
                                 setEditingColumnId(column.id);
                                 setEditingColumnTitle(column.title);
                             }}
-                            votingToolbar={isModerator ? (
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="text-xs font-medium whitespace-nowrap">{votingModeLabel(t, colMode)}</span>
-                                    {colMode === 'POINTS' && colPhase === 'VOTING' && (
-                                        <span className="text-xs text-primary whitespace-nowrap">
-                                            {t('fertilization.budget')}: {colPointsUsed}/{colMaxPoints || 10} {t('fertilization.pts')}
-                                        </span>
-                                    )}
-                                    {colPhase === 'IDLE' && (
-                                        <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => startColumnVoting(column.id)}><Play className="h-3 w-3 mr-1" /> {t('fertilization.vote')}</Button>
-                                    )}
-                                    {colPhase === 'VOTING' && (
-                                        <Button size="sm" variant="secondary" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'IDLE')}><Square className="h-3 w-3 mr-1" /> {t('fertilization.stop')}</Button>
-                                    )}
-                                    {colPhase !== 'REVEALED' && (
-                                        <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'REVEALED')}><Eye className="h-3 w-3 mr-1" /> {t('fertilization.reveal')}</Button>
-                                    )}
-                                    {colPhase === 'REVEALED' && (
-                                        <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setColumnVotingPhase(column.id, 'IDLE')}><RotateCcw className="h-3 w-3 mr-1" /> {t('fertilization.revote')}</Button>
-                                    )}
-                                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs text-destructive border-destructive/50 hover:bg-destructive/10" onClick={() => resetColumnVotes(column.id)}><Trash2 className="h-3 w-3 mr-1" /> {t('fertilization.reset')}</Button>
-                                    <Select value={colMode} onValueChange={(val: VotingMode) => setColumnVotingMode(column.id, val)} disabled={colPhase !== 'IDLE'}>
-                                        <SelectTrigger className="w-[100px] h-6 text-xs px-1"><SelectValue placeholder={t('fertilization.mode')} /></SelectTrigger>
-                                        <SelectContent>
-                                            <SelectItem value="THUMBS_UP">{votingModeLabel(t, 'THUMBS_UP')}</SelectItem>
-                                            <SelectItem value="THUMBS_UD_NEUTRAL">{t('fertilization.upDown')}</SelectItem>
-                                            <SelectItem value="POINTS">{t('fertilization.points')}</SelectItem>
-                                            <SelectItem value="MAJORITY_JUDGMENT">{t('fertilization.mj')}</SelectItem>
-                                        </SelectContent>
-                                    </Select>
-                                </div>
-                            ) : (
-                                <div className="flex items-center gap-1">
-                                    <span className="text-xs text-muted-foreground">{votingModeLabel(t, colMode)}</span>
-                                    {colPhase === 'VOTING' && <span className="text-[10px] text-green-600 flex items-center gap-0.5"><Play className="h-2.5 w-2.5" />{t('fertilization.open')}</span>}
-                                    {colPhase === 'REVEALED' && <span className="text-[10px] text-blue-600 flex items-center gap-0.5"><Eye className="h-2.5 w-2.5" />{t('fertilization.revealed')}</span>}
-                                    {colPhase === 'IDLE' && <span className="text-[10px] text-muted-foreground">{t('fertilization.closed')}</span>}
-                                </div>
-                            )}
+                            onChangeColor={(color) => updateColumnColor(column.id, color)}
+                            onColumnDragStart={isModerator ? (e) => handleColumnDragStart(e, column.id) : undefined}
+                            onColumnDragOver={(e) => handleColumnDragOver(e, column.id)}
+                            onColumnDragLeave={clearColumnDropTarget}
+                            onColumnDragEnd={resetColumnDrag}
+                            onColumnDrop={(e) => handleColumnDrop(e, column.id)}
+                            isColumnDropTarget={columnDropTarget?.id === column.id}
+                            columnDropPosition={columnDropTarget?.id === column.id ? columnDropTarget.position : null}
+                            votingToolbar={
+                                <ColumnVotingToolbar
+                                    prefix="fertilization"
+                                    mode={colMode}
+                                    phase={colPhase}
+                                    pointsUsed={colPointsUsed}
+                                    maxPoints={colMaxPoints || 10}
+                                    isModerator={!!isModerator}
+                                    onStartVoting={() => startColumnVoting(column.id)}
+                                    onStopVoting={() => setColumnVotingPhase(column.id, 'IDLE')}
+                                    onReveal={() => setColumnVotingPhase(column.id, 'REVEALED')}
+                                    onRevote={() => setColumnVotingPhase(column.id, 'IDLE')}
+                                    onResetVotes={() => resetColumnVotes(column.id)}
+                                    onChangeMode={(mode) => setColumnVotingMode(column.id, mode)}
+                                />
+                            }
                         />
                     );
                 })}

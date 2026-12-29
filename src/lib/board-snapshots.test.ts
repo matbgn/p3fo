@@ -156,6 +156,33 @@ describe('board snapshot helpers', () => {
     });
   });
 
+  it('strips internal ownership from anonymous cards in masked snapshots', () => {
+    const anonymous = content({
+      hiddenEdition: false,
+      cards: [{ ...card({ isAnonymous: true, ownerId: 'u1' }), timeFrame: '3mo' }],
+    });
+    const moderator = maskSnapshotContentForViewer(
+      anonymous,
+      { hiddenEdition: false, moderatorId: 'mod' },
+      'mod',
+    );
+    expect(moderator.cards[0]).toMatchObject({
+      authorId: null,
+      ownerId: null,
+      isAnonymous: true,
+    });
+    const viewer = maskSnapshotContentForViewer(
+      anonymous,
+      { hiddenEdition: false, moderatorId: 'mod' },
+      'u2',
+    );
+    expect(viewer.cards[0]).toMatchObject({
+      authorId: null,
+      ownerId: null,
+      isAnonymous: true,
+    });
+  });
+
   it('derives the masking exemption from the board moderator assignment', () => {
     expect(isSnapshotModerator({ moderatorId: null }, 'u1')).toBe(false);
     expect(isSnapshotModerator({ moderatorId: null }, null)).toBe(false);

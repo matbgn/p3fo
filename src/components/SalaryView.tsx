@@ -15,6 +15,7 @@ import { useToast } from '@/hooks/use-toast';
 import { isCollaborationEnabled, transactResource, ySalaryState } from '@/lib/collaboration';
 import { useUsersContext } from '@/context/UsersContext';
 import { useSettingsContext } from '@/context/SettingsContext';
+import { formatWorkloadPercentage, parseWorkloadPercentage } from '@/lib/workload-percentage';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -425,9 +426,12 @@ const EmployeeDialog: React.FC<{
 }> = ({ open, onOpenChange, employee, dimensions, onSave }) => {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<SalaryEmployee>(() => employee ?? emptyEmployee(t('salary.employee.defaultAdjustmentLabel')));
+  const [workloadInput, setWorkloadInput] = useState(() => formatWorkloadPercentage((employee ?? emptyEmployee(t('salary.employee.defaultAdjustmentLabel'))).workload));
 
   useEffect(() => {
-    setDraft(employee ?? emptyEmployee(t('salary.employee.defaultAdjustmentLabel')));
+    const next = employee ?? emptyEmployee(t('salary.employee.defaultAdjustmentLabel'));
+    setDraft(next);
+    setWorkloadInput(formatWorkloadPercentage(next.workload));
   }, [employee, open, t]);
 
   const setLevel = (dimId: string, level: number) => {
@@ -461,8 +465,17 @@ const EmployeeDialog: React.FC<{
                 type="number"
                 min={0}
                 max={100}
-                value={draft.workload}
-                onChange={e => setDraft({ ...draft, workload: parseFloat(e.target.value) || 0 })}
+                step="0.01"
+                value={workloadInput}
+                onChange={e => {
+                  const raw = e.target.value;
+                  setWorkloadInput(raw);
+                  const parsed = parseWorkloadPercentage(raw);
+                  if (parsed !== null) {
+                    setDraft({ ...draft, workload: parsed });
+                  }
+                }}
+                onBlur={() => setWorkloadInput(formatWorkloadPercentage(draft.workload))}
               />
             </div>
             <div className="space-y-1">
@@ -983,7 +996,7 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
                   <TableCell className="font-medium">
                     {employee.name || <span className="italic text-muted-foreground">{t('salary.employee.unnamed')}</span>}
                   </TableCell>
-                  <TableCell className="text-right">{employee.workload}</TableCell>
+                  <TableCell className="text-right">{formatWorkloadPercentage(employee.workload)}</TableCell>
                   {!compactView && <TableCell className="text-right">{employee.age}</TableCell>}
                   {!compactView && <TableCell className="text-right">{employee.seniority}</TableCell>}
                   {board.dimensions.map(dim => {
@@ -1008,10 +1021,10 @@ export const SalaryView: React.FC<SalaryViewProps> = () => {
                     if (monthlySum === 0) return <span className="text-muted-foreground">—</span>;
                     return <span title={adjs.map(a => `${a.label}: ${formatCurrency(a.amount, currency)} (${a.frequency ?? 'monthly'})`).join('\n')}>{formatCurrency(monthlySum, currency)}</span>;
                   })()}</TableCell>
-                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossMonthlyPure, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({employee.workload}%)</span>}</TableCell>}
-                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossMonthlyWith13, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({employee.workload}%)</span>}</TableCell>}
-                  <TableCell className="text-right bg-muted/30 font-medium">{formatCurrency(computation.grossMonthlyWith13AndAdjustments, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({employee.workload}%)</span>}</TableCell>
-                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossAnnualWithout13, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({employee.workload}%)</span>}</TableCell>}
+                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossMonthlyPure, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({formatWorkloadPercentage(employee.workload)}%)</span>}</TableCell>}
+                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossMonthlyWith13, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({formatWorkloadPercentage(employee.workload)}%)</span>}</TableCell>}
+                  <TableCell className="text-right bg-muted/30 font-medium">{formatCurrency(computation.grossMonthlyWith13AndAdjustments, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({formatWorkloadPercentage(employee.workload)}%)</span>}</TableCell>
+                  {!compactView && <TableCell className="text-right">{formatCurrency(computation.grossAnnualWithout13, currency)}{employee.workload !== 100 && <span className="text-xs text-muted-foreground ml-1">({formatWorkloadPercentage(employee.workload)}%)</span>}</TableCell>}
                   {!compactView && <TableCell className="text-right">{formatCurrency(computation.netMonthlyWith13, currency)}</TableCell>}
                   <TableCell className="text-right whitespace-nowrap">
                     <Button variant="ghost" size="sm" onClick={() => moveEmployee(index, -1)} disabled={index === 0} title={t('salary.action.moveUp')}>
@@ -1349,6 +1362,7 @@ const BudgetField: React.FC<{
 const SimulatorPanel: React.FC<{ board: SalaryBoardEntity }> = ({ board }) => {
   const { t } = useTranslation();
   const [workload, setWorkload] = useState(100);
+  const [workloadInput, setWorkloadInput] = useState(() => formatWorkloadPercentage(100));
   const [age, setAge] = useState(30);
   const [seniority, setSeniority] = useState(0);
   const [adjustments, setAdjustments] = useState<EmployerAdjustment[]>([{ id: newId(), label: t('salary.employee.defaultAdjustmentLabel'), amount: 0, frequency: 'monthly' }]);
@@ -1393,7 +1407,22 @@ const SimulatorPanel: React.FC<{ board: SalaryBoardEntity }> = ({ board }) => {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="space-y-1">
             <Label>{t('salary.simulator.workload')}</Label>
-            <Input type="number" min={0} value={workload} onChange={e => setWorkload(parseFloat(e.target.value) || 0)} />
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              step="0.01"
+              value={workloadInput}
+              onChange={e => {
+                const raw = e.target.value;
+                setWorkloadInput(raw);
+                const parsed = parseWorkloadPercentage(raw);
+                if (parsed !== null) {
+                  setWorkload(parsed);
+                }
+              }}
+              onBlur={() => setWorkloadInput(formatWorkloadPercentage(workload))}
+            />
           </div>
           <div className="space-y-1">
             <Label>{t('salary.simulator.age')}</Label>
@@ -1759,7 +1788,7 @@ const TeamSimulatorPanel: React.FC<{ board: SalaryBoardEntity }> = ({ board }) =
                   <span className="text-sm flex-1 truncate font-medium">
                     {emp.name || <span className="italic text-muted-foreground">{t('salary.employee.unnamed')}</span>}
                   </span>
-                  <span className="text-xs text-muted-foreground">{emp.workload}%</span>
+                  <span className="text-xs text-muted-foreground">{formatWorkloadPercentage(emp.workload)}%</span>
                   {!emp._simHidden && (
                     <span className="text-xs text-right w-28">{formatCurrency(comp.grossMonthly, currency)}</span>
                   )}

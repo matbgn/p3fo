@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Sind Sie sicher, dass Sie Benutzer \"{{name}}\" löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden.",
     "deleteFailed": "Benutzer konnte nicht gelöscht werden. Bitte versuchen Sie es erneut.",
+    "usernameInvalid": "Der Benutzername darf nicht leer sein",
+    "usernameUpdateFailed": "Benutzername konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "workloadInvalid": "Pensum muss eine Zahl zwischen 0 und 100 sein",
     "workloadUpdateFailed": "Pensum konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "loading": "Benutzer werden geladen...",
@@ -1258,7 +1260,9 @@
       "N": "Nicht erreicht",
       "K": "Kennzahlen",
       "P": "Geplant"
-    }
+    },
+    "becomeModeratorConfirm": "Möchten Sie wirklich die Moderator-Rolle übernehmen? Nur tun, wenn der aktuelle Moderator die Sitzung verlassen hat oder nicht verfügbar ist.",
+    "resetAllVotesConfirm": "Möchten Sie wirklich alle Stimmen zurücksetzen? Dies löscht jede Stimme, behält aber alle Karten."
   },
   "dream": {
     "title": "Traumtafel",
@@ -1366,7 +1370,14 @@
     "dream": "Traum",
     "exportFailed": "Tafelexport fehlgeschlagen: {{error}}",
     "importSuccess": "Tafel erfolgreich importiert!",
-    "importFailed": "Fehler beim Importieren der Tafel: {{error}}"
+    "importFailed": "Fehler beim Importieren der Tafel: {{error}}",
+    "printPdf": "Drucken / PDF exportieren",
+    "printTitle": "Board drucken",
+    "printDescription": "Wählen Sie, was in der Druckansicht enthalten sein soll. Speichern Sie über den Druckdialog des Browsers als PDF.",
+    "printIncludeComments": "Kommentare einschließen",
+    "printIncludeAuthors": "Autorennamen einschließen",
+    "printAnonymousNote": "Anonyme Karten und Kommentare verbergen Autorennamen nur in der Oberfläche und in Druckansichten. Interne Eigentümerschaft bleibt zum Bearbeiten gespeichert und kann weiterhin aus gemeinsamen Tafeldaten oder über die Snapshot-API ausgelesen werden.",
+    "printNow": "Drucken"
   },
   "boardHistory": {
     "button": "Verlauf",
@@ -1853,6 +1864,7 @@
     "addCard": "Karte hinzufügen",
     "addCardWithName": "Karte mit Ihrem Namen hinzufügen",
     "addAnonymousCard": "Anonyme Karte hinzufügen",
+    "anonymousUiOnlyNote": "Name nur in der Oberfläche verborgen. Interne Eigentümerschaft bleibt zum Bearbeiten gespeichert und kann weiterhin aus gemeinsamen Tafeldaten oder über die API ausgelesen werden.",
     "noCards": "Noch keine Karten in dieser Spalte.",
     "noVotesCastYet": "Noch keine Stimmen abgegeben",
     "voters": "Abstimmende",
@@ -1895,9 +1907,52 @@
       "ungroup": "Gruppierung aufheben",
       "popOut": "Aus Gruppe entfernen",
       "pin": "Gruppe oben anheften",
-      "unpin": "Gruppe lösen"
+      "unpin": "Gruppe lösen",
+      "deleteGroup": "Gruppe und Karten löschen"
     },
-    "difficultyLabel": "Schwierigkeit: {{level}}"
+    "confirmDeleteCardTitle": "Karte löschen?",
+    "confirmDeleteCardDescription": "Diese Karte wird dauerhaft entfernt. Diese Aktion kann nicht rückgängig gemacht werden.",
+    "deleteCard": "Karte löschen",
+    "confirmDeleteGroupTitle": "Gruppe löschen?",
+    "confirmDeleteGroupDescription": "Die Gruppe und alle ihre Karten werden dauerhaft entfernt, einschließlich Verknüpfungen und Anheftungen. Diese Aktion kann nicht rückgängig gemacht werden.",
+    "confirmUngroupTitle": "Gruppierung aufheben?",
+    "confirmUngroupDescription": "Die Gruppe wird aufgelöst und ihre Karten bleiben auf dem Board.",
+    "confirmResetTitle": "Zurücksetzen?",
+    "reset": "Zurücksetzen",
+    "dragCard": "Zum Verschieben oder Gruppieren ziehen",
+    "dragGroup": "Zum Verschieben oder Zusammenführen ziehen",
+    "difficultyLabel": "Schwierigkeit: {{level}}",
+    "columnLocked": "Spalte ist gesperrt",
+    "comments": {
+      "title": "Kommentare",
+      "toggle": "Kommentare anzeigen",
+      "empty": "Noch keine Kommentare.",
+      "placeholder": "Kommentar schreiben...",
+      "add": "Kommentar hinzufügen",
+      "anonymous": "Anonym posten",
+      "edit": "Kommentar bearbeiten",
+      "delete": "Kommentar löschen"
+    },
+    "presence": {
+      "online": "{{count}} online",
+      "online_one": "1 online",
+      "you": "Sie",
+      "inactive": "Inaktiv",
+      "cardsCount": "{{count}} Karten",
+      "cardsCount_one": "1 Karte"
+    },
+    "reorderColumn": "Zum Umordnen der Spalte ziehen",
+    "changeColumnColor": "Spaltenfarbe ändern",
+    "filters": "Filter",
+    "controls": "Steuerung",
+    "exitFocus": "Fokus verlassen",
+    "exitFocusTitle": "Fokusmodus verlassen (F11 oder Esc)",
+    "lockColumn": "Spalte sperren",
+    "unlockColumn": "Spalte entsperren",
+    "vote": "Abstimmen",
+    "changeAuthor": "Autor ändern",
+    "increasePoints": "Punkte erhöhen",
+    "decreasePoints": "Punkte verringern"
   },
   "storyboard": {
     "difficultyTitle": "Schwierigkeit: {{level}}"
@@ -2364,7 +2419,10 @@
       "todos": "Folgeaufgaben (TODOs)",
       "who5Scale": "Letzte vier Wochen · 0 nie, 5 die ganze Zeit",
       "who5Recorded": "Deine Antwort wurde anonym gespeichert. Sie kann nicht geändert werden.",
+      "who5Editable": "Du kannst deine Antwort ändern, bis der Sprint geschlossen ist.",
       "who5Submit": "Anonym senden",
+      "who5Update": "Antwort aktualisieren",
+      "who5Error": "Wohlbefindens-Antwort konnte nicht aktualisiert werden",
       "who5Aggregate": "{{count}} Antworten · nur Team-Aggregat",
       "who5None": "Noch keine Antworten",
       "who5Privacy": "Eine Antwort pro Person und Sprint. Nur das Team-Aggregat ist sichtbar; individuelle Antworten werden nie angezeigt.",
@@ -2698,7 +2756,14 @@
       "lilac": "Flieder"
     },
     "customColor": "Eigene Farbe",
-    "labelSuggestions": "Kategorien"
+    "labelSuggestions": "Kategorien",
+    "repeatFrom": "Zählen ab",
+    "repeatFromScheduled": "Geplantem Datum",
+    "repeatFromCompletion": "Abschluss",
+    "repeatNextToday": "Als Nächstes: {{date}}",
+    "repeatAfterDoneHint": "Alle {{count}} Tag(e) nach Abschluss",
+    "completePreviousFirst": "Erst das vorherige Vorkommen erledigen",
+    "repeatDoneNext": "Erledigt. Als Nächstes: {{date}}"
   },
   "tour": {
     "progress": "Schritt {{current}} von {{total}}",

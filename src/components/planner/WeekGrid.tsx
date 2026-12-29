@@ -11,6 +11,7 @@ type WeekGridProps = {
   users: UserWithTrigram[];
   onQuickAdd: (date: string) => void;
   onOpen: (task: Task) => void;
+  onOpenProjected: (task: Task) => void;
   onToggleDone: (task: Task) => void;
   onContextMenu: (task: Task, event: React.MouseEvent) => void;
   onDropTaskId: (taskId: string, date: string) => void;
@@ -23,6 +24,7 @@ export const WeekGrid: React.FC<WeekGridProps> = ({
   users,
   onQuickAdd,
   onOpen,
+  onOpenProjected,
   onToggleDone,
   onContextMenu,
   onDropTaskId,
@@ -41,6 +43,7 @@ export const WeekGrid: React.FC<WeekGridProps> = ({
           users={users}
           onQuickAdd={onQuickAdd}
           onOpen={onOpen}
+          onOpenProjected={onOpenProjected}
           onToggleDone={onToggleDone}
           onContextMenu={onContextMenu}
           onDropTaskId={onDropTaskId}

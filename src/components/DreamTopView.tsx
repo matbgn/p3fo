@@ -33,6 +33,7 @@ import { StoryboardDropIndicator } from './StoryboardDropIndicator';
 
 interface DreamTopViewProps {
   onFocusOnTask: (taskId: string) => void;
+  isActive?: boolean;
 }
 
 type ActiveView = 'intentionalFramework' | 'collaborativeFramework' | 'dream' | 'storyboard' | 'prioritization';
@@ -40,7 +41,7 @@ type ActiveView = 'intentionalFramework' | 'collaborativeFramework' | 'dream' | 
 const ViewToggleButtons: React.FC<{ activeView: ActiveView; setActiveView: (v: ActiveView) => void; enabledSubViews: ActiveView[] }> = React.memo(({ activeView, setActiveView, enabledSubViews }) => {
   const { t } = useTranslation();
   return (
-  <div className="flex space-x-2">
+  <div className="flex flex-wrap gap-2">
     {enabledSubViews.includes('intentionalFramework') && (
     <Button
       variant={activeView === 'intentionalFramework' ? 'default' : 'outline'}
@@ -85,7 +86,7 @@ const ViewToggleButtons: React.FC<{ activeView: ActiveView; setActiveView: (v: A
   );
 });
 
-const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
+const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask, isActive = true }) => {
   const { t } = useTranslation();
   const { setFocusedTaskId, focusedTaskId, pendingSubView, clearPendingSubView, disabledModules } = useViewNavigation();
   const { cardCompactness } = useViewDisplay();
@@ -285,7 +286,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
         <Card className={`flex-1 flex flex-col border-0 shadow-none ${isFocusMode ? 'overflow-auto' : ''}`}>
           {!isFocusMode && (
             <CardHeader className="flex flex-col space-y-4 pb-2">
-              <div className="flex flex-row items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <CardTitle>{t('dreamTop.dreamBoard')}</CardTitle>
                 <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} />
               </div>
@@ -294,6 +295,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
           <CardContent className="flex-grow overflow-hidden p-0">
             <DreamView
               onPromoteToKanban={handlePromoteToKanban}
+              isActive={isActive}
               focusModeHeaderContent={isFocusMode ? <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} /> : undefined}
             />
           </CardContent>
@@ -311,7 +313,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
         <Card className={`flex-1 flex flex-col border-0 shadow-none ${isFocusMode ? 'overflow-auto' : ''}`}>
           {!isFocusMode && (
             <CardHeader className="flex flex-col space-y-4 pb-2">
-              <div className="flex flex-row items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <CardTitle>{viewTitle}</CardTitle>
                 <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} />
               </div>
@@ -334,7 +336,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
         <Card className={`flex-1 flex flex-col border-0 shadow-none ${isFocusMode ? 'overflow-auto' : ''}`}>
           {!isFocusMode && (
             <CardHeader className="flex flex-col space-y-4 pb-2">
-              <div className="flex flex-row items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <CardTitle>{viewTitle}</CardTitle>
                 <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} />
               </div>
@@ -374,7 +376,7 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
       <Card className={`flex-1 flex flex-col border-0 shadow-none ${isFocusMode ? 'overflow-auto' : ''}`}>
         {!isFocusMode && (
           <CardHeader className="flex flex-col space-y-4 pb-2">
-            <div className="flex flex-row items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <CardTitle>{viewTitle}</CardTitle>
               <ViewToggleButtons activeView={activeView} setActiveView={setActiveView} enabledSubViews={enabledSubViews} />
             </div>
@@ -530,11 +532,11 @@ const DreamTopViewInner: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
   );
 };
 
-const DreamTopView: React.FC<DreamTopViewProps> = ({ onFocusOnTask }) => {
+const DreamTopView: React.FC<DreamTopViewProps> = ({ onFocusOnTask, isActive = true }) => {
   return (
     <FocusModeProvider viewId="dream">
       <FocusModeOverlay>
-        <DreamTopViewInner onFocusOnTask={onFocusOnTask} />
+        <DreamTopViewInner onFocusOnTask={onFocusOnTask} isActive={isActive} />
       </FocusModeOverlay>
     </FocusModeProvider>
   );

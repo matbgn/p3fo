@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import type { VotingPhase } from '@/lib/persistence-types';
 
 export const MJ_SCALE = [
     { value: -1, label: 'Reject', color: 'bg-red-600', hoverColor: 'hover:bg-red-700', icon: '⛔' },
@@ -47,4 +48,21 @@ const VOTING_MODE_KEYS: Record<string, string> = {
 
 export function votingModeLabel(t: TFunction, mode: string): string {
     return t(VOTING_MODE_KEYS[mode] ?? '');
+}
+
+/**
+ * Board voting is driven per column (each column can open, reveal, or close
+ * its own vote). The board-level badge must therefore reflect the columns'
+ * effective phases rather than the legacy board-level field, which stays
+ * IDLE while a single column is voting.
+ */
+export function resolveBoardVotingPhase(
+    columns: Array<{ votingPhase?: VotingPhase }>,
+    fallback: VotingPhase,
+): VotingPhase {
+    if (columns.length === 0) return fallback;
+    const phases = columns.map(column => column.votingPhase ?? fallback);
+    if (phases.includes('VOTING')) return 'VOTING';
+    if (phases.includes('REVEALED')) return 'REVEALED';
+    return 'IDLE';
 }

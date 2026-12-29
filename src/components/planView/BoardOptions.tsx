@@ -14,7 +14,9 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Settings, Download, Upload, UsersRound, ThumbsUp } from 'lucide-react';
+import { Settings, Download, Upload, UsersRound, ThumbsUp, Printer } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
+import type { BoardPrintOptions } from '@/lib/board-print';
 
 export interface BoardTypeConfig {
     type: 'fertilization' | 'dream';
@@ -27,6 +29,7 @@ interface BoardOptionsProps {
     onToggleOfflineVotesPanel: (show: boolean) => void;
     boardConfig: BoardTypeConfig;
     isModerator: boolean;
+    onPrint?: (options: BoardPrintOptions) => void;
 }
 
 export const BoardOptions: React.FC<BoardOptionsProps> = ({
@@ -34,6 +37,7 @@ export const BoardOptions: React.FC<BoardOptionsProps> = ({
     onToggleOfflineVotesPanel,
     boardConfig,
     isModerator,
+    onPrint,
 }) => {
     const { t } = useTranslation();
     const [isOpen, setIsOpen] = useState(false);
@@ -42,6 +46,9 @@ export const BoardOptions: React.FC<BoardOptionsProps> = ({
     const [importWarningAccepted, setImportWarningAccepted] = useState(false);
     const [isExporting, setIsExporting] = useState(false);
     const [isImporting, setIsImporting] = useState(false);
+    const [printDialogOpen, setPrintDialogOpen] = useState(false);
+    const [printIncludeComments, setPrintIncludeComments] = useState(true);
+    const [printIncludeAuthors, setPrintIncludeAuthors] = useState(true);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const handleExport = () => {
@@ -141,6 +148,21 @@ export const BoardOptions: React.FC<BoardOptionsProps> = ({
                                 {isExporting ? t('boardOptions.exporting') : t('boardOptions.exportJson')}
                             </Button>
 
+                            {onPrint && (
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="w-full justify-start gap-2"
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        setPrintDialogOpen(true);
+                                    }}
+                                >
+                                    <Printer className="h-4 w-4" />
+                                    {t('boardOptions.printPdf')}
+                                </Button>
+                            )}
+
                             <Button
                                 variant="outline"
                                 size="sm"
@@ -227,6 +249,43 @@ export const BoardOptions: React.FC<BoardOptionsProps> = ({
                                 </div>
                             </div>
                         )}
+                    </div>
+                </DialogContent>
+            </Dialog>
+
+            <Dialog open={printDialogOpen} onOpenChange={setPrintDialogOpen}>
+                <DialogContent className="sm:max-w-md">
+                    <DialogHeader>
+                        <DialogTitle>{t('boardOptions.printTitle')}</DialogTitle>
+                        <DialogDescription>{t('boardOptions.printDescription')}</DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-4 py-2">
+                        <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
+                            <span>{t('boardOptions.printIncludeComments')}</span>
+                            <Switch checked={printIncludeComments} onCheckedChange={setPrintIncludeComments} />
+                        </label>
+                        <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
+                            <span>{t('boardOptions.printIncludeAuthors')}</span>
+                            <Switch checked={printIncludeAuthors} onCheckedChange={setPrintIncludeAuthors} />
+                        </label>
+                        <p className="text-xs text-muted-foreground">{t('boardOptions.printAnonymousNote')}</p>
+                        <div className="flex justify-end gap-2">
+                            <Button variant="outline" onClick={() => setPrintDialogOpen(false)}>
+                                {t('common.cancel')}
+                            </Button>
+                            <Button
+                                onClick={() => {
+                                    onPrint?.({
+                                        includeComments: printIncludeComments,
+                                        includeAuthors: printIncludeAuthors,
+                                    });
+                                    setPrintDialogOpen(false);
+                                }}
+                            >
+                                <Printer className="h-4 w-4 mr-2" />
+                                {t('boardOptions.printNow')}
+                            </Button>
+                        </div>
                     </div>
                 </DialogContent>
             </Dialog>

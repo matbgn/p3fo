@@ -24,7 +24,7 @@ import { loadFiltersFromSessionStorage, subscribeToFilterChanges } from '@/lib/f
 import { addDays, addDaysToKey, addWeeks, combineDateKeyAndTime, isoWeekNumber, normalizeDueTimestamp, parseDateKey, startOfDay, startOfWeek, toDateKey } from '@/lib/planner/dates';
 import { isModuleEffectivelyDisabled } from '@/lib/persistence-types';
 import type { CircleEntity } from '@/lib/persistence-types';
-import { dueOffsetForSeries, expandSeriesForRange, isOccurrence, isSeriesTemplate, parseOccurrenceId } from '@/lib/recurrence/engine';
+import { dueOffsetForSeries, expandSeriesForRange, groupExceptionsBySeries, isSeriesTemplate, parseOccurrenceId } from '@/lib/recurrence/engine';
 import { formatDateRangeTitle, formatMonthTitle, formatWeekNumber, formatWeekSpan } from '@/lib/planner/format';
 import { getDefaultFilters, validateFilters, mergeViewFilters, taskMatchesFilters } from '@/lib/filter-merge';
 import { taskColorBar } from '@/lib/planner/colors';
@@ -217,21 +217,10 @@ const ProgramView: React.FC<ProgramViewProps> = ({ focusHeaderRightContent }) =>
     return baseParentTasks.filter(task => matchesDisplayFilters(task, displayFilters, circles));
   }, [baseParentTasks, circles, displayFilters, layout]);
 
-  const recurrenceExceptions = useMemo(
-    () => layout === 'planner' ? [] : tasks.filter((task) => isOccurrence(task)),
+  const exceptionsBySeries = useMemo(
+    () => layout === 'planner' ? new Map<string, Task[]>() : groupExceptionsBySeries(tasks),
     [layout, tasks],
   );
-
-  const exceptionsBySeries = useMemo(() => {
-    const map = new Map<string, Task[]>();
-    for (const exception of recurrenceExceptions) {
-      if (!exception.seriesId) continue;
-      const list = map.get(exception.seriesId);
-      if (list) list.push(exception);
-      else map.set(exception.seriesId, [exception]);
-    }
-    return map;
-  }, [recurrenceExceptions]);
 
   const seriesTemplates = useMemo(
     () => layout === 'planner' ? [] : tasks.filter((task) =>

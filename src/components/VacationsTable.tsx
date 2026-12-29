@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import { VacationsDataPoint } from "@/utils/projectedHours";
+import { formatWorkloadPercentage } from "@/lib/workload-percentage";
 import { Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
@@ -107,7 +108,7 @@ const VacationsTable: React.FC<VacationsTableProps> = ({ data, onUpdate, onDelet
                             <TableRow key={row.descId}>
                                 <TableCell className="font-medium">{row.descId}</TableCell>
                                 <TableCell>
-                                    <span>{row.workload}</span>
+                                    <span>{formatWorkloadPercentage(row.workload)}</span>
                                 </TableCell>
                                 <TableCell>
                                     {row.vacationsDue.toFixed(1)}

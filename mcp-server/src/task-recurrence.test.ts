@@ -50,6 +50,26 @@ describe('recurrence anchor validation', () => {
     );
   });
 
+  it('accepts a rule that counts from completion', () => {
+    assert.equal(
+      validateRecurrenceAnchor(
+        '2026-12-19',
+        '{"type":"afterCompletion","every":21}',
+      ),
+      null,
+    );
+  });
+
+  it('rejects the retired from field', () => {
+    assert.match(
+      validateRecurrenceAnchor(
+        '2026-12-19',
+        '{"type":"daily","every":21,"from":"completion"}',
+      ) ?? '',
+      /from/,
+    );
+  });
+
   it('does not require an anchor when the recurrence is cleared', () => {
     assert.equal(validateRecurrenceAnchor(null, null), null);
   });

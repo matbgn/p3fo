@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useToast } from '@/hooks/use-toast';
-import { applyImportedData, extractImportErrorMessage, CURRENT_SCHEMA_VERSION } from '@/lib/apply-imported-data';
+import { applyImportedData, extractImportErrorMessage, CURRENT_BACKUP_SCHEMA_VERSION } from '@/lib/apply-imported-data';
 import { queueImportWarning } from '@/lib/import-notice';
 
 const DataImporter: React.FC = () => {
@@ -26,11 +26,11 @@ const DataImporter: React.FC = () => {
             const importedData = JSON.parse(e.target.result as string);
 
             // Schema version check
-            if (importedData.schemaVersion !== undefined && importedData.schemaVersion > CURRENT_SCHEMA_VERSION) {
+            if (importedData.schemaVersion !== undefined && importedData.schemaVersion > CURRENT_BACKUP_SCHEMA_VERSION) {
               toast({
                 variant: 'destructive',
                 title: t('dataImport.unsupportedSchemaTitle'),
-                description: t('dataImport.unsupportedSchemaDescription', { v: importedData.schemaVersion, max: CURRENT_SCHEMA_VERSION }),
+                description: t('dataImport.unsupportedSchemaDescription', { v: importedData.schemaVersion, max: CURRENT_BACKUP_SCHEMA_VERSION }),
               });
               return;
             }

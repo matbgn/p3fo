@@ -20,14 +20,17 @@ export async function resolveCloseAnalytics(db: DbClient): Promise<CloseAnalytic
 }
 
 /**
- * WHO-5 aggregate for one sprint, resolved through the shared rule. Returns
- * `null` only when nobody has answered, so a solo team's score is captured.
+ * WHO-5 aggregate for one sprint in one scope, resolved through the shared rule.
+ * Returns `null` only when nobody has answered, so a solo team's score is
+ * captured. Sprint ids are only unique per scope, so the scope is part of the
+ * lookup like the retro contributions.
  */
 export async function resolveSprintWho5(
   db: DbClient,
+  scopeCircleId: string,
   sprintId: string,
 ): Promise<SprintWellbeingAggregate | null> {
   return buildWellbeingAggregate(
-    (await db.getSprintWellbeing(sprintId)).map((entry) => entry.answers),
+    (await db.getSprintWellbeing(scopeCircleId, sprintId)).map((entry) => entry.answers),
   );
 }

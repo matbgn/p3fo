@@ -1,7 +1,23 @@
+import { resolveCompletedAtMs } from '@/lib/metrics';
 import { toDateKey } from './dates';
 import type { PlannerTaskLike } from './types';
 
 export type PlannerPlacementTask = PlannerTaskLike & { completedAt?: number | string | null };
+
+/**
+ * The local day a Done row was completed on. Delegates to the single
+ * completion-time rule (`completedAt`, falling back to `terminationDate`) so
+ * card placement and completion-based recurrence cannot disagree.
+ * Returns null when the row has no usable completion timestamp.
+ */
+export function completionDayKey(
+  task: PlannerPlacementTask & { triageStatus: string },
+): string | null {
+  if (task.triageStatus !== 'Done') return null;
+  const completed = resolveCompletedAtMs(task);
+  if (completed === undefined) return null;
+  return toDateKey(new Date(completed));
+}
 
 /**
  * The day column a card belongs to.
@@ -17,10 +33,6 @@ export type PlannerPlacementTask = PlannerTaskLike & { completedAt?: number | st
  */
 export function plannerPlacementDate(task: PlannerPlacementTask): string | null {
   if (!task.plannedDate) return null;
-  if (task.triageStatus !== 'Done' || task.completedAt == null) return task.plannedDate;
-
-  const completed = new Date(task.completedAt);
-  if (Number.isNaN(completed.getTime())) return task.plannedDate;
-
-  return toDateKey(completed);
+  if (task.triageStatus !== 'Done') return task.plannedDate;
+  return completionDayKey({ ...task, triageStatus: task.triageStatus }) ?? task.plannedDate;
 }

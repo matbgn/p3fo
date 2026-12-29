@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Are you sure you want to delete user \"{{name}}\"? This action cannot be undone.",
     "deleteFailed": "Failed to delete user. Please try again.",
+    "usernameInvalid": "User name cannot be empty",
+    "usernameUpdateFailed": "Failed to update user name. Please try again.",
     "workloadInvalid": "Workload must be a number between 0 and 100",
     "workloadUpdateFailed": "Failed to update workload. Please try again.",
     "loading": "Loading users...",
@@ -1258,7 +1260,9 @@
       "N": "Non-Achieved",
       "K": "Key numbers",
       "P": "Planned"
-    }
+    },
+    "becomeModeratorConfirm": "Are you sure you want to take over as moderator? Only do this if the current moderator has left the session or is unavailable.",
+    "resetAllVotesConfirm": "Are you sure you want to reset all votes? This will clear every vote but keep all cards."
   },
   "dream": {
     "title": "Dream Board",
@@ -1366,7 +1370,14 @@
     "dream": "Dream",
     "exportFailed": "Failed to export board: {{error}}",
     "importSuccess": "Board imported successfully!",
-    "importFailed": "Error importing board: {{error}}"
+    "importFailed": "Error importing board: {{error}}",
+    "printPdf": "Print / Export PDF",
+    "printTitle": "Print board",
+    "printDescription": "Choose what to include in the printable view. Use your browser print dialog to save as PDF.",
+    "printIncludeComments": "Include comments",
+    "printIncludeAuthors": "Include author names",
+    "printAnonymousNote": "Anonymous cards and comments hide author names in the UI and printouts only. Internal ownership is retained for editing and can still be recovered from shared board data or the snapshot API.",
+    "printNow": "Print"
   },
   "boardHistory": {
     "button": "History",
@@ -1853,6 +1864,7 @@
     "addCard": "Add Card",
     "addCardWithName": "Add card with your name",
     "addAnonymousCard": "Add anonymous card",
+    "anonymousUiOnlyNote": "Name hidden in the UI only. Internal ownership is retained for editing and can still be read from shared board data or the API.",
     "noCards": "No cards in this column yet.",
     "noVotesCastYet": "No votes cast yet",
     "voters": "voters",
@@ -1895,9 +1907,52 @@
       "ungroup": "Ungroup",
       "popOut": "Remove from group",
       "pin": "Pin group to top",
-      "unpin": "Unpin group"
+      "unpin": "Unpin group",
+      "deleteGroup": "Delete group and cards"
     },
-    "difficultyLabel": "Difficulty: {{level}}"
+    "confirmDeleteCardTitle": "Delete card?",
+    "confirmDeleteCardDescription": "This card will be permanently removed. This action cannot be undone.",
+    "deleteCard": "Delete card",
+    "confirmDeleteGroupTitle": "Delete group?",
+    "confirmDeleteGroupDescription": "The group and all of its cards will be permanently removed, including links and pins. This action cannot be undone.",
+    "confirmUngroupTitle": "Ungroup?",
+    "confirmUngroupDescription": "The group will be dissolved and its cards will remain on the board.",
+    "confirmResetTitle": "Reset?",
+    "reset": "Reset",
+    "dragCard": "Drag to move or group",
+    "dragGroup": "Drag to move or merge",
+    "difficultyLabel": "Difficulty: {{level}}",
+    "columnLocked": "Column is locked",
+    "comments": {
+      "title": "Comments",
+      "toggle": "Show comments",
+      "empty": "No comments yet.",
+      "placeholder": "Write a comment...",
+      "add": "Add comment",
+      "anonymous": "Post anonymously",
+      "edit": "Edit comment",
+      "delete": "Delete comment"
+    },
+    "presence": {
+      "online": "{{count}} online",
+      "online_one": "1 online",
+      "you": "you",
+      "inactive": "Inactive",
+      "cardsCount": "{{count}} cards",
+      "cardsCount_one": "1 card"
+    },
+    "reorderColumn": "Drag to reorder column",
+    "changeColumnColor": "Change column color",
+    "filters": "Filters",
+    "controls": "Controls",
+    "exitFocus": "Exit Focus",
+    "exitFocusTitle": "Exit focus mode (F11 or Esc)",
+    "lockColumn": "Lock column",
+    "unlockColumn": "Unlock column",
+    "vote": "Vote",
+    "changeAuthor": "Change author",
+    "increasePoints": "Increase points",
+    "decreasePoints": "Decrease points"
   },
   "storyboard": {
     "difficultyTitle": "Difficulty: {{level}}"
@@ -2364,7 +2419,10 @@
       "todos": "Follow-up actions (TODOs)",
       "who5Scale": "Last four weeks · 0 at no time, 5 all of the time",
       "who5Recorded": "Your response is recorded anonymously. It cannot be changed.",
+      "who5Editable": "You can change your response until the sprint is closed.",
       "who5Submit": "Submit anonymously",
+      "who5Update": "Update response",
+      "who5Error": "Could not update your well-being response",
       "who5Aggregate": "{{count}} responses · team aggregate only",
       "who5None": "No responses yet",
       "who5Privacy": "One response per person per sprint. Only the team aggregate is visible; individual answers are never shown.",
@@ -2698,7 +2756,14 @@
       "lilac": "Lilac"
     },
     "customColor": "Custom color",
-    "labelSuggestions": "Categories"
+    "labelSuggestions": "Categories",
+    "repeatFrom": "Counting from",
+    "repeatFromScheduled": "Scheduled date",
+    "repeatFromCompletion": "Completion",
+    "repeatNextToday": "Next: {{date}}",
+    "repeatAfterDoneHint": "Every {{count}} day(s) after completion",
+    "completePreviousFirst": "Complete the previous occurrence first",
+    "repeatDoneNext": "Done. Next: {{date}}"
   },
   "tour": {
     "progress": "Step {{current}} of {{total}}",

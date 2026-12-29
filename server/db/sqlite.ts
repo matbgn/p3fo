@@ -1,12 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, type UserProfileRow, type UserWorkloadRow } from './index.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql } from './legacy-scopes.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
-import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { BOARD_SCOPE_TABLES, DEFAULTED_SCOPE_TABLES, SCOPE_COLUMN_ONLY_TABLES, SCOPED_TABLES } from './scope-tables.js';
+import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
   UserSettingsEntity,
@@ -38,15 +38,37 @@ import type {
   AccessGrantEntity,
 } from '../../src/lib/persistence-types.js';
 import {
+  accumulateSnapshotImportScopes,
+  assertSnapshotImportBatchWithinLimits,
   BoardSnapshotNotFoundError,
+  BOARD_SNAPSHOT_SELECT_COLUMNS,
+  isSnapshotImportSessionActive,
   MAX_SNAPSHOTS_PER_BOARD,
+  mergeSnapshotImportBatches,
+  parseSnapshotImportSessionScopes,
+  SNAPSHOT_IMPORT_SESSION_TTL_MS,
+  SnapshotImportSessionNotFoundError,
   nextSnapshotCreatedAt,
+  resolveSnapshotImportScopes,
+  snapshotRowToSnapshot,
   snapshotRowToSummary,
   withSnapshotMetrics,
 } from '../../src/lib/board-snapshots.js';
 import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import { mergeAttendeeDisplayName } from '../../src/lib/attendance.js';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy, sanitizeCategories, sanitizeColorLabels } from '../../src/lib/workspace-taxonomy.js';
+
+/** SQLite `sprintWellbeing` table definition (scoped composite key). */
+function sprintWellbeingTableSql(tableName: string): string {
+  return `CREATE TABLE IF NOT EXISTS "${tableName}" (
+      "scopeCircleId" TEXT NOT NULL,
+      "sprintId" TEXT NOT NULL,
+      "userId" TEXT NOT NULL,
+      "answers" TEXT NOT NULL, -- JSON number[5]
+      "submittedAt" TEXT NOT NULL,
+      PRIMARY KEY ("scopeCircleId", "sprintId", "userId")
+    )`;
+}
 
 // Raw database row types (SQLite stores booleans as 0/1 integers and JSON as strings)
 interface TaskDbRow {
@@ -384,15 +406,6 @@ export async function createSqliteClient(dbFile: string = './p3fo.db'): Promise<
   return new SqliteClient(db);
 }
 
-/**
- * Rows still carrying the legacy `'root'` sentinel (or NULL for tasks). The
- * sprintState branch only counts as pending when neither a legacy `'root'` nor
- * a real-root scoped row exists yet; gating it on the whole table let any
- * single circle's sprint write suppress the historical root sprint forever.
- * The statement text is shared with the Postgres client (see legacy-scopes.ts).
- */
-const LEGACY_SCOPES_PENDING_SQL = buildLegacyScopesPendingSql(() => '?');
-
 class SqliteClient implements DbClient {
   /**
    * Serializes access-grant mutations. `node:sqlite` is synchronous, but the
@@ -409,6 +422,11 @@ class SqliteClient implements DbClient {
     // one at a time on this process; no cross-replica lock is available or
     // needed for the single-writer SQLite deployment.
     return fn();
+  }
+
+  async tryWithMigrationLock<T>(fn: () => Promise<T>): Promise<boolean> {
+    await fn();
+    return true;
   }
 
   async withAccessGrantLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -463,6 +481,7 @@ class SqliteClient implements DbClient {
         "seriesId" TEXT,
         "occurrenceDate" TEXT,
         "deletedAt" TEXT,
+        "doneRecurrenceReconciledAt" TEXT,
         FOREIGN KEY("parentId") REFERENCES "tasks"("id")
       )
     `);
@@ -645,6 +664,27 @@ class SqliteClient implements DbClient {
         )
         `);
 
+    // Staged snapshot imports: batches live here until an atomic commit applies
+    // every touched scope in one transaction.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportSessions" (
+          "id" TEXT PRIMARY KEY,
+          "userId" TEXT NOT NULL,
+          "createdAt" INTEGER NOT NULL,
+          "totalBytes" INTEGER NOT NULL DEFAULT 0,
+          "scopes" TEXT NOT NULL DEFAULT '[]'
+        )
+        `);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS "boardSnapshotImportBatches" (
+          "sessionId" TEXT NOT NULL,
+          "seq" INTEGER NOT NULL,
+          "boardType" TEXT NOT NULL,
+          "payload" TEXT NOT NULL,
+          PRIMARY KEY ("sessionId", "seq")
+        )
+        `);
+
     // Salary Board table (transparent salary system)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS "salaryBoard" (
@@ -653,14 +693,13 @@ class SqliteClient implements DbClient {
         )
         `);
 
-    // Sprint ceremony state
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "sprintState" (
-          "id" INTEGER PRIMARY KEY,
-          "data" TEXT NOT NULL -- JSON string
-        )
-        `);
+    // Legacy pre-scope tables (`sprintState`, `legacyScopeMigrations`) are not
+    // created by fresh databases and are deliberately left untouched on
+    // existing ones instead of being dropped at boot: dropping them would
+    // destroy the only copy of historical sprint state and break rollback to a
+    // pre-upgrade replica.
 
+    // Sprint ceremony state (per scope)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
           "scopeCircleId" TEXT PRIMARY KEY,
@@ -669,25 +708,10 @@ class SqliteClient implements DbClient {
         )
         `);
 
-    // Marker for one-off legacy-scope migrations whose source row is preserved
-    // for rollback (mirrors the Postgres table).
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "legacyScopeMigrations" (
-          "name" TEXT PRIMARY KEY,
-          "completedAt" TEXT NOT NULL
-        )
-        `);
-
-    // Anonymous WHO-5 responses: one row per user per sprint, never exposed raw.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "sprintWellbeing" (
-          "sprintId" TEXT NOT NULL,
-          "userId" TEXT NOT NULL,
-          "answers" TEXT NOT NULL, -- JSON number[5]
-          "submittedAt" TEXT NOT NULL,
-          PRIMARY KEY ("sprintId", "userId")
-        )
-        `);
+    // Anonymous WHO-5 responses: one row per user per sprint, editable until the
+    // sprint closes and only ever returned to the contributing user. Sprint ids
+    // are only unique per scope, so `scopeCircleId` is part of the key.
+    this.db.exec(sprintWellbeingTableSql('sprintWellbeing'));
 
     // Attributed retrospective contributions: one row per user per sprint,
     // revealed in the closing report only once the sprint is closed. Sprint ids
@@ -1080,32 +1104,25 @@ class SqliteClient implements DbClient {
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_userSettings_oidc" ON "userSettings"("oidcIssuer", "oidcSub") WHERE "oidcSub" IS NOT NULL`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_userSettings_email" ON "userSettings"("email")`);
 
-    addColumn('tasks', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('votes', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('frameworks', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('boardSnapshots', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('reminders', 'scopeCircleId', 'TEXT');
-    addColumn('pomodoroSessions', 'scopeCircleId', 'TEXT');
-    addColumn('fertilizationBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('dreamBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('salaryBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    for (const table of DEFAULTED_SCOPE_TABLES) {
+      addColumn(table, 'scopeCircleId', "TEXT DEFAULT 'root'");
+    }
+    for (const table of SCOPE_COLUMN_ONLY_TABLES) {
+      addColumn(table, 'scopeCircleId', 'TEXT');
+    }
     // Only the tables that are actually scope-filtered keep a scope index.
     // Reminders and pomodoro sessions are per-user private data with no scope
-    // reader: leaving them out keeps them from re-flagging the legacy pending
-    // migration each time a new row is written. Existing rows already received
-    // the legacy 'root' sentinel from ADD COLUMN ... DEFAULT, so no NULL
-    // normalization runs at startup; POST /api/migrate-legacy-scopes owns any
-    // legacy rewrite (including a straggling NULL).
-    for (const table of LEGACY_SCOPED_TABLES) {
+    // reader.
+    for (const table of SCOPED_TABLES) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
     }
     // Scope filters use COALESCE("scopeCircleId", 'root'), which a plain column
     // index cannot satisfy. Add matching expression indexes so those filters
     // stay index-backed instead of falling back to a scan.
-    for (const table of LEGACY_SCOPED_TABLES) {
+    for (const table of SCOPED_TABLES) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope_coalesce" ON "${table}"(COALESCE("scopeCircleId", 'root'))`);
     }
-    for (const table of LEGACY_BOARD_TABLES) {
+    for (const table of BOARD_SCOPE_TABLES) {
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
     }
 
@@ -1136,13 +1153,6 @@ class SqliteClient implements DbClient {
 
     // Tasks organizational role link
     addColumn('tasks', 'roleId', 'TEXT');
-    // The legacy-scope migration places role-linked tasks with an UPDATE
-    // filtered on `roleId`. Build the index here, after the column is guaranteed
-    // to exist, so every SQLite database gets it. The priority table rebuild
-    // below recreates it for databases that take that branch; Postgres builds the
-    // equivalent index in `ensureScopeIndexes`, so this keeps the backends aligned.
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
-
     // Tasks linkedVoteIds column
     addColumn('tasks', 'linkedVoteIds', 'TEXT');
 
@@ -1173,6 +1183,12 @@ class SqliteClient implements DbClient {
     addColumn('tasks', 'seriesId', 'TEXT');
     addColumn('tasks', 'occurrenceDate', 'TEXT');
     addColumn('tasks', 'deletedAt', 'TEXT');
+    addColumn('tasks', 'doneRecurrenceReconciledAt', 'TEXT');
+    // Occurrence lookups filter tasks by `seriesId`; the partial index matches
+    // the periodic legacy Done-recurrence probe (normally empty once reconciled).
+    // The `triageStatus = 'Done'` predicate keeps active recurring templates out.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_seriesId" ON "tasks"("seriesId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_done_recurrence_legacy" ON "tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`);
 
     // Lazy backfill: before the temporal split, terminationDate was both the
     // deadline and the completion timestamp. Preserve both meanings for rows
@@ -1316,6 +1332,7 @@ class SqliteClient implements DbClient {
               "seriesId" TEXT,
               "occurrenceDate" TEXT,
               "deletedAt" TEXT,
+              "doneRecurrenceReconciledAt" TEXT,
               FOREIGN KEY("parentId") REFERENCES "tasks"("id")
             );
           `);
@@ -1328,27 +1345,27 @@ class SqliteClient implements DbClient {
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
               "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
-              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
+              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "doneRecurrenceReconciledAt"
             )
             SELECT
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
               "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
-              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
+              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "doneRecurrenceReconciledAt"
             FROM "tasks";
           `);
           this.db.exec(`DROP TABLE "tasks";`);
           this.db.exec(`ALTER TABLE "tasks_new" RENAME TO "tasks";`);
           // Recreate indexes dropped with the table.
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_priority" ON "tasks"("priority")`);
-    // The legacy-scope migration places role-linked tasks with an UPDATE
-    // filtered on `roleId`; without this each role iteration scans the table.
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
     // The rebuild dropped the scope indexes created earlier in migrateSchema.
     // Recreate them on the rebuilt table, otherwise scoped task filters fall back
     // to a full scan (and the `scopeCircleId` column must survive the copy).
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope" ON "tasks"("scopeCircleId")`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope_coalesce" ON "tasks"(COALESCE("scopeCircleId", 'root'))`);
+    // Same rebuild caveat for the recurrence lookup/legacy-probe indexes.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_seriesId" ON "tasks"("seriesId")`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_done_recurrence_legacy" ON "tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`);
           console.log('tasks.priority migrated to REAL.');
         } finally {
           if (wasFkEnabled) this.db.exec('PRAGMA foreign_keys = ON');
@@ -1374,7 +1391,7 @@ class SqliteClient implements DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1397,6 +1414,18 @@ class SqliteClient implements DbClient {
     if (options?.parentId) {
       conditions.push('"parentId" = ?');
       params.push(options.parentId);
+    }
+
+    if (options?.legacyDoneRecurrence) {
+      // Literal predicate matching `idx_tasks_done_recurrence_legacy` so the
+      // periodic legacy-row probe is an index scan, not a table scan.
+      conditions.push(LEGACY_DONE_RECURRENCE_PREDICATE);
+    }
+
+    if (options?.afterId !== undefined) {
+      // Keyset cursor for batch loops that mutate the filtered rows.
+      conditions.push('"id" > ?');
+      params.push(options.afterId);
     }
 
     if (excludeStatuses && excludeStatuses.length > 0) {
@@ -1454,8 +1483,10 @@ class SqliteClient implements DbClient {
     let sql = `SELECT * FROM "tasks"${whereClause}`;
     // Priority is ascending (1 = highest). Unprioritized tasks sort last so a
     // default listing starts with actionable work instead of archived/legacy
-    // low-value rows.
-    sql += ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
+    // low-value rows. A keyset cursor needs a stable id order instead.
+    sql += options?.afterId !== undefined
+      ? ' ORDER BY "id" ASC'
+      : ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
 
     if (pagination?.limit !== undefined) {
       sql += ' LIMIT ?';
@@ -1490,6 +1521,50 @@ class SqliteClient implements DbClient {
       .prepare('SELECT * FROM "tasks" WHERE "id" IN (SELECT value FROM json_each(?))')
       .all(JSON.stringify(Array.from(new Set(ids)))) as unknown as TaskDbRow[];
     return rows.map(mapSqliteTaskRow);
+  }
+
+  async getSeriesOccurrences(seriesIds: string[]): Promise<SeriesOccurrenceRow[]> {
+    if (seriesIds.length === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt"
+         FROM (
+           SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt",
+                  ROW_NUMBER() OVER (PARTITION BY "seriesId" ORDER BY "id") AS rn
+           FROM "tasks"
+           WHERE "seriesId" IN (SELECT value FROM json_each(?))
+         ) ranked
+         WHERE rn <= 2`,
+      )
+      .all(JSON.stringify(Array.from(new Set(seriesIds)))) as {
+        id: string;
+        seriesId: string | null;
+        occurrenceDate: string | null;
+        triageStatus: string;
+        recurrence: string | null;
+        createdAt: string | number | null;
+      }[];
+    return rows
+      .filter((row): row is typeof row & { seriesId: string } =>
+        typeof row.seriesId === 'string' && row.seriesId.length > 0,
+      )
+      .map((row) => ({
+        id: row.id,
+        seriesId: row.seriesId,
+        occurrenceDate: row.occurrenceDate ?? null,
+        triageStatus: row.triageStatus,
+        recurrence: row.recurrence ?? null,
+        createdAt: row.createdAt === null ? '' : String(row.createdAt),
+      }));
+  }
+
+  async markDoneRecurrenceReconciled(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    this.db
+      .prepare(
+        'UPDATE "tasks" SET "doneRecurrenceReconciledAt" = ? WHERE "id" IN (SELECT value FROM json_each(?))',
+      )
+      .run(new Date().toISOString(), JSON.stringify(Array.from(new Set(ids))));
   }
 
   async createTask(input: Partial<TaskEntity>): Promise<TaskEntity> {
@@ -1946,6 +2021,15 @@ class SqliteClient implements DbClient {
     return updated;
   }
 
+  async getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null> {
+    const row = this.db
+      .prepare(
+        'SELECT "userId" FROM "userSettings" WHERE "oidcIssuer" = ? AND "oidcSub" = ? LIMIT 1',
+      )
+      .get(issuer, subject) as { userId?: string } | undefined;
+    return row?.userId ?? null;
+  }
+
   async listUsers(): Promise<UserSettingsEntity[]> {
     const rows = this.db.prepare('SELECT * FROM "userSettings"').all() as unknown as UserSettingsDbRow[];
     return rows.map(row => ({
@@ -2209,133 +2293,17 @@ class SqliteClient implements DbClient {
     this.db.prepare('DELETE FROM "filters" WHERE "id" = 1').run();
   }
 
-  async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
-    if (rootScopeId === 'root') return false;
-    return Boolean(
-      this.db
-        .prepare(LEGACY_SCOPES_PENDING_SQL)
-        .get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId),
-    );
-  }
-
-  async findStrandedLegacyScopes(rootScopeId: string): Promise<string[]> {
-    if (rootScopeId === 'root') return [];
-    const stranded: string[] = [];
-    // One-row-per-scope tables: the admin migration preserves a legacy 'root'
-    // row when a real-root row already exists (rollback safety), so it can no
-    // longer be renamed and must be reconciled by hand.
-    for (const table of LEGACY_ONE_ROW_TABLES) {
-      const row = this.db
-        .prepare(
-          `SELECT 1 FROM "${table}" WHERE "scopeCircleId" = 'root' AND EXISTS (SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?)`,
-        )
-        .get(rootScopeId);
-      if (row) stranded.push(table);
-    }
-    // The legacy single-row `sprintState` is preserved after a successful copy
-    // so a rolled-back pre-upgrade replica still reads sprint ceremony state.
-    // The `legacyScopeMigrations` marker distinguishes that completed copy from a
-    // skipped one (a scoped sprint write created a real-root row first).
-    const legacySprint = this.db
-      .prepare(
-        `SELECT 1 FROM "sprintState"
-           WHERE "id" = 1 AND "data" IS NOT NULL
-             AND EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?)
-             AND NOT EXISTS (SELECT 1 FROM "legacyScopeMigrations" WHERE "name" = 'sprintState')`,
-      )
-      .get(rootScopeId);
-    if (legacySprint) stranded.push('sprintState');
-    return stranded;
-  }
-
-  async migrateLegacyScopes(rootScopeId: string): Promise<void> {
-    if (rootScopeId === 'root') return;
-    // Cheap idempotency guard: skip the full-table rewrite once nothing is left
-    // under the legacy 'root' sentinel (or NULL for tasks).
-    if (!this.db.prepare(LEGACY_SCOPES_PENDING_SQL).get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId)) return;
-    // `node:sqlite` is synchronous, so a single full-table transaction blocks the
-    // event loop (and every other request) for the whole rewrite. Split it into
-    // short per-phase transactions and yield between them; every phase is
-    // idempotent, so an interrupted run safely resumes on the next call.
-    const runInTransaction = <T>(fn: () => T): T => {
-      this.db.exec('BEGIN');
-      try {
-        const result = fn();
-        this.db.exec('COMMIT');
-        return result;
-      } catch (error) {
-        this.db.exec('ROLLBACK');
-        throw error;
-      }
-    };
-    const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-    // Phase 1: copy the legacy single-row sprint state into the scoped table.
-    // Only when no root-scoped destination row already exists. Preserve the
-    // legacy source row so a rolled-back pre-upgrade replica still reads sprint
-    // ceremony state; record completion in `legacyScopeMigrations` so a skipped
-    // copy is still distinguishable from a successful one in findStrandedLegacyScopes.
-    runInTransaction(() => {
-      const result = this.db.prepare(`INSERT OR IGNORE INTO "sprintStateScoped"("scopeCircleId", "data") SELECT 'root', "data" FROM "sprintState" WHERE "id" = 1 AND "data" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" IN ('root', ?))`).run(rootScopeId);
-      if (Number(result.changes) > 0) {
-        this.db.prepare(`INSERT OR REPLACE INTO "legacyScopeMigrations"("name", "completedAt") VALUES ('sprintState', ?)`).run(new Date().toISOString());
-      }
-    });
-    await yieldToEventLoop();
-
-    // Phase 2: place legacy role-linked tasks in the role's enclosing circle.
-    // One transaction (and a yield) per role keeps the synchronous rewrite from
-    // blocking the event loop for the whole workspace and releases locks early;
-    // each UPDATE is idempotent and the phase resumes safely.
-    const circles = this.db.prepare('SELECT "id", "parentId", "nodeType" FROM "circles"').all() as Array<{ id: string; parentId: string | null; nodeType: string }>;
-    const roleRows = this.db.prepare('SELECT DISTINCT "roleId" FROM "tasks" WHERE "roleId" IS NOT NULL').all() as Array<{ roleId: string }>;
-    for (const { roleId } of roleRows) {
-      const scopeId = nearestScopeId(circles, roleId);
-      if (!scopeId) continue;
-      runInTransaction(() => {
-        // Only the legacy sentinel/NULL is unmigrated. Including the real
-        // root scope id here would re-run the placement on every startup and
-        // silently pull a deliberately root-scoped role task into the role's
-        // circle each boot.
-        this.db.prepare('UPDATE "tasks" SET "scopeCircleId" = ? WHERE "roleId" = ? AND ("scopeCircleId" IS NULL OR "scopeCircleId" = \'root\')').run(scopeId, roleId);
-      });
-      await yieldToEventLoop();
-    }
-    await yieldToEventLoop();
-
-    // Phase 3: rewrite each legacy-scoped table in bounded batches. `node:sqlite`
-    // is synchronous, so a single full-table UPDATE would block the event loop;
-    // each batch commits separately and yields before the next.
-    for (const table of LEGACY_SCOPED_TABLES) {
-      for (;;) {
-        const changes = runInTransaction(() =>
-          this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "id" IN (SELECT "id" FROM "${table}" WHERE "scopeCircleId" = 'root' OR "scopeCircleId" IS NULL LIMIT ?)`).run(rootScopeId, LEGACY_MIGRATION_BATCH_SIZE).changes,
-        );
-        if (Number(changes) === 0) break;
-        await yieldToEventLoop();
-      }
-    }
-
-    // Phase 4: rename the one-row-per-scope tables when no destination exists.
-    runInTransaction(() => {
-      const sprintTarget = this.db.prepare('SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(rootScopeId);
-      // If a destination row already exists, keep the legacy 'root' row instead
-      // of deleting it. Deleting silently discarded state that a mixed-version
-      // rollout could still write under 'root', and made rollback unsafe.
-      if (!sprintTarget) this.db.prepare(`UPDATE "sprintStateScoped" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
-      for (const table of LEGACY_BOARD_TABLES) {
-        const target = this.db.prepare(`SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?`).get(rootScopeId);
-        // Preserve the legacy 'root' row when a destination row exists; do not
-        // delete it (see sprint state note above).
-        if (!target) this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
-      }
-    });
-  }
-
   // Fertilization Board
   async getFertilizationBoardState(scopeCircleId = 'root'): Promise<FertilizationBoardEntity | null> {
     const row = this.db.prepare('SELECT data FROM "fertilizationBoard" WHERE "scopeCircleId" = ?').get(scopeCircleId) as { data?: string } | undefined;
     return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
+  }
+
+  async getFertilizationBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const row = this.db
+      .prepare(`SELECT json_extract("data", '$.columnOrder') AS "columnOrder" FROM "fertilizationBoard" WHERE "scopeCircleId" = ?`)
+      .get(scopeCircleId) as { columnOrder?: unknown } | undefined;
+    return parseStoredColumnOrder(row?.columnOrder);
   }
 
   async updateFertilizationBoardState(state: FertilizationBoardEntity, scopeCircleId = 'root'): Promise<void> {
@@ -2352,6 +2320,13 @@ class SqliteClient implements DbClient {
     return row?.data ? { ...JSON.parse(row.data), scopeCircleId } : null;
   }
 
+  async getDreamBoardColumnOrder(scopeCircleId = 'root'): Promise<string[] | undefined> {
+    const row = this.db
+      .prepare(`SELECT json_extract("data", '$.columnOrder') AS "columnOrder" FROM "dreamBoard" WHERE "scopeCircleId" = ?`)
+      .get(scopeCircleId) as { columnOrder?: unknown } | undefined;
+    return parseStoredColumnOrder(row?.columnOrder);
+  }
+
   async updateDreamBoardState(state: DreamBoardEntity, scopeCircleId = 'root'): Promise<void> {
     this.db.prepare(`
       INSERT INTO "dreamBoard"("id", "scopeCircleId", "data")
@@ -2361,17 +2336,35 @@ class SqliteClient implements DbClient {
   }
 
   // Board snapshots
-  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
-    const rows = this.db
+  private queryBoardSnapshots(
+    boardType: BoardSnapshotType,
+    scopeCircleId: string,
+    includeContent: boolean,
+  ): Record<string, unknown>[] {
+    const columns = includeContent
+      ? `${BOARD_SNAPSHOT_SELECT_COLUMNS}, "data"`
+      : BOARD_SNAPSHOT_SELECT_COLUMNS;
+    return this.db
       .prepare(
-        `SELECT "id", "boardType", "scopeCircleId", "title", "createdAt", "createdBy", "createdByLabel", "trigger",
-                "schemaVersion", "cardCount", "groupCount", "sizeBytes"
+        `SELECT ${columns}
          FROM "boardSnapshots"
          WHERE "boardType" = ? AND COALESCE("scopeCircleId", 'root') = ?
          ORDER BY "createdAt" DESC, "id" DESC`,
       )
       .all(boardType, scopeCircleId) as Record<string, unknown>[];
-    return rows.map(row => snapshotRowToSummary(row));
+  }
+
+  async listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): Promise<BoardSnapshotSummary[]> {
+    return this.queryBoardSnapshots(boardType, scopeCircleId, false).map(row => snapshotRowToSummary(row));
+  }
+
+  async listBoardSnapshotsWithContent(
+    boardType: BoardSnapshotType,
+    scopeCircleId = 'root',
+  ): Promise<BoardSnapshot[]> {
+    return this.queryBoardSnapshots(boardType, scopeCircleId, true).map(row =>
+      snapshotRowToSnapshot(row, JSON.parse(String(row.data)) as BoardSnapshot['content']),
+    );
   }
 
   async getBoardSnapshot(id: string): Promise<BoardSnapshot | null> {
@@ -2379,11 +2372,7 @@ class SqliteClient implements DbClient {
       .prepare('SELECT * FROM "boardSnapshots" WHERE "id" = ?')
       .get(id) as Record<string, unknown> | undefined;
     if (!row) return null;
-    return {
-      ...snapshotRowToSummary(row),
-      boardType: row.boardType as BoardSnapshotType,
-      content: JSON.parse(String(row.data)),
-    } as BoardSnapshot;
+    return snapshotRowToSnapshot(row, JSON.parse(String(row.data)) as BoardSnapshot['content']);
   }
 
   private pruneBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId = 'root'): void {
@@ -2477,21 +2466,150 @@ class SqliteClient implements DbClient {
     }
   }
 
+  private applyBoardSnapshotImportRows(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
+  ): void {
+    const { replaceScopes: scopes, pruneScopes } = resolveSnapshotImportScopes(snapshots, replaceScopes);
+    for (const scope of scopes) {
+      this.db.prepare('DELETE FROM "boardSnapshots" WHERE "boardType" = ? AND COALESCE("scopeCircleId", \'root\') = ?').run(boardType, scope);
+    }
+    for (const snapshot of snapshots) {
+      if (snapshot.boardType !== boardType) continue;
+      this.insertBoardSnapshot(withSnapshotMetrics(snapshot));
+    }
+    for (const scope of pruneScopes) this.pruneBoardSnapshots(boardType, scope);
+  }
+
   async importBoardSnapshots(
     boardType: BoardSnapshotType,
     snapshots: BoardSnapshot[],
+    replaceScopes?: string[],
   ): Promise<void> {
     this.db.exec('BEGIN');
     try {
-      const scopes = new Set(snapshots.map((snapshot) => snapshot.scopeCircleId ?? 'root'));
-      for (const scope of scopes) {
-        this.db.prepare('DELETE FROM "boardSnapshots" WHERE "boardType" = ? AND COALESCE("scopeCircleId", \'root\') = ?').run(boardType, scope);
+      this.applyBoardSnapshotImportRows(boardType, snapshots, replaceScopes);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async createBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      const cutoff = now - SNAPSHOT_IMPORT_SESSION_TTL_MS;
+      this.db.prepare(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "createdAt" < ?)',
+      ).run(cutoff);
+      this.db.prepare('DELETE FROM "boardSnapshotImportSessions" WHERE "createdAt" < ?').run(cutoff);
+      this.db.prepare(
+        'INSERT INTO "boardSnapshotImportSessions" ("id", "userId", "createdAt", "totalBytes", "scopes") VALUES (?, ?, ?, 0, ?)',
+      ).run(sessionId, userId, now, '[]');
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async stageBoardSnapshotImportBatch(
+    sessionId: string,
+    userId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    replaceScopes: string[] | undefined,
+    now = Date.now(),
+  ): Promise<void> {
+    const payload = JSON.stringify({ snapshots, replaceScopes });
+    const payloadBytes = Buffer.byteLength(payload, 'utf8');
+    this.db.exec('BEGIN');
+    try {
+      const session = this.db.prepare(
+        'SELECT "userId", "createdAt", "totalBytes", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = ?',
+      ).get(sessionId) as
+        | { userId: string; createdAt: number; totalBytes: number; scopes: string }
+        | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const snapshot of snapshots) {
-        if (snapshot.boardType !== boardType) continue;
-        this.insertBoardSnapshot(withSnapshotMetrics(snapshot));
+      const countRow = this.db.prepare(
+        'SELECT COUNT(*) AS "count" FROM "boardSnapshotImportBatches" WHERE "sessionId" = ?',
+      ).get(sessionId) as { count: number };
+      const nextTotalBytes = assertSnapshotImportBatchWithinLimits(
+        Number(countRow.count),
+        Number(session.totalBytes),
+        payloadBytes,
+      );
+      const seqRow = this.db.prepare(
+        'SELECT COALESCE(MAX("seq"), -1) + 1 AS "next" FROM "boardSnapshotImportBatches" WHERE "sessionId" = ?',
+      ).get(sessionId) as { next: number };
+      this.db.prepare(
+        'INSERT INTO "boardSnapshotImportBatches" ("sessionId", "seq", "boardType", "payload") VALUES (?, ?, ?, ?)',
+      ).run(sessionId, Number(seqRow.next), boardType, payload);
+      const scopes = accumulateSnapshotImportScopes(
+        parseSnapshotImportSessionScopes(session.scopes),
+        snapshots,
+        replaceScopes,
+      );
+      this.db.prepare(
+        'UPDATE "boardSnapshotImportSessions" SET "totalBytes" = ?, "scopes" = ? WHERE "id" = ?',
+      ).run(nextTotalBytes, JSON.stringify(scopes), sessionId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async getBoardSnapshotImportSession(
+    sessionId: string,
+    userId: string,
+    now = Date.now(),
+  ): Promise<{ scopes: string[] } | null> {
+    const session = this.db.prepare(
+      'SELECT "userId", "createdAt", "scopes" FROM "boardSnapshotImportSessions" WHERE "id" = ?',
+    ).get(sessionId) as { userId: string; createdAt: number; scopes: string } | undefined;
+    if (!isSnapshotImportSessionActive(session, userId, now)) {
+      return null;
+    }
+    return { scopes: parseSnapshotImportSessionScopes(session.scopes) };
+  }
+
+  async commitBoardSnapshotImportSession(sessionId: string, userId: string, now = Date.now()): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      const session = this.db.prepare(
+        'SELECT "userId", "createdAt" FROM "boardSnapshotImportSessions" WHERE "id" = ?',
+      ).get(sessionId) as { userId: string; createdAt: number } | undefined;
+      if (!isSnapshotImportSessionActive(session, userId, now)) {
+        throw new SnapshotImportSessionNotFoundError();
       }
-      for (const scope of scopes) this.pruneBoardSnapshots(boardType, scope);
+      const rows = this.db.prepare(
+        'SELECT "boardType", "payload" FROM "boardSnapshotImportBatches" WHERE "sessionId" = ? ORDER BY "seq" ASC',
+      ).all(sessionId) as Array<{ boardType: BoardSnapshotType; payload: string }>;
+      const byBoard = mergeSnapshotImportBatches(rows);
+      for (const [boardType, entry] of byBoard) {
+        this.applyBoardSnapshotImportRows(boardType, entry.snapshots, [...entry.replaceScopes]);
+      }
+      this.db.prepare('DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" = ?').run(sessionId);
+      this.db.prepare('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = ?').run(sessionId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async abortBoardSnapshotImportSession(sessionId: string, userId: string): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare(
+        'DELETE FROM "boardSnapshotImportBatches" WHERE "sessionId" IN (SELECT "id" FROM "boardSnapshotImportSessions" WHERE "id" = ? AND "userId" = ?)',
+      ).run(sessionId, userId);
+      this.db.prepare('DELETE FROM "boardSnapshotImportSessions" WHERE "id" = ? AND "userId" = ?').run(sessionId, userId);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -2618,10 +2736,10 @@ class SqliteClient implements DbClient {
     }
   }
 
-  async getSprintWellbeing(sprintId: string): Promise<SprintWellbeingRecord[]> {
+  async getSprintWellbeing(scopeCircleId: string, sprintId: string): Promise<SprintWellbeingRecord[]> {
     const rows = this.db.prepare(
-      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "sprintId" = ?',
-    ).all(sprintId) as { userId: string; answers: string; submittedAt: string }[];
+      'SELECT "userId", "answers", "submittedAt" FROM "sprintWellbeing" WHERE "scopeCircleId" = ? AND "sprintId" = ?',
+    ).all(scopeCircleId, sprintId) as { userId: string; answers: string; submittedAt: string }[];
     return rows.map((row) => ({
       userId: row.userId,
       answers: JSON.parse(row.answers) as number[],
@@ -2629,12 +2747,32 @@ class SqliteClient implements DbClient {
     }));
   }
 
-  async submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<void> {
+  async hasSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const row = this.db
+      .prepare(
+        'SELECT 1 FROM "sprintWellbeing" WHERE "scopeCircleId" = ? AND "sprintId" = ? AND "userId" = ? LIMIT 1',
+      )
+      .get(scopeCircleId, sprintId, userId);
+    return Boolean(row);
+  }
+
+  async submitSprintWellbeing(
+    scopeCircleId: string,
+    sprintId: string,
+    userId: string,
+    answers: number[],
+  ): Promise<void> {
     this.db.prepare(`
-      INSERT INTO "sprintWellbeing"("sprintId", "userId", "answers", "submittedAt")
-      VALUES(?, ?, ?, ?)
-      ON CONFLICT("sprintId", "userId") DO NOTHING
-        `).run(sprintId, userId, JSON.stringify(answers), new Date().toISOString());
+      INSERT INTO "sprintWellbeing"("scopeCircleId", "sprintId", "userId", "answers", "submittedAt")
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT("scopeCircleId", "sprintId", "userId") DO UPDATE SET
+        "answers" = excluded."answers",
+        "submittedAt" = excluded."submittedAt"
+        `).run(scopeCircleId, sprintId, userId, JSON.stringify(answers), new Date().toISOString());
   }
 
   async getSprintRetroContributions(
@@ -2879,6 +3017,31 @@ class SqliteClient implements DbClient {
       ? this.db.prepare('SELECT * FROM "accessGrants" WHERE "userId" = ? ORDER BY "createdAt" ASC').all(userId)
       : this.db.prepare('SELECT * FROM "accessGrants" ORDER BY "createdAt" ASC').all();
     return (rows as unknown as AccessGrantDbRow[]).map((row) => this.mapAccessGrantRow(row));
+  }
+
+  async hasOwnerAccessGrant(rootScopeId: string): Promise<boolean> {
+    // Bounded existence check mirroring `hasOwnerGrant`: an allow Owner grant at
+    // the workspace root, including the legacy `'root'`/empty sentinels. LIMIT 1
+    // lets the database short-circuit instead of loading every Owner grant row.
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM "accessGrants"
+         WHERE ${accessGrantRootAllowPredicate('?', '?')}
+         LIMIT 1`,
+      )
+      .get(OWNER_ROLE_ID, rootScopeId);
+    return row !== undefined;
+  }
+
+  async countAutoProvisionedRootMemberGrants(rootScopeId: string): Promise<number> {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS "count" FROM "accessGrants"
+         WHERE ${accessGrantRootAllowPredicate('?', '?')}
+           AND "createdBy" = 'system'`,
+      )
+      .get(MEMBER_ROLE_ID, rootScopeId) as { count: number };
+    return row.count;
   }
 
   async upsertAccessGrant(grant: AccessGrantEntity): Promise<AccessGrantEntity> {
@@ -4997,7 +5160,6 @@ class SqliteClient implements DbClient {
       'salaryBoard',
       'boardSnapshots',
       'sprintStateScoped',
-      'sprintState',
       'votes',
       'voteResponses',
       'voteRankingSubmissions',
@@ -5025,8 +5187,8 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "boardSnapshots"');
       this.db.exec('DROP TABLE IF EXISTS "salaryBoard"');
       this.db.exec('DROP TABLE IF EXISTS "sprintState"');
-      this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
       this.db.exec('DROP TABLE IF EXISTS "legacyScopeMigrations"');
+      this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
       this.db.exec('DROP TABLE IF EXISTS "sprintWellbeing"');
       this.db.exec('DROP TABLE IF EXISTS "sprintRetroContribution"');
       this.db.exec('DROP TABLE IF EXISTS "circles"');

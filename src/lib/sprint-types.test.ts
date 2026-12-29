@@ -11,6 +11,8 @@ import {
   buildSprintCurationReport,
   buildSprintRetroStatus,
   buildWellbeingAggregate,
+  buildWellbeingStatus,
+  canEditWellbeingResponse,
   computeCapacity,
   computeSprintMetrics,
   createEmptyMetrics,
@@ -275,6 +277,51 @@ describe('auto-close', () => {
   it('returns null when nobody answered', () => {
     expect(buildWellbeingAggregate([])).toBeNull();
     expect(buildWellbeingAggregate([[]])).toBeNull();
+  });
+
+  it('allows creating a first WHO-5 response on a closed sprint but not editing one', () => {
+    expect(canEditWellbeingResponse('active', false)).toBe(true);
+    expect(canEditWellbeingResponse('active', true)).toBe(true);
+    expect(canEditWellbeingResponse('closed', false)).toBe(true);
+    expect(canEditWellbeingResponse('closed', true)).toBe(false);
+  });
+
+  it('exposes own WHO-5 answers only while the response is editable', () => {
+    const own = [5, 4, 3, 2, 1];
+    const open = buildWellbeingStatus({
+      status: 'active',
+      hasResponse: true,
+      ownAnswers: own,
+      allAnswers: [own, [0, 0, 0, 0, 0]],
+    });
+    expect(open).toMatchObject({ answered: true, answers: own, editable: true });
+    expect(open.aggregate?.count).toBe(2);
+
+    const closed = buildWellbeingStatus({
+      status: 'closed',
+      hasResponse: true,
+      ownAnswers: own,
+      allAnswers: [own],
+    });
+    expect(closed.answered).toBe(true);
+    expect(closed.answers).toBeUndefined();
+    expect(closed.editable).toBe(false);
+    expect(closed.aggregate?.count).toBe(1);
+
+    const closedFirstSubmission = buildWellbeingStatus({
+      status: 'closed',
+      hasResponse: false,
+      allAnswers: [],
+    });
+    expect(closedFirstSubmission.editable).toBe(true);
+
+    const otherViewer = buildWellbeingStatus({
+      status: 'active',
+      hasResponse: true,
+      allAnswers: [own],
+    });
+    expect(otherViewer.answered).toBe(true);
+    expect(otherViewer.answers).toBeUndefined();
   });
 
   it('closes with outcomes and computes velocity against the frozen target', () => {

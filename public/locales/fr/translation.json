@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Êtes-vous sûr de vouloir supprimer l'utilisateur·rice \"{{name}}\" ? Cette action est irréversible.",
     "deleteFailed": "Échec de la suppression de l'utilisateur·rice. Veuillez réessayer.",
+    "usernameInvalid": "Le nom de l'utilisateur·rice ne peut pas être vide",
+    "usernameUpdateFailed": "Échec de la mise à jour du nom de l'utilisateur·rice. Veuillez réessayer.",
     "workloadInvalid": "La charge doit être un nombre entre 0 et 100",
     "workloadUpdateFailed": "Échec de la mise à jour de la charge. Veuillez réessayer.",
     "loading": "Chargement des utilisateur·rices...",
@@ -1258,7 +1260,9 @@
       "N": "Non atteint",
       "K": "Chiffres clés",
       "P": "Planifié"
-    }
+    },
+    "becomeModeratorConfirm": "Voulez-vous vraiment reprendre le rôle de modérateur ? À faire uniquement si le modérateur actuel a quitté la session ou est indisponible.",
+    "resetAllVotesConfirm": "Voulez-vous vraiment réinitialiser tous les votes ? Cela effacera chaque vote mais conservera les cartes."
   },
   "dream": {
     "title": "Tableau des rêves",
@@ -1366,7 +1370,14 @@
     "dream": "Rêve",
     "exportFailed": "Échec de l'export du tableau : {{error}}",
     "importSuccess": "Tableau importé avec succès !",
-    "importFailed": "Erreur lors de l'import du tableau : {{error}}"
+    "importFailed": "Erreur lors de l'import du tableau : {{error}}",
+    "printPdf": "Imprimer / Exporter en PDF",
+    "printTitle": "Imprimer le tableau",
+    "printDescription": "Choisissez ce qu'il faut inclure dans la vue imprimable. Utilisez la boîte d'impression de votre navigateur pour enregistrer en PDF.",
+    "printIncludeComments": "Inclure les commentaires",
+    "printIncludeAuthors": "Inclure les noms des auteurs",
+    "printAnonymousNote": "Les cartes et commentaires anonymes masquent les noms d'auteurs uniquement dans l'interface et les impressions. La propriété interne est conservée pour l'édition et peut toujours être récupérée depuis les données partagées du tableau ou l'API des instantanés.",
+    "printNow": "Imprimer"
   },
   "boardHistory": {
     "button": "Historique",
@@ -1853,6 +1864,7 @@
     "addCard": "Ajouter Carte",
     "addCardWithName": "Ajouter une carte avec votre nom",
     "addAnonymousCard": "Ajouter une carte anonyme",
+    "anonymousUiOnlyNote": "Nom masqué uniquement dans l'interface. La propriété interne est conservée pour l'édition et peut toujours être lue depuis les données partagées du tableau ou l'API.",
     "noCards": "Aucune carte dans cette colonne.",
     "noVotesCastYet": "Aucun vote pour l'instant",
     "voters": "votants",
@@ -1895,9 +1907,52 @@
       "ungroup": "Dégrouper",
       "popOut": "Retirer du groupe",
       "pin": "Épingler le groupe en haut",
-      "unpin": "Désépingler le groupe"
+      "unpin": "Désépingler le groupe",
+      "deleteGroup": "Supprimer le groupe et les cartes"
     },
-    "difficultyLabel": "Difficulté : {{level}}"
+    "confirmDeleteCardTitle": "Supprimer la carte ?",
+    "confirmDeleteCardDescription": "Cette carte sera supprimée définitivement. Cette action est irréversible.",
+    "deleteCard": "Supprimer la carte",
+    "confirmDeleteGroupTitle": "Supprimer le groupe ?",
+    "confirmDeleteGroupDescription": "Le groupe et toutes ses cartes seront supprimés définitivement, y compris les liens et les épingles. Cette action est irréversible.",
+    "confirmUngroupTitle": "Dégrouper ?",
+    "confirmUngroupDescription": "Le groupe sera dissous et ses cartes resteront sur le tableau.",
+    "confirmResetTitle": "Réinitialiser ?",
+    "reset": "Réinitialiser",
+    "dragCard": "Glisser pour déplacer ou grouper",
+    "dragGroup": "Glisser pour déplacer ou fusionner",
+    "difficultyLabel": "Difficulté : {{level}}",
+    "columnLocked": "La colonne est verrouillée",
+    "comments": {
+      "title": "Commentaires",
+      "toggle": "Afficher les commentaires",
+      "empty": "Aucun commentaire pour le moment.",
+      "placeholder": "Écrire un commentaire...",
+      "add": "Ajouter le commentaire",
+      "anonymous": "Publier anonymement",
+      "edit": "Modifier le commentaire",
+      "delete": "Supprimer le commentaire"
+    },
+    "presence": {
+      "online": "{{count}} en ligne",
+      "online_one": "1 en ligne",
+      "you": "vous",
+      "inactive": "Inactif",
+      "cardsCount": "{{count}} cartes",
+      "cardsCount_one": "1 carte"
+    },
+    "reorderColumn": "Glisser pour réordonner la colonne",
+    "changeColumnColor": "Changer la couleur de la colonne",
+    "filters": "Filtres",
+    "controls": "Contrôles",
+    "exitFocus": "Quitter le focus",
+    "exitFocusTitle": "Quitter le mode focus (F11 ou Échap)",
+    "lockColumn": "Verrouiller la colonne",
+    "unlockColumn": "Déverrouiller la colonne",
+    "vote": "Voter",
+    "changeAuthor": "Changer l'auteur",
+    "increasePoints": "Augmenter les points",
+    "decreasePoints": "Diminuer les points"
   },
   "storyboard": {
     "difficultyTitle": "Difficulté : {{level}}"
@@ -2364,7 +2419,10 @@
       "todos": "Actions de suivi (TODOs)",
       "who5Scale": "Quatre dernières semaines · 0 jamais, 5 tout le temps",
       "who5Recorded": "Votre réponse est enregistrée anonymement. Elle ne peut pas être modifiée.",
+      "who5Editable": "Vous pouvez modifier votre réponse jusqu'à la clôture du sprint.",
       "who5Submit": "Envoyer anonymement",
+      "who5Update": "Mettre à jour la réponse",
+      "who5Error": "Impossible de mettre à jour votre réponse de bien-être",
       "who5Aggregate": "{{count}} réponses · agrégat d'équipe uniquement",
       "who5None": "Aucune réponse pour l'instant",
       "who5Privacy": "Une réponse par personne et par sprint. Seul l'agrégat d'équipe est visible ; les réponses individuelles ne sont jamais affichées.",
@@ -2698,7 +2756,14 @@
       "lilac": "Lilas"
     },
     "customColor": "Couleur personnalisée",
-    "labelSuggestions": "Catégories"
+    "labelSuggestions": "Catégories",
+    "repeatFrom": "Décompte depuis",
+    "repeatFromScheduled": "Date prévue",
+    "repeatFromCompletion": "Achèvement",
+    "repeatNextToday": "Prochaine : {{date}}",
+    "repeatAfterDoneHint": "Tous les {{count}} jour(s) après achèvement",
+    "completePreviousFirst": "Terminez d'abord l'occurrence précédente",
+    "repeatDoneNext": "Terminée. Prochaine : {{date}}"
   },
   "tour": {
     "progress": "Étape {{current}} sur {{total}}",

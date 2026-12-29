@@ -128,7 +128,7 @@ describe('access evaluator', () => {
       scopeParents: { 'org-1': null, finance: 'org-1' },
       rootScopeId: 'org-1',
     });
-    // Legacy rows still carry the literal 'root' until the admin migration runs.
+    // Legacy rows may still carry the literal 'root'.
     expect(access.can('tasks', 'read', 'root')).toBe(true);
     expect(access.can('tasks', 'write', 'root')).toBe(true);
     expect(access.can('tasks', 'read', 'finance')).toBe(true);

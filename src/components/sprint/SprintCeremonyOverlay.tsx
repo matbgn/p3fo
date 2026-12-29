@@ -51,6 +51,7 @@ import {
   SprintWellbeingAggregate,
   addDaysToDateOnly,
   buildBurndown,
+  canEditWellbeingResponse,
   computeCapacity,
   daysBetweenInclusive,
   indexTasks,
@@ -279,6 +280,19 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
   }, [retroStepActive, contributionSprintId, userId, persistence]);
 
   const activeSprintId = sprint?.id;
+  const activeSprintStatus = sprint?.status;
+  const applyWellbeingStatus = React.useCallback((status: SprintWellbeingStatus) => {
+    setWellbeing(status);
+    if (status.answers && status.answers.length === WHO5_QUESTIONS.length) {
+      setWho5(status.answers);
+    } else if (!status.editable) {
+      // A stored response exists but is no longer editable (e.g. the sprint
+      // closed meanwhile) so its answers are omitted. Drop any rejected
+      // in-memory selections so they neither look applied nor resurface if the
+      // sprint is later reopened.
+      setWho5(WHO5_QUESTIONS.map(() => null));
+    }
+  }, []);
 
   React.useEffect(() => {
     if (!activeSprintId || !userId) {
@@ -289,7 +303,7 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     persistence
       .getSprintWellbeing(activeSprintId, userId)
       .then((status) => {
-        if (!cancelled) setWellbeing(status);
+        if (!cancelled) applyWellbeingStatus(status);
       })
       .catch((error) => {
         console.error('Error loading sprint well-being:', error);
@@ -297,9 +311,12 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     return () => {
       cancelled = true;
     };
-  }, [activeSprintId, userId, persistence]);
+  }, [activeSprintId, activeSprintStatus, userId, persistence, applyWellbeingStatus]);
 
   const aggregateWellbeing = wellbeing?.aggregate ?? sprint?.retro?.wellbeing ?? null;
+  const canEditWho5 = sprint
+    ? canEditWellbeingResponse(sprint.status, Boolean(wellbeing?.answered))
+    : true;
 
   // QLI is only needed by the live report, so fetch it on demand instead of on
   // mount (the Metrics page already renders its own QLI card and would otherwise
@@ -450,12 +467,23 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
     setWellbeingBusy(true);
     try {
       const status = await persistence.submitSprintWellbeing(sprint.id, userId, who5 as number[]);
-      setWellbeing(status);
+      applyWellbeingStatus(status);
       if (sprint.status === 'closed' && status.aggregate) {
         await persistRetroWithAggregate(status.aggregate);
       }
     } catch (error) {
       console.error('Error submitting sprint well-being:', error);
+      toast.error(
+        t('sprint.retro.who5Error', 'Could not update your well-being response'),
+      );
+      // A rejected edit (for example, the sprint closed meanwhile) must not
+      // leave the unsaved selections looking applied: resync stored state.
+      try {
+        const status = await persistence.getSprintWellbeing(sprint.id, userId);
+        applyWellbeingStatus(status);
+      } catch (refreshError) {
+        console.error('Error reloading sprint well-being:', refreshError);
+      }
     } finally {
       setWellbeingBusy(false);
     }
@@ -1175,12 +1203,20 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                       </span>
                     </div>
 
-                    {wellbeing?.answered ? (
+                    {!canEditWho5 ? (
                       <p className="mt-2 text-xs text-muted-foreground">
                         {t('sprint.retro.who5Recorded', 'Your response is recorded anonymously. It cannot be changed.')}
                       </p>
                     ) : (
                       <div className="mt-2 space-y-1.5">
+                        {wellbeing?.answered && (
+                          <p className="text-[11px] text-muted-foreground">
+                            {t(
+                              'sprint.retro.who5Editable',
+                              'You can change your response until the sprint is closed.',
+                            )}
+                          </p>
+                        )}
                         {WHO5_QUESTIONS.map((question, index) => (
                           <div key={question} className="grid grid-cols-[1fr_9rem] items-center gap-2">
                             <span className="text-[11px]">
@@ -1215,7 +1251,9 @@ export function SprintCeremonyOverlay({ initialStep = 0, onClose, embedded = fal
                           onClick={() => void submitWho5()}
                           disabled={wellbeingBusy || who5.some((value) => value === null)}
                         >
-                          {t('sprint.retro.who5Submit', 'Submit anonymously')}
+                          {wellbeing?.answered
+                            ? t('sprint.retro.who5Update', 'Update response')
+                            : t('sprint.retro.who5Submit', 'Submit anonymously')}
                         </Button>
                       </div>
                     )}

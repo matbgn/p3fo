@@ -1,7 +1,9 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import type { CardGroup } from '@/lib/persistence-types';
-import { CheckCircle2, Circle, Layers, Pin, PinOff, X } from 'lucide-react';
+import { CheckCircle2, Circle, Layers, Pin, PinOff, Trash2, X } from 'lucide-react';
+import { useItemDragAndDrop } from '@/hooks/useItemDragAndDrop';
+import { DragHandle } from './DragHandle';
 
 export interface CardGroupViewProps<T extends { id: string }> {
     group: CardGroup;
@@ -13,10 +15,12 @@ export interface CardGroupViewProps<T extends { id: string }> {
     selectedCardIds: string[];
     onTogglePin: () => void;
     onUngroup: () => void;
+    onDeleteGroup?: () => void;
     onPopout: (cardId: string) => void;
     onToggleSelect?: () => void;
     onGroupHere?: () => void;
     onDragStart: (e: React.DragEvent) => void;
+    onDropOnGroup?: (e: React.DragEvent) => void;
     renderCard: (card: T) => React.ReactNode;
 }
 
@@ -34,13 +38,21 @@ export function CardGroupView<T extends { id: string }>({
     selectedCardIds,
     onTogglePin,
     onUngroup,
+    onDeleteGroup,
     onPopout,
     onToggleSelect,
     onGroupHere,
     onDragStart,
+    onDropOnGroup,
     renderCard,
 }: CardGroupViewProps<T>) {
     const { t } = useTranslation();
+    const { armDrag, isDropTarget, dragProps, dropProps } = useItemDragAndDrop({
+        enabled: isDraggable,
+        onDragStart,
+        onDrop: onDropOnGroup,
+    });
+
     const canManage = isModerator && isDraggable;
     // Only offer "merge selection" when the selection contains at least one card
     // outside this group; otherwise the action would merge the group into itself.
@@ -51,15 +63,25 @@ export function CardGroupView<T extends { id: string }>({
     return (
         <div
             data-group-id={group.id}
-            draggable={isDraggable}
-            onDragStart={onDragStart}
+            {...dragProps}
+            {...dropProps}
             className={`relative rounded-lg border-2 border-dashed bg-muted/20 p-2 space-y-2 transition-colors ${
                 group.pinnedAt != null ? 'border-amber-400/70' : 'border-border'
-            } ${isSelected ? 'border-emerald-400' : ''}`}
-            style={columnColor ? { borderTopColor: columnColor } : undefined}
+            } ${isSelected ? 'border-emerald-400' : ''}
+            ${isDropTarget ? 'ring-2 ring-sky-400 border-sky-400 bg-sky-50/60 dark:bg-sky-900/20' : ''}`}
         >
+            {isDraggable && (
+                <DragHandle title={t('board.dragGroup')} onArm={armDrag} />
+            )}
             <div className="flex items-center justify-between gap-1" onClick={(e) => e.stopPropagation()}>
-                <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    {columnColor && (
+                        <span
+                            className="h-2 w-2 shrink-0 rounded-full border border-border/60"
+                            style={{ backgroundColor: columnColor }}
+                            aria-hidden="true"
+                        />
+                    )}
                     <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{t('board.group.cardsCount', { count: cards.length })}</span>
                 </div>
@@ -67,8 +89,8 @@ export function CardGroupView<T extends { id: string }>({
                     {canManage && onToggleSelect && (
                         <button
                             type="button"
-                            className={`flex h-5 w-5 items-center justify-center rounded-full transition-colors ${
-                                isSelected ? 'text-emerald-500' : 'text-muted-foreground hover:text-foreground'
+                            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                                isSelected ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground hover:bg-background hover:text-foreground'
                             }`}
                             aria-label={isSelected ? t('board.group.deselectGroup') : t('board.group.selectGroup')}
                             title={isSelected ? t('board.group.deselectGroup') : t('board.group.selectGroup')}
@@ -83,7 +105,7 @@ export function CardGroupView<T extends { id: string }>({
                     {showGroupHere && (
                         <button
                             type="button"
-                            className="flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-sky-500"
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             aria-label={t('board.group.create')}
                             title={t('board.group.create')}
                             onClick={(e) => {
@@ -94,13 +116,13 @@ export function CardGroupView<T extends { id: string }>({
                             <Layers className="h-3.5 w-3.5" />
                         </button>
                     )}
-                    {isModerator && (
+                    {canManage && (
                         <button
                             type="button"
-                            className={`flex h-5 w-5 items-center justify-center rounded-full transition-colors ${
+                            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                                 group.pinnedAt != null
-                                    ? 'text-amber-500 hover:text-amber-600'
-                                    : 'text-muted-foreground hover:text-amber-500'
+                                    ? 'text-amber-600 hover:text-amber-700 dark:text-amber-400'
+                                    : 'text-muted-foreground hover:bg-background hover:text-amber-700 dark:hover:text-amber-400'
                             }`}
                             aria-label={group.pinnedAt != null ? t('board.group.unpin') : t('board.group.pin')}
                             title={group.pinnedAt != null ? t('board.group.unpin') : t('board.group.pin')}
@@ -115,7 +137,7 @@ export function CardGroupView<T extends { id: string }>({
                     {canManage && (
                         <button
                             type="button"
-                            className="flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-destructive"
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:text-red-400"
                             aria-label={t('board.group.ungroup')}
                             title={t('board.group.ungroup')}
                             onClick={(e) => {
@@ -124,6 +146,20 @@ export function CardGroupView<T extends { id: string }>({
                             }}
                         >
                             <X className="h-3.5 w-3.5" />
+                        </button>
+                    )}
+                    {canManage && onDeleteGroup && (
+                        <button
+                            type="button"
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:text-red-400"
+                            aria-label={t('board.group.deleteGroup')}
+                            title={t('board.group.deleteGroup')}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteGroup();
+                            }}
+                        >
+                            <Trash2 className="h-3.5 w-3.5" />
                         </button>
                     )}
                 </div>
@@ -135,7 +171,7 @@ export function CardGroupView<T extends { id: string }>({
                         {canManage && (
                             <button
                                 type="button"
-                                className="absolute -top-2 -right-2 z-10 flex h-5 w-5 items-center justify-center rounded-full border bg-background text-muted-foreground shadow-sm transition-colors hover:text-destructive"
+                                className="absolute -right-2 -top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full border bg-background text-muted-foreground shadow-sm transition-colors hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:text-red-400"
                                 aria-label={t('board.group.popOut')}
                                 title={t('board.group.popOut')}
                                 onClick={(e) => {

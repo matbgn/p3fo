@@ -27,6 +27,11 @@ interface SnapshotPreviewProps {
   onRestore?: () => void;
 }
 
+const ownerIdsByCard = (
+  cards: Array<{ id: string; ownerId?: string | null }> | undefined,
+): Map<string, string | null> =>
+  new Map((cards ?? []).map(card => [card.id, card.ownerId ?? null]));
+
 function formatValue(value: unknown): string {
   if (value === undefined) return '—';
   if (value === null) return 'null';
@@ -92,9 +97,15 @@ export const SnapshotPreview: React.FC<SnapshotPreviewProps> = ({
         snapshot.boardType,
         maskedCurrent as DreamBoardEntity | FertilizationBoardEntity,
         maskedSnapshot,
-        { hiddenPlaceholder: t('boardHistory.hiddenPlaceholder') },
+        {
+          hiddenPlaceholder: t('boardHistory.hiddenPlaceholder'),
+          // Masking strips anonymous-card ownership for display, so compare the
+          // raw owner ids to report ownership-only restores.
+          currentOwnerIds: ownerIdsByCard(currentBoard.cards),
+          snapshotOwnerIds: ownerIdsByCard(snapshot.content.cards),
+        },
       ),
-    [snapshot.boardType, maskedCurrent, maskedSnapshot, t],
+    [snapshot.boardType, snapshot.content.cards, currentBoard.cards, maskedCurrent, maskedSnapshot, t],
   );
 
   const hiddenPlaceholder = t('boardHistory.hiddenPlaceholder');

@@ -8,18 +8,13 @@ import { PomodoroConfig, FocusModeConfig, PomodoroSession } from './pomodoro-typ
 import { TravelerConfig } from './traveler-types.js';
 import type { PokerConfig } from './poker.js';
 import type { BudgetConfig } from './budget.js';
-import type { ManualDrivingMetricsReport, SprintRetroContributionExport, SprintRetroContributionFields, SprintRetroStatus, SprintStateEntity, SprintWellbeingAggregate, SprintOutcome } from './sprint-types.js';
+import type { ManualDrivingMetricsReport, SprintRetroContributionExport, SprintRetroContributionFields, SprintRetroStatus, SprintStateEntity, SprintWellbeingStatus, SprintOutcome } from './sprint-types.js';
 import type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 import type { QliAggregate } from './qol-scoring.js';
 import type { IndividualMetricsParams, IndividualMetricsResult } from './individual-metrics.js';
-export type { SprintStateEntity, SprintRetroStatus, SprintRetroContributionExport } from './sprint-types.js';
+export type { SprintStateEntity, SprintRetroStatus, SprintRetroContributionExport, SprintWellbeingStatus } from './sprint-types.js';
 export type { AccessGrantEntity, AccessRoleEntity } from './access/types.js';
 export type { QliAggregate } from './qol-scoring.js';
-
-export interface SprintWellbeingStatus {
-  answered: boolean;
-  aggregate: SprintWellbeingAggregate | null;
-}
 
 export type { PomodoroConfig, FocusModeConfig, PomodoroSession } from './pomodoro-types.js';
 export { DEFAULT_POMODORO_CONFIG, DEFAULT_FOCUS_MODE_CONFIG } from './pomodoro-types.js';
@@ -75,6 +70,8 @@ export interface TaskEntity {
   seriesId?: string | null;
   occurrenceDate?: string | null;
   deletedAt?: string | null;
+  /** Internal marker: legacy Done-recurrence row already reconciled. */
+  doneRecurrenceReconciledAt?: string | null;
 }
 
 export interface MonthlyBalanceData {
@@ -294,11 +291,43 @@ export interface PersistenceAdapter {
   // Board snapshots (content history for the Dream and Fertilization boards)
   listBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshotSummary[]>;
   getBoardSnapshot(id: string): Promise<BoardSnapshot | null>;
+  /** Full snapshot content for one board type and scope, newest first. */
+  getBoardSnapshots(boardType: BoardSnapshotType, scopeCircleId?: string): Promise<BoardSnapshot[]>;
+  /**
+   * Whether the backend honors per-snapshot `scopeCircleId` and `replaceScopes`
+   * during import. Absent means the backend is always compatible (browser
+   * adapter); server adapters must probe the server capability.
+   */
+  supportsScopedSnapshotImport?(): Promise<boolean>;
   createBoardSnapshot(input: CreateBoardSnapshotInput): Promise<BoardSnapshotSummary>;
   renameBoardSnapshot(id: string, title: string): Promise<void>;
   deleteBoardSnapshot(id: string): Promise<void>;
-  /** Backup restore: replaces one board type, preserving provided ids/timestamps. */
-  importBoardSnapshots(boardType: BoardSnapshotType, snapshots: BoardSnapshot[]): Promise<void>;
+  /**
+   * Backup restore: replaces one board type, preserving provided ids/timestamps.
+   * When `options.replaceScopes` is provided it lists exactly the scopes whose
+   * stored history is replaced (an empty list appends without deleting). Without
+   * it, only scopes present in `snapshots` are replaced (legacy
+   * single-scope/payload behavior).
+   */
+  importBoardSnapshots(
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void>;
+  /**
+   * Stage a snapshot import batch for an atomic multi-request restore. Batches
+   * are accumulated server-side without touching stored history; nothing is
+   * replaced until `commitBoardSnapshotImportSession` runs in one transaction.
+   */
+  createBoardSnapshotImportSession?(): Promise<string>;
+  stageBoardSnapshotImportBatch?(
+    sessionId: string,
+    boardType: BoardSnapshotType,
+    snapshots: BoardSnapshot[],
+    options?: { replaceScopes?: string[] },
+  ): Promise<void>;
+  commitBoardSnapshotImportSession?(sessionId: string): Promise<void>;
+  abortBoardSnapshotImportSession?(sessionId: string): Promise<void>;
 
   // Salary Board (transparent salary system)
   getSalaryBoardState(scopeCircleId?: string): Promise<SalaryBoardEntity | null>;
@@ -316,8 +345,8 @@ export interface PersistenceAdapter {
   reopenSprint(sprintId: string, timeZone?: string, scopeCircleId?: string): Promise<SprintStateEntity>;
 
   // Sprint well-being (anonymous, one response per user per sprint)
-  getSprintWellbeing(sprintId: string, userId: string): Promise<SprintWellbeingStatus>;
-  submitSprintWellbeing(sprintId: string, userId: string, answers: number[]): Promise<SprintWellbeingStatus>;
+  getSprintWellbeing(sprintId: string, userId: string, scopeCircleId?: string): Promise<SprintWellbeingStatus>;
+  submitSprintWellbeing(sprintId: string, userId: string, answers: number[], scopeCircleId?: string): Promise<SprintWellbeingStatus>;
 
   // Per-user attributed retrospective contributions (revealed at close)
   getSprintRetro(sprintId: string, userId: string, scopeCircleId?: string): Promise<SprintRetroStatus>;
@@ -454,11 +483,35 @@ export interface PersistenceAdapter {
 
 export type FactTag = 'A' | 'N' | 'K' | 'P';
 
+export interface CardComment {
+  id: string;
+  content: string;
+  /** Internal owner, retained for anonymous comments so the author can edit/delete. */
+  authorId: string | null;
+  /** When true the author is hidden in the UI while ownership is preserved. */
+  isAnonymous?: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
 export interface FertilizationCard {
   id: string;
   columnId: string;
   content: string;
+  /**
+   * Displayed author of the card. Anonymous cards keep this null so older
+   * clients (which only know `authorId`) render them anonymously; visibility
+   * is governed by `isAnonymous` (and legacy `authorId === null` cards stay
+   * anonymous).
+   */
   authorId: string | null;
+  /** When true, the author is hidden in the UI. */
+  isAnonymous?: boolean;
+  /**
+   * Internal owner of an anonymous card, used only for edit/delete/drag
+   * rights so authorship survives without exposing it to older readers.
+   */
+  ownerId?: string | null;
   votes: Record<string, number>;
   offlineVotes: Record<string, number>;
   isRevealed: boolean;
@@ -466,6 +519,7 @@ export interface FertilizationCard {
   promotedTaskId?: string | null;
   factTag?: FactTag;
   pinnedAt?: number | null;
+  comments?: CardComment[];
 }
 
 export interface DreamCard extends FertilizationCard {
@@ -844,6 +898,7 @@ export interface FertilizationBoardEntity {
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: FertilizationColumn[];
+  columnOrder?: string[];
   cards: FertilizationCard[];
   groups?: CardGroup[];
   timer: {
@@ -866,6 +921,7 @@ export interface DreamBoardEntity {
   moderatorId: string | null;
   isSessionActive: boolean;
   columns: DreamColumn[];
+  columnOrder?: string[];
   cards: DreamCard[];
   groups?: CardGroup[];
   timer: {
@@ -890,6 +946,7 @@ export type BoardSnapshotTrigger = 'manual' | 'before-restart' | 'before-restore
 
 export interface DreamSnapshotContent {
   columns: DreamColumn[];
+  columnOrder?: string[];
   cards: DreamCard[];
   groups: CardGroup[];
   hiddenEdition: boolean;
@@ -905,6 +962,7 @@ export interface DreamSnapshotContent {
 
 export interface FertilizationSnapshotContent {
   columns: FertilizationColumn[];
+  columnOrder?: string[];
   cards: FertilizationCard[];
   groups: CardGroup[];
   hiddenEdition: boolean;

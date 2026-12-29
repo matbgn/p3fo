@@ -17,8 +17,9 @@ import { DaySelector } from '@/components/ui/day-selector';
 import { Clock, Compass } from 'lucide-react';
 import { TimePickerDialog } from '@/components/ui/time-picker-dialog';
 import { Switch } from '@/components/ui/switch';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ModuleId } from '@/lib/persistence-types';
+import { formatWorkloadPercentage, parseWorkloadPercentage } from '@/lib/workload-percentage';
 import { MODULE_GROUP_PARENT, isModuleEffectivelyDisabled } from '@/lib/persistence-types';
 import PomodoroSettings from '@/components/PomodoroSettings';
 import TravelerSettings from '@/components/TravelerSettings';
@@ -72,6 +73,14 @@ const SettingsPage: React.FC = () => {
   const canExportData = can('data.export', 'manage', rootScopeId);
   const canClearData = can('data.clear', 'manage', rootScopeId);
   const [timePickerOpen, setTimePickerOpen] = useState(false);
+  const [workloadInput, setWorkloadInput] = useState(() => formatWorkloadPercentage(settings.userWorkloadPercentage));
+
+  useEffect(() => {
+    setWorkloadInput((current) => {
+      if (current.trim() !== '' && Number(current) === settings.userWorkloadPercentage) return current;
+      return formatWorkloadPercentage(settings.userWorkloadPercentage);
+    });
+  }, [settings.userWorkloadPercentage]);
 
   // Helper to convert "HH:mm" string to timestamp for time picker
   const splitTimeToTimestamp = (timeStr: string): number => {
@@ -172,8 +181,17 @@ const SettingsPage: React.FC = () => {
                       type="number"
                       min="0"
                       max="100"
-                      value={settings.userWorkloadPercentage}
-                      onChange={(e) => handleSettingChange('userWorkloadPercentage', e.target.value)}
+                      step="0.01"
+                      value={workloadInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setWorkloadInput(raw);
+                        const parsed = parseWorkloadPercentage(raw);
+                        if (parsed !== null) {
+                          handleSettingChange('userWorkloadPercentage', parsed);
+                        }
+                      }}
+                      onBlur={() => setWorkloadInput(formatWorkloadPercentage(settings.userWorkloadPercentage))}
                       className="w-24"
                     />
                     <span>%</span>
