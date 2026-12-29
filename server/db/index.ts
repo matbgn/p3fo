@@ -25,6 +25,19 @@ export type UserProfileRow = Pick<UserSettingsEntity, 'userId' | 'trigram' | 'us
 export const POKER_BLIND_WARMUP_DAYS = 180;
 
 /**
+ * Literal SQL predicate selecting pre-split Done+recurrence rows that still
+ * need reconciliation. Shared by both adapters' queries and partial-index
+ * definitions so the SQL cannot drift from `hasRecurrenceRule` (TRIM rejects
+ * blank/'null'). The index additionally pins `deletedAt IS NULL` to match the
+ * sweep's `includeDeleted: false` condition.
+ */
+export const LEGACY_DONE_RECURRENCE_PREDICATE =
+  `"triageStatus" = 'Done' AND "seriesId" IS NULL AND "recurrence" IS NOT NULL AND TRIM("recurrence") NOT IN ('', 'null') AND "doneRecurrenceReconciledAt" IS NULL`;
+
+export const LEGACY_DONE_RECURRENCE_INDEX_PREDICATE =
+  `"deletedAt" IS NULL AND ${LEGACY_DONE_RECURRENCE_PREDICATE}`;
+
+/**
  * SQL predicate matching an `accessGrants` row scoped to the workspace root,
  * mirroring `normalizeRootScopeId` (explicit root id, legacy `'root'` sentinel
  * or empty string). Shared by both adapters so the owner/auto-provision checks
@@ -172,6 +185,16 @@ export interface PaginatedResponse<T> {
   total: number;
 }
 
+/** Lightweight occurrence row used to detect stopped templates / split repairs. */
+export type SeriesOccurrenceRow = {
+  id: string;
+  seriesId: string;
+  occurrenceDate: string | null;
+  triageStatus: string;
+  recurrence: string | null;
+  createdAt: string;
+};
+
 /**
  * Keep the legacy `terminationDate` mirror in sync with the split temporal
  * fields on server-side writes (API, MCP, import). The rule itself lives in
@@ -239,6 +262,15 @@ export interface DbClient {
   withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
 
   /**
+   * Try to run `fn` while holding the cross-replica migration/reconciliation
+   * lock. Returns false without running `fn` when another replica already holds
+   * it (the holder is doing the same reconciliation), so a periodic sweeper
+   * never blocks a pool connection waiting on another replica. SQLite always
+   * runs `fn` directly.
+   */
+  tryWithMigrationLock<T>(fn: () => Promise<T>): Promise<boolean>;
+
+  /**
    * Serialize access-grant mutations (`listAccessGrants` + validation +
    * `upsert`/`delete`) so the "at least one owner grant must remain" invariant
    * cannot be violated by two concurrent requests. Postgres holds a dedicated
@@ -254,11 +286,26 @@ export interface DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
+    // `afterId` is a keyset cursor: filter `"id" > afterId` and order by id
+    // (pass '' for the first page), so a mutation-heavy batch loop does not
+    // skip or re-read rows as earlier ones leave the filter.
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
   ): Promise<PaginatedResponse<TaskEntity>>;
   getTaskById(id: string): Promise<TaskEntity | null>;
   /** Load several tasks in one query so bulk authorization is not N+1. */
   getTasksByIds(ids: string[]): Promise<TaskEntity[]>;
+  /**
+   * Up to two occurrence rows (any status) per series template. Callers only
+   * distinguish 0 rows, 1 row (the split candidate) or more than 1, so a long
+   * series history is never loaded in full.
+   */
+  getSeriesOccurrences(seriesIds: string[]): Promise<SeriesOccurrenceRow[]>;
+  /**
+   * Stamp rows the Done-recurrence reconciliation intentionally leaves in
+   * place (historical stopped templates, unresolvable conflicts) so the
+   * periodic sweep stops selecting them.
+   */
+  markDoneRecurrenceReconciled(ids: string[]): Promise<void>;
   createTask(task: Partial<TaskEntity>): Promise<TaskEntity>;
   updateTask(id: string, data: Partial<TaskEntity>): Promise<TaskEntity | null>;
   deleteTask(id: string): Promise<void>;

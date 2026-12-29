@@ -4,6 +4,7 @@ import {
   completionPending,
   completionNextAfterPending,
   countsFromCompletion,
+  doneTaskRecurrenceConversion,
   dueDateForOccurrence,
   expandSeriesForRange,
   filterWorkflowTasks,
@@ -19,6 +20,7 @@ import {
   repairDateKey,
   ruleSummary,
 } from './engine';
+import { isOwnedOccurrence, isSeriesStopTransition, resolveDoneRecurrenceAnchor, resolveDoneRecurrenceCompletion } from './done-series';
 import type { Task } from '@/hooks/useTasks';
 
 function makeSeries(overrides: Partial<Task> = {}): Task {
@@ -722,5 +724,193 @@ describe('repeat after completion', () => {
       '2027-02-08',
     ]);
     expect(items[1].plannedDate).toBe(completionNextAfterPending(series, [], today));
+  });
+});
+
+describe('a done task that is given a rule', () => {
+  const AFTER_21 = { type: 'afterCompletion' as const, every: 21 };
+
+  function localNoon(key: string): number {
+    const [year, month, day] = key.split('-').map(Number);
+    return new Date(year, month - 1, day, 12, 0, 0, 0).getTime();
+  }
+
+  function donePlain(overrides: Partial<Task> = {}): Task {
+    const completedAt = localNoon('2026-12-28');
+    return makeSeries({
+      id: 'haircut',
+      title: 'Haircut',
+      plannedDate: '2026-12-19',
+      recurrence: null,
+      seriesId: null,
+      occurrenceDate: null,
+      triageStatus: 'Done',
+      completedAt,
+      terminationDate: completedAt,
+      ...overrides,
+    });
+  }
+
+  it('keeps the task done in an exception and counts completion from the done day', () => {
+    const timer = [{ startTime: 1, endTime: 2 }];
+    const task = donePlain({ timer });
+    const conversion = doneTaskRecurrenceConversion(task, AFTER_21, '2026-12-19');
+    expect(conversion).not.toBeNull();
+    expect(conversion!.seriesPatch).toMatchObject({
+      recurrence: AFTER_21,
+      plannedDate: '2026-12-19',
+      seriesId: null,
+      occurrenceDate: null,
+      triageStatus: 'Ready',
+      completedAt: undefined,
+      terminationDate: undefined,
+      timer: [],
+    });
+    expect(conversion!.exception).toMatchObject({
+      id: 'haircut:2026-12-19',
+      seriesId: 'haircut',
+      occurrenceDate: '2026-12-19',
+      plannedDate: '2026-12-19',
+      recurrence: null,
+      triageStatus: 'Done',
+      completedAt: task.completedAt,
+      createdAt: task.createdAt,
+      timer,
+    });
+    const series = { ...task, ...conversion!.seriesPatch } as Task;
+    expect(completionPending(series, [conversion!.exception])?.occurrenceDate).toBe(
+      '2027-01-18',
+    );
+  });
+
+  it('counts from the occurrence date when the done task has no completion timestamp', () => {
+    const task = donePlain({ completedAt: undefined, terminationDate: undefined });
+    const conversion = doneTaskRecurrenceConversion(task, AFTER_21, '2026-12-19')!;
+    expect(conversion.exception.completedAt).toBeUndefined();
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    expect(completionPending(series, [conversion.exception])?.occurrenceDate).toBe('2027-01-09');
+  });
+
+  it('stays done with a fixed-date rule and keeps the calendar cadence', () => {
+    const task = donePlain();
+    const conversion = doneTaskRecurrenceConversion(
+      task,
+      { type: 'daily', every: 7, until: '2027-01-02' },
+      '2026-12-19',
+    )!;
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    const items = expandSeriesForRange(series, [conversion.exception], '2026-12-19', '2027-01-02');
+    expect(items.map((item) => item.plannedDate).sort()).toEqual([
+      '2026-12-19',
+      '2026-12-26',
+      '2027-01-02',
+    ]);
+  });
+
+  it('keeps its day when the fixed rule skips its anchor date', () => {
+    const task = donePlain();
+    const conversion = doneTaskRecurrenceConversion(
+      task,
+      { type: 'monthly', day: 5 },
+      '2026-12-19',
+    )!;
+    const series = { ...task, ...conversion.seriesPatch } as Task;
+    const items = expandSeriesForRange(series, [conversion.exception], '2026-12-19', '2027-02-28');
+    expect(items.map((item) => item.plannedDate).sort()).toEqual([
+      '2026-12-19',
+      '2027-01-05',
+      '2027-02-05',
+    ]);
+  });
+
+  it('resolves the anchor from the planned date, completion day, then today', () => {
+    const today = new Date(2026, 11, 29, 12, 0, 0, 0);
+    expect(
+      resolveDoneRecurrenceAnchor(
+        { plannedDate: '2026-12-19', completedAt: '2026-12-28T12:00:00Z' },
+        today,
+      ),
+    ).toBe('2026-12-19');
+    expect(
+      resolveDoneRecurrenceAnchor(
+        { plannedDate: '2026-02-30', completedAt: '2026-12-28T12:00:00Z' },
+        today,
+      ),
+    ).toBe('2026-12-28');
+    expect(
+      resolveDoneRecurrenceAnchor({ terminationDate: '2026-12-27T12:00:00Z' }, today),
+    ).toBe('2026-12-27');
+    expect(resolveDoneRecurrenceAnchor({}, today)).toBe('2026-12-29');
+  });
+
+  it('treats blank or invalid completion timestamps as absent', () => {
+    expect(
+      resolveDoneRecurrenceCompletion('', '2026-12-28T12:00:00Z'),
+    ).toEqual({
+      completedAt: '2026-12-28T12:00:00Z',
+      terminationDate: '2026-12-28T12:00:00Z',
+    });
+    expect(resolveDoneRecurrenceCompletion('not-a-date', null)).toEqual({
+      completedAt: null,
+      terminationDate: null,
+    });
+  });
+
+  it('returns null for active tasks and occurrences', () => {
+    expect(
+      doneTaskRecurrenceConversion(
+        donePlain({ triageStatus: 'Ready', completedAt: undefined }),
+        AFTER_21,
+        '2026-12-19',
+      ),
+    ).toBeNull();
+    expect(
+      doneTaskRecurrenceConversion(donePlain({ seriesId: 'other' }), AFTER_21, '2026-12-19'),
+    ).toBeNull();
+  });
+
+  it('leaves an already-recurring done template (stopped series) untouched', () => {
+    expect(
+      doneTaskRecurrenceConversion(
+        donePlain({ recurrence: { type: 'daily', every: 1 } }),
+        AFTER_21,
+        '2026-12-19',
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('stopping a series template', () => {
+  const template = {
+    recurrence: { type: 'daily' as const, every: 1 },
+    seriesId: null,
+    triageStatus: 'Ready',
+  };
+
+  it('clears the rule when a live template moves to a terminal status', () => {
+    expect(isSeriesStopTransition(template, 'Done')).toBe(true);
+    expect(isSeriesStopTransition(template, 'Dropped')).toBe(true);
+    expect(isSeriesStopTransition(template, 'Archived')).toBe(true);
+  });
+
+  it('clears a rule left on a terminal task that is then marked Done', () => {
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Dropped' }, 'Done')).toBe(true);
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Archived' }, 'Done')).toBe(true);
+  });
+
+  it('does not treat resume, non-templates or already-stopped rows as a stop', () => {
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Done' }, 'Ready')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, triageStatus: 'Done' }, 'Dropped')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, recurrence: null }, 'Done')).toBe(false);
+    expect(isSeriesStopTransition({ ...template, seriesId: 's' }, 'Done')).toBe(false);
+    expect(isSeriesStopTransition(template, 'Ready')).toBe(false);
+    expect(isSeriesStopTransition(template, 'WIP')).toBe(false);
+  });
+
+  it('only accepts an occurrence owned by the same series and date', () => {
+    const occurrence = { seriesId: 's', occurrenceDate: '2026-03-02' };
+    expect(isOwnedOccurrence(occurrence, 's', '2026-03-02')).toBe(true);
+    expect(isOwnedOccurrence(occurrence, 'other', '2026-03-02')).toBe(false);
+    expect(isOwnedOccurrence(occurrence, 's', '2026-03-09')).toBe(false);
   });
 });

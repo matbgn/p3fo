@@ -70,6 +70,8 @@ export interface TaskEntity {
   seriesId?: string | null;
   occurrenceDate?: string | null;
   deletedAt?: string | null;
+  /** Internal marker: legacy Done-recurrence row already reconciled. */
+  doneRecurrenceReconciledAt?: string | null;
 }
 
 export interface MonthlyBalanceData {

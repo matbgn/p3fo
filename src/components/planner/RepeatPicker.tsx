@@ -6,11 +6,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { cn } from '@/lib/utils';
 import {
   completionNextAfterPending,
+  completionPending,
+  completionPendingPlannedDate,
+  doneTaskRecurrenceConversion,
   isoWeekday,
+  nextOccurrenceDate,
   normalizeRecurrence,
   ruleSummary,
 } from '@/lib/recurrence/engine';
 import type { Recurrence } from '@/lib/recurrence/types';
+import { addDaysToKey } from '@/lib/planner/dates';
 import { formatDayLabel } from '@/lib/planner/format';
 import { useToday } from '@/hooks/useToday';
 import type { Task } from '@/hooks/useTasks';
@@ -127,13 +132,45 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({
     );
   };
 
-  const nextAfterToday = React.useMemo(() => {
-    if (type !== 'daily' || from !== 'completion' || every < 1) return null;
+  const donePlainTask = Boolean(task && task.triageStatus === 'Done' && !task.seriesId);
+
+  const preview = React.useMemo(() => {
+    if (type === 'none' || every < 1) return null;
     try {
       const rule = normalizeRecurrence(
         { ...buildBaseRule(type, from, every, weekdays, day), until: until || null },
         anchorDate,
       );
+
+      if (donePlainTask && task) {
+        const conversion = doneTaskRecurrenceConversion(task, rule, anchorDate);
+        if (!conversion) return null;
+        // Preview the exact series + done occurrence the apply path writes, so
+        // the preview cannot drift from the converted task shape.
+        const series = { ...task, ...conversion.seriesPatch } as Task;
+        const convertedExceptions = [...exceptions, conversion.exception];
+        if (rule.type === 'afterCompletion') {
+          // The done exception already records the completed occurrence, so the
+          // next item is the series' pending occurrence itself, not one more
+          // interval after it (which completionNextAfterPending would show).
+          const pending = completionPending(series, convertedExceptions);
+          return {
+            kind: 'completion' as const,
+            date: pending ? completionPendingPlannedDate(pending, today) : null,
+          };
+        }
+        // The done exception sits on the anchor, so the next calendar
+        // occurrence is the first matching rule date after it.
+        return {
+          kind: 'done' as const,
+          date: nextOccurrenceDate(
+            series,
+            addDaysToKey(series.plannedDate ?? anchorDate, 1),
+            convertedExceptions,
+          ),
+        };
+      }
+
       if (rule.type !== 'afterCompletion') return null;
       const series = {
         ...(task ?? { id: '', title: '', createdAt: 0 }),
@@ -141,11 +178,14 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({
         triageStatus: task?.triageStatus ?? 'Ready',
         recurrence: rule,
       } as Task;
-      return completionNextAfterPending(series, exceptions, today);
+      return {
+        kind: 'completion' as const,
+        date: completionNextAfterPending(series, exceptions, today),
+      };
     } catch {
       return null;
     }
-  }, [anchorDate, day, every, exceptions, from, task, today, type, until, weekdays]);
+  }, [anchorDate, day, donePlainTask, every, exceptions, from, task, today, type, until, weekdays]);
 
   const locale = typeof document !== 'undefined' ? document.documentElement.lang : undefined;
 
@@ -198,9 +238,9 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({
               </label>
               {from === 'completion' && (
                 <p className="text-[11px] text-muted-foreground">
-                  {nextAfterToday
+                  {preview?.date
                     ? t('planner.repeatNextToday', {
-                        date: formatDayLabel(nextAfterToday, locale),
+                        date: formatDayLabel(preview.date, locale),
                       })
                     : t('planner.repeatAfterDoneHint', { count: every })}
                 </p>
@@ -255,6 +295,12 @@ export const RepeatPicker: React.FC<RepeatPickerProps> = ({
               className="h-7 flex-1"
             />
           </label>
+        )}
+
+        {donePlainTask && preview?.kind === 'done' && preview.date && (
+          <p className="text-[11px] text-muted-foreground">
+            {t('planner.repeatNextToday', { date: formatDayLabel(preview.date, locale) })}
+          </p>
         )}
 
         {error && <p className="text-[11px] text-destructive">{error}</p>}

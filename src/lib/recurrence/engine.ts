@@ -3,19 +3,13 @@ import { MAX_EVERY_DAYS, type Recurrence } from './types';
 import { isTerminalTask } from '@/lib/sprint-types';
 import { addDays, addDaysToKey, addDaysToTimestamp, combineDateKeyAndTime, normalizeDueTime, parseDateKey, toDateKey } from '@/lib/planner/dates';
 import { completionDayKey } from '@/lib/planner/placement';
+import { doneRecurrenceSplit, hasRecurrenceRule, isDoneRecurrenceSplitCandidate, isRealDateKey, occurrenceId } from './done-series';
+
+export { occurrenceId };
 
 const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
 // Hard stop for pathological ranges: expansion must never scan indefinitely.
 const MAX_EXPANDED_DAYS = 4000;
-
-/**
- * True for a well-formed key that also names a real calendar day. `DATE_KEY`
- * alone accepts impossible dates such as `2026-02-30`, which the date helpers
- * would silently roll over into the next month.
- */
-function isRealDateKey(key: string): boolean {
-  return DATE_KEY.test(key) && toDateKey(parseDateKey(key)) === key;
-}
 
 /**
  * The usable end of a rule, or null when it has none.
@@ -44,7 +38,9 @@ function effectiveUntil(recurrence: Recurrence): string | null {
  */
 export function repairDateKey(key: string): string | null {
   if (!DATE_KEY.test(key)) return null;
-  if (isRealDateKey(key)) return key;
+  // Cast to unknown so the type guard's false branch does not collapse the
+  // already-string key to never.
+  if (isRealDateKey(key as unknown)) return key;
   const month = Number(key.slice(5, 7));
   if (month < 1 || month > 12) return null;
   const year = Number(key.slice(0, 4));
@@ -68,10 +64,6 @@ export function resolveSeriesAnchorDate(
     return repairDateKey(plannedDate) ?? plannedDate;
   }
   return plannedDate ?? null;
-}
-
-export function occurrenceId(seriesId: string, date: string): string {
-  return `${seriesId}:${date}`;
 }
 
 /**
@@ -511,6 +503,54 @@ export function completionNextAfterPending(
  * caller that feeds exception history into the recurrence engine so the
  * grouping filter cannot drift between views, carry-over and materialisation.
  */
+/**
+ * What a recurrence rule does to a plain Done task: the row becomes the series
+ * template (not done) and a new exception on its anchor date keeps what was
+ * done, with its completion timestamp untouched. Returns null for tasks that
+ * are not plain Done rows or when the anchor is not a real date key.
+ *
+ * A Done row that already carries a recurrence rule is a stopped/legacy series
+ * template, not a plain Done task: converting it would reopen the stopped
+ * series and could overwrite an existing occurrence, so it stays as-is (matching
+ * the server PATCH guard).
+ *
+ * The series keeps the task's id so it is the same card, and the exception id
+ * is the regular `<seriesId>:<anchor>` occurrence id.
+ */
+export function doneTaskRecurrenceConversion(
+  task: Task,
+  recurrence: Recurrence,
+  anchorDate: string,
+): { seriesPatch: Partial<Task>; exception: Task } | null {
+  if (hasRecurrenceRule(task.recurrence)) return null;
+  if (
+    !isDoneRecurrenceSplitCandidate({
+      triageStatus: task.triageStatus,
+      seriesId: task.seriesId,
+      deletedAt: task.deletedAt,
+      recurrence,
+    })
+  ) {
+    return null;
+  }
+  if (!isRealDateKey(anchorDate)) return null;
+
+  const split = doneRecurrenceSplit(task, {
+    recurrence,
+    anchorDate,
+    now: Date.now(),
+  });
+  // Preserve the completion timestamp as-is. A legacy Done row without one
+  // counts from its occurrence date, matching `completionBaseDay`.
+  const exception: Task = {
+    ...task,
+    ...(split.exceptionPatch as unknown as Partial<Task>),
+  };
+  const seriesPatch = split.seriesPatch as unknown as Partial<Task>;
+
+  return { seriesPatch, exception };
+}
+
 export function groupExceptionsBySeries(exceptions: Task[]): Map<string, Task[]> {
   const map = new Map<string, Task[]>();
   for (const row of exceptions) {

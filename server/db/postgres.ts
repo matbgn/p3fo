@@ -1,6 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
 import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
@@ -358,6 +358,14 @@ const ROOT_BOOTSTRAP_ADVISORY_LOCK = 0x70336670; // "p3fp"
  */
 const ACCESS_GRANT_ADVISORY_LOCK = 0x70336672; // "p3fr"
 
+/**
+ * Serializes Done-recurrence reconciliation across replicas. Kept distinct from
+ * the bootstrap lock so a long sweep cannot block workspace-root creation on
+ * another replica; acquired with `pg_try_advisory_lock` so a replica whose
+ * periodic tick loses the race skips instead of queuing a pooled connection.
+ */
+const MIGRATION_ADVISORY_LOCK = 0x70336673; // "p3fs"
+
 class PostgresClient implements DbClient {
   constructor(private pool: Pool) { }
 
@@ -373,6 +381,27 @@ class PostgresClient implements DbClient {
       await client
         .query('SELECT pg_advisory_unlock($1)', [ROOT_BOOTSTRAP_ADVISORY_LOCK])
         .catch(() => undefined);
+      client.release();
+    }
+  }
+
+  async tryWithMigrationLock<T>(fn: () => Promise<T>): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      const result = await client.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1) AS locked',
+        [MIGRATION_ADVISORY_LOCK],
+      );
+      if (!result.rows[0]?.locked) return false;
+      try {
+        await fn();
+      } finally {
+        await client
+          .query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK])
+          .catch(() => undefined);
+      }
+      return true;
+    } finally {
       client.release();
     }
   }
@@ -431,6 +460,7 @@ class PostgresClient implements DbClient {
         "seriesId" TEXT,
         "occurrenceDate" TEXT,
         "deletedAt" TIMESTAMP WITH TIME ZONE,
+        "doneRecurrenceReconciledAt" TIMESTAMP WITH TIME ZONE,
         CONSTRAINT "fk_tasks_parent" FOREIGN KEY ("parentId") REFERENCES "tasks" ("id") ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE
       )
     `);
@@ -1263,6 +1293,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await addColumn('tasks', 'seriesId', 'TEXT');
     await addColumn('tasks', 'occurrenceDate', 'TEXT');
     await addColumn('tasks', 'deletedAt', 'TIMESTAMP WITH TIME ZONE');
+    await addColumn('tasks', 'doneRecurrenceReconciledAt', 'TIMESTAMP WITH TIME ZONE');
 
     // Lazy backfill: before the temporal split, terminationDate was both the
     // deadline and the completion timestamp. Preserve both meanings for rows
@@ -1434,6 +1465,16 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
         // filtered on `roleId`; without this index each role iteration is a
         // full sequential scan of `tasks`.
         { name: 'idx_tasks_roleId', definition: '"tasks"("roleId")' },
+        // Occurrence lookups (import/backfill) filter tasks by `seriesId`.
+        { name: 'idx_tasks_seriesId', definition: '"tasks"("seriesId")' },
+        // Partial index matching the periodic legacy Done-recurrence probe.
+        // The predicate includes `triageStatus = 'Done'` so active recurring
+        // templates (also `seriesId IS NULL` + `recurrence`) are not indexed;
+        // normally empty once reconciled, so the sweep is a cheap index lookup.
+        {
+          name: 'idx_tasks_done_recurrence_legacy',
+          definition: `"tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`,
+        },
       ],
       LARGE_TABLE_INDEX_ADVISORY_LOCK,
     );
@@ -1459,7 +1500,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | boolean | null | string[])[] = [];
@@ -1484,6 +1525,19 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     if (options?.parentId) {
       conditions.push(`"parentId" = $${paramIndex++}`);
       params.push(options.parentId);
+    }
+
+    if (options?.legacyDoneRecurrence) {
+      // Literal predicate matching `idx_tasks_done_recurrence_legacy` (a bound
+      // parameter would not let the planner prove the partial-index predicate)
+      // so the periodic legacy-row probe is an index scan, not a table scan.
+      conditions.push(LEGACY_DONE_RECURRENCE_PREDICATE);
+    }
+
+    if (options?.afterId !== undefined) {
+      // Keyset cursor for batch loops that mutate the filtered rows.
+      conditions.push(`"id" > $${paramIndex++}`);
+      params.push(options.afterId);
     }
 
     if (excludeStatuses && excludeStatuses.length > 0) {
@@ -1542,8 +1596,10 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     let sql = `SELECT * FROM "tasks"${whereClause}`;
     // Priority is ascending (1 = highest). Unprioritized tasks sort last so a
     // default listing starts with actionable work instead of archived/legacy
-    // low-value rows.
-    sql += ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
+    // low-value rows. A keyset cursor needs a stable id order instead.
+    sql += options?.afterId !== undefined
+      ? ' ORDER BY "id" ASC'
+      : ' ORDER BY "priority" ASC NULLS LAST, "createdAt" ASC';
 
     if (pagination?.limit !== undefined) {
       sql += ` LIMIT $${paramIndex++}`;
@@ -1578,6 +1634,39 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       [Array.from(new Set(ids))],
     );
     return result.rows.map(row => this.mapTaskDbRowToEntity(row));
+  }
+
+  async getSeriesOccurrences(seriesIds: string[]): Promise<SeriesOccurrenceRow[]> {
+    if (seriesIds.length === 0) return [];
+    const result = await this.pool.query(
+      `SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt"
+       FROM (
+         SELECT "id", "seriesId", "occurrenceDate", "triageStatus", "recurrence", "createdAt",
+                ROW_NUMBER() OVER (PARTITION BY "seriesId" ORDER BY "id") AS rn
+         FROM "tasks"
+         WHERE "seriesId" = ANY($1::text[])
+       ) ranked
+       WHERE rn <= 2`,
+      [Array.from(new Set(seriesIds))],
+    );
+    return result.rows
+      .filter((row) => typeof row.seriesId === 'string' && row.seriesId.length > 0)
+      .map((row) => ({
+        id: row.id as string,
+        seriesId: row.seriesId as string,
+        occurrenceDate: (row.occurrenceDate as string | null) ?? null,
+        triageStatus: row.triageStatus as string,
+        recurrence: (row.recurrence as string | null) ?? null,
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+      }));
+  }
+
+  async markDoneRecurrenceReconciled(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.pool.query(
+      'UPDATE "tasks" SET "doneRecurrenceReconciledAt" = NOW() WHERE "id" = ANY($1::text[])',
+      [Array.from(new Set(ids))],
+    );
   }
 
   async createTask(input: Partial<TaskEntity>): Promise<TaskEntity> {

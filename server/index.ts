@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
+import { backfillDoneRecurrenceSplits } from './db/done-recurrence-backfill.js';
 import { ensureWorkspaceRoot } from './workspace-root.js';
 import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
@@ -113,7 +114,19 @@ import {
   type SprintRetroStatus,
 } from '../src/lib/sprint-types.js';
 import { captureSprintDrivingMetrics, who5CaptureFields } from '../src/lib/driving-metrics.js';
-import { toMetricTasks } from '../src/lib/metrics.js';
+import { toMetricTasks, toTimeMs } from '../src/lib/metrics.js';
+import {
+  doneRecurrenceSplit,
+  hasRecurrenceRule,
+  isDoneRecurrenceSplitCandidate,
+  isOwnedOccurrence,
+  isSeriesStopTransition,
+  isSplitExceptionFor,
+  occurrenceId,
+  resolveDoneRecurrenceAnchor,
+  resolveDoneRecurrenceCompletion,
+  type DoneRecurrenceSource,
+} from '../src/lib/recurrence/done-series.js';
 import { startSprintScheduler, toSprintTasks } from './sprint-scheduler.js';
 import { resolveCloseAnalytics, resolveSprintWho5 } from './sprint-analytics.js';
 import { withSprintStateLock } from './sprint-state-lock.js';
@@ -2629,6 +2642,18 @@ app.get('/api/tasks', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * A recurrence written onto a Done task must not turn the done card into a
+ * hidden, non-expanding series template: the task row becomes the series
+ * (not done) and an exception row on its anchor date keeps what was done, with
+ * its completion timestamp untouched. Mirrors the client's
+ * doneTaskRecurrenceConversion so REST/MCP writes and the planner agree.
+ */
+function toIsoTimestamp(value: unknown): string | null {
+  const ms = toTimeMs(value);
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
 app.post('/api/tasks', async (req: Request, res: Response) => {
   try {
     const state = await requireRequestState(req, res);
@@ -2654,6 +2679,52 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
       if (parent && normalizeScopeSentinel(parent.scopeCircleId, state.rootScopeId) !== scopeId) {
         return res.status(400).json({ error: 'Parent and child tasks must share a scope' });
       }
+    }
+    if (isDoneRecurrenceSplitCandidate(body)) {
+      const id = typeof body.id === 'string' && body.id ? body.id : crypto.randomUUID();
+      const completion = resolveDoneRecurrenceCompletion(
+        toIsoTimestamp(body.completedAt),
+        toIsoTimestamp(body.terminationDate),
+      );
+      const completedAt = completion.completedAt ?? new Date().toISOString();
+      const terminationDate = completion.terminationDate ?? completedAt;
+      const source = {
+        ...body,
+        id,
+        completedAt,
+        terminationDate,
+      } as unknown as DoneRecurrenceSource;
+      const anchorDate = resolveDoneRecurrenceAnchor(source);
+      const split = doneRecurrenceSplit(source, {
+        recurrence: body.recurrence,
+        anchorDate,
+        now: new Date().toISOString(),
+      });
+      // Write the Done occurrence first and clean it up if the series write
+      // fails, matching the PATCH and backfill paths so a failure cannot leave
+      // an active series template without its completion record (and a retry
+      // with the same client-supplied id does not collide with an orphan).
+      const exception = await db.createTask({
+        ...body,
+        ...split.exceptionPatch,
+        scopeCircleId: scopeId,
+      } as Partial<TaskEntity>);
+      let template: TaskEntity;
+      try {
+        template = await db.createTask({
+          ...body,
+          ...split.seriesPatch,
+          id,
+          scopeCircleId: scopeId,
+        } as Partial<TaskEntity>);
+      } catch (error) {
+        await db.deleteTask(exception.id).catch(() => undefined);
+        throw error;
+      }
+      broadcastTaskToYjs(template as unknown);
+      broadcastTaskToYjs(exception as unknown);
+      res.status(201).json(template);
+      return;
     }
     const task = await db.createTask({ ...body, scopeCircleId: scopeId } as Partial<TaskEntity>);
     broadcastTaskToYjs(task as unknown);
@@ -2710,7 +2781,212 @@ async function handleTaskUpdate(req: Request, res: Response) {
     if (scopeConflict) {
       return res.status(400).json({ error: scopeConflict });
     }
-    const task = await db.updateTask(req.params.id, { ...body, scopeCircleId: resolved.nextScope } as Partial<TaskEntity>);
+    const effectiveStatus =
+      (typeof body.triageStatus === 'string' && body.triageStatus) || current.triageStatus;
+
+    // Convert only when a rule is newly written onto a Done row (or a legacy
+    // Done row is already being repaired): an existing active series template
+    // that is marked Done stops the series instead (see below).
+    if (
+      !hasRecurrenceRule(current.recurrence) &&
+      isDoneRecurrenceSplitCandidate({
+        recurrence: body.recurrence,
+        triageStatus: effectiveStatus,
+        seriesId: current.seriesId ?? body.seriesId,
+        deletedAt: current.deletedAt,
+      })
+    ) {
+      const rawCompletedAt = body.completedAt !== undefined
+        ? toIsoTimestamp(body.completedAt)
+        : current.triageStatus === 'Done'
+          ? toIsoTimestamp(current.completedAt)
+          : null;
+      const rawTerminationDate = body.terminationDate !== undefined
+        ? toIsoTimestamp(body.terminationDate)
+        : current.triageStatus === 'Done'
+          ? toIsoTimestamp(current.terminationDate)
+          : null;
+      const completion = resolveDoneRecurrenceCompletion(rawCompletedAt, rawTerminationDate);
+      const fallbackNow = current.triageStatus === 'Done' ? null : new Date().toISOString();
+      const completedAt = completion.completedAt ?? fallbackNow;
+      const terminationDate = completion.terminationDate ?? completedAt;
+      const effectivePlannedDate = (body.plannedDate !== undefined
+        ? body.plannedDate
+        : current.plannedDate) as string | null | undefined;
+      const anchorDate = resolveDoneRecurrenceAnchor({
+        plannedDate: effectivePlannedDate,
+        completedAt,
+        terminationDate,
+      });
+      const exceptionId = occurrenceId(current.id, anchorDate);
+      const existingException = await db.getTaskById(exceptionId);
+      const existingExceptionScope = existingException
+        ? existingException.scopeCircleId ?? 'root'
+        : null;
+      if (existingException) {
+        const belongsToSeries = isOwnedOccurrence(existingException, current.id, anchorDate);
+        const writable =
+          existingExceptionScope !== null &&
+          state.evaluator.can(
+            'tasks',
+            'write',
+            normalizeScopeSentinel(existingExceptionScope, state.rootScopeId),
+          );
+        if (!belongsToSeries || !writable) {
+          return res.status(404).json({ error: 'Task not found' });
+        }
+      }
+
+      const effectiveDueDate = (body.dueDate !== undefined
+        ? body.dueDate
+        : current.dueDate ??
+          (current.triageStatus !== 'Done' ? current.terminationDate : null) ??
+          null) as string | null | undefined;
+      // A dueDate write without dueTime clears the stored wall clock (matching
+      // applyTemporalMirror's syncDueTime rule); otherwise keep the stored time
+      // so a partial update that only changes status/rule does not clear it.
+      const effectiveDueTime = (body.dueTime !== undefined
+        ? body.dueTime
+        : body.dueDate !== undefined
+          ? null
+          : current.dueTime ?? null) as string | null | undefined;
+      const mergedSource = {
+        ...current,
+        ...(body as Partial<TaskEntity>),
+        id: current.id,
+        createdAt: current.createdAt,
+        plannedDate: effectivePlannedDate,
+        dueDate: effectiveDueDate,
+        dueTime: effectiveDueTime,
+        completedAt,
+        terminationDate,
+        scopeCircleId: resolved.nextScope,
+      } as TaskEntity & DoneRecurrenceSource;
+      const now = new Date().toISOString();
+      const split = doneRecurrenceSplit(mergedSource, {
+        recurrence: body.recurrence,
+        anchorDate,
+        now,
+      });
+
+      // Persist the requested rule on the Done row before splitting it: the
+      // intermediate row is exactly the legacy Done+recurrence shape the
+      // reconciliation sweep repairs, so a crash between the occurrence and
+      // series writes cannot leave an orphan occurrence the sweep cannot see.
+      const pending = await db.updateTask(req.params.id, {
+        ...mergedSource,
+        updatedAt: now,
+      } as unknown as Partial<TaskEntity>);
+      if (!pending) {
+        return res.status(404).json({ error: 'Task not found' });
+      }
+
+      const exceptionEntity = {
+        ...mergedSource,
+        ...split.exceptionPatch,
+        scopeCircleId: resolved.nextScope,
+        updatedAt: now,
+      } as unknown as TaskEntity;
+      try {
+        // Upsert so a concurrent sweep that already finished this same
+        // deterministic split cannot fail the write on a duplicate id.
+        await db.importTasks([exceptionEntity]);
+      } catch (error) {
+        await db
+          .updateTask(req.params.id, { ...current } as Partial<TaskEntity>)
+          .catch(() => undefined);
+        throw error;
+      }
+
+      let task: TaskEntity | null;
+      try {
+        task = await db.updateTask(req.params.id, {
+          ...mergedSource,
+          ...split.seriesPatch,
+          scopeCircleId: resolved.nextScope,
+          updatedAt: now,
+        } as unknown as Partial<TaskEntity>);
+      } catch (error) {
+        if (!existingException) {
+          await db.deleteTask(exceptionId).catch(() => undefined);
+        }
+        // Best-effort restore; if this also fails the legacy Done+recurrence
+        // row remains repairable by the reconciliation sweep.
+        await db
+          .updateTask(req.params.id, { ...current } as Partial<TaskEntity>)
+          .catch(() => undefined);
+        throw error;
+      }
+      if (!task) {
+        if (!existingException) {
+          await db.deleteTask(exceptionId).catch(() => undefined);
+        }
+        return res.status(404).json({ error: 'Task not found' });
+      }
+
+      if (existingException && existingExceptionScope !== resolved.nextScope) {
+        broadcastTaskDeletionToYjs(exceptionId, existingExceptionScope);
+      }
+      if (resolved.nextScope !== currentScope) {
+        broadcastTaskDeletionToYjs(task.id, currentScope);
+      }
+      broadcastTaskToYjs(exceptionEntity as unknown);
+      broadcastTaskToYjs(task as unknown);
+      res.json(task);
+      return;
+    }
+
+    // Replaying the same Done+rule request after the conversion above must not
+    // be mistaken for stopping the series it just created: the request carries
+    // a rule and the series owns its split-shaped Done occurrence on the anchor
+    // date, which identifies an idempotent retry.
+    if (
+      hasRecurrenceRule(current.recurrence) &&
+      isDoneRecurrenceSplitCandidate({
+        recurrence: body.recurrence,
+        triageStatus: effectiveStatus,
+        seriesId: current.seriesId ?? body.seriesId,
+        deletedAt: current.deletedAt,
+      })
+    ) {
+      const retryAnchorDate = resolveDoneRecurrenceAnchor({
+        plannedDate: body.plannedDate !== undefined ? body.plannedDate : current.plannedDate,
+        completedAt: body.completedAt,
+        terminationDate: body.terminationDate,
+      });
+      const retriedException = await db.getTaskById(occurrenceId(current.id, retryAnchorDate));
+      if (retriedException && isSplitExceptionFor(current, retriedException, retryAnchorDate)) {
+        // A partial replay carries no completion fields; a full-entity request
+        // must still match the occurrence's completion timestamps so a full-task
+        // stop of a converted series (completion cleared) is not a no-op.
+        const bodyHasCompletion =
+          body.completedAt !== undefined || body.terminationDate !== undefined;
+        const retryCompletion = resolveDoneRecurrenceCompletion(
+          toIsoTimestamp(body.completedAt),
+          toIsoTimestamp(body.terminationDate),
+        );
+        const matchesCompletion =
+          !bodyHasCompletion ||
+          (toTimeMs(retryCompletion.completedAt) === toTimeMs(retriedException.completedAt) &&
+            toTimeMs(retryCompletion.terminationDate) ===
+              toTimeMs(retriedException.terminationDate));
+        if (matchesCompletion) {
+          res.json(current);
+          return;
+        }
+      }
+    }
+
+    // Marking a series template Done/Dropped/Archived stops it. Clear the rule
+    // so the stopped row stays a plain terminal task instead of keeping the
+    // exact shape of a pre-split legacy Done+recurrence row, which the
+    // reconciliation sweep would otherwise reopen.
+    const stoppedSeries = isSeriesStopTransition(current, effectiveStatus);
+    const task = await db.updateTask(req.params.id, {
+      ...body,
+      ...(stoppedSeries ? { recurrence: null } : {}),
+      scopeCircleId: resolved.nextScope,
+    } as Partial<TaskEntity>);
 
     if (!task) {
       return res.status(404).json({ error: 'Task not found' });
@@ -2855,7 +3131,7 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
     // directly usable instead of depending on the legacy-scope migration.
     // Role-linked tasks follow the migration's rule and land in the role's
     // enclosing circle.
-    const tasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
+    const mappedTasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
       const requested = typeof task.scopeCircleId === 'string' ? task.scopeCircleId : null;
       const legacyScope = requested == null || requested === DEFAULT_ROOT_SCOPE_ID;
       const roleScope =
@@ -2866,6 +3142,70 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
         ...task,
         scopeCircleId: roleScope ?? normalizeScopeSentinel(requested, state.rootScopeId),
       } as TaskEntity;
+    });
+
+    // A Done row that already has occurrence rows is a stopped series
+    // template, not a pre-split legacy write. A backup carries its exceptions
+    // in the same payload; a bulk upsert sees them in the database.
+    const splitCandidateIds = mappedTasks
+      .filter(
+        (mapped) =>
+          isDoneRecurrenceSplitCandidate(mapped) &&
+          typeof mapped.id === 'string' &&
+          mapped.id.length > 0,
+      )
+      .map((mapped) => mapped.id as string);
+    const payloadSeriesIds = new Set(
+      mappedTasks
+        .map((mapped) => mapped.seriesId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const dbSeriesIds = new Set(
+      splitCandidateIds.length > 0
+        ? (await db.getSeriesOccurrences(splitCandidateIds)).map((row) => row.seriesId)
+        : [],
+    );
+
+    const tasks = mappedTasks.flatMap((mapped) => {
+      if (!isDoneRecurrenceSplitCandidate(mapped)) {
+        return [mapped];
+      }
+      const id = typeof mapped.id === 'string' && mapped.id ? mapped.id : crypto.randomUUID();
+      if (payloadSeriesIds.has(id) || dbSeriesIds.has(id)) {
+        return [mapped];
+      }
+      // A restored backup from before this split may still carry a Done row
+      // with a recurrence; normalize it into series + exception like the live
+      // POST/PATCH write paths so it does not stay hidden and non-expanding.
+      const completion = resolveDoneRecurrenceCompletion(
+        toIsoTimestamp(mapped.completedAt),
+        toIsoTimestamp(mapped.terminationDate),
+      );
+      const source = {
+        ...mapped,
+        id,
+        completedAt: completion.completedAt,
+        terminationDate: completion.terminationDate,
+      } as unknown as TaskEntity & DoneRecurrenceSource;
+      const anchorDate = resolveDoneRecurrenceAnchor(source);
+      const now = new Date().toISOString();
+      const split = doneRecurrenceSplit(source, {
+        recurrence: mapped.recurrence,
+        anchorDate,
+        now,
+      });
+      const series = {
+        ...source,
+        ...split.seriesPatch,
+        id,
+        scopeCircleId: source.scopeCircleId,
+      } as unknown as TaskEntity;
+      const exception = {
+        ...source,
+        ...split.exceptionPatch,
+        scopeCircleId: source.scopeCircleId,
+      } as unknown as TaskEntity;
+      return [series, exception];
     });
     await db.importTasks(tasks);
     res.json({ success: true });
@@ -9049,6 +9389,52 @@ function isAllowedUpgradeOrigin(request: IncomingMessage): boolean {
   });
 }
 
+const DONE_RECURRENCE_RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
+let doneRecurrenceReconcileInFlight = false;
+
+/**
+ * Repair legacy Done+recurrence rows (written by pre-split replicas or restored
+ * backups) into a series template plus a Done occurrence. Runs on boot and then
+ * on a periodic sweep, so a legacy row written by an old replica after this
+ * process finished its boot scan is still repaired without any manual step.
+ * Steady-state sweeps probe a partial index (normally empty), and the
+ * cross-replica lock is non-blocking so a busy replica never queues timers.
+ */
+async function reconcileDoneRecurrenceSplits(rootScopeId: string): Promise<void> {
+  if (doneRecurrenceReconcileInFlight) return;
+  doneRecurrenceReconcileInFlight = true;
+  try {
+    await db.tryWithMigrationLock(async () => {
+      const { converted, conflicts, failures } = await backfillDoneRecurrenceSplits(db, {
+        rootScopeId,
+      });
+      if (converted > 0) {
+        console.log(
+          `Split ${converted} Done recurring task(s) into series template + Done occurrence rows`,
+        );
+      }
+      if (conflicts.length > 0) {
+        console.warn(
+          `Done-recurrence split skipped ${conflicts.length} conflicting row(s) whose occurrence id is already owned by another series or scope; resolve them manually (clear doneRecurrenceReconciledAt to retry): ${conflicts
+            .map((conflict) => `${conflict.taskId} -> ${conflict.exceptionId}`)
+            .join(', ')}`,
+        );
+      }
+      if (failures.length > 0) {
+        console.error(
+          `Done-recurrence split failed for ${failures.length} row(s); they remain queued for the next sweep: ${failures
+            .map((failure) => `${failure.taskId}: ${failure.message}`)
+            .join(', ')}`,
+        );
+      }
+    });
+  } catch (error) {
+    console.error('Done-recurrence split reconciliation failed; it will retry:', error);
+  } finally {
+    doneRecurrenceReconcileInFlight = false;
+  }
+}
+
 // Initialize database and start server
 async function startServer() {
   try {
@@ -9145,10 +9531,30 @@ async function startServer() {
     // (or before the indexes exist) blocked readiness on a full scan. It is
     // diagnostic only, so it must never fail startup.
     void (async () => {
+      let scopeIndexesReady = false;
       try {
         await db.ensureScopeIndexes?.();
+        scopeIndexesReady = true;
       } catch (error: unknown) {
         console.error('Failed to build large-table scope indexes in background:', error);
+      }
+
+      // Reconcile legacy Done+recurrence rows only once the index build has
+      // succeeded: the sweep and its occurrence lookup rely on the
+      // `idx_tasks_done_recurrence_legacy` / `idx_tasks_seriesId` indexes, so
+      // running after a failed build would full-scan the tasks table every
+      // tick. A failed build is logged above and retried on the next restart.
+      // Keep rechecking on a periodic sweep so a row written by a pre-split
+      // replica during a rolling deploy is repaired after the boot scan too.
+      if (!scopeIndexesReady) {
+        console.warn(
+          'Skipping Done-recurrence split reconciliation until the background index build succeeds; restart after fixing the index build to reconcile legacy rows.',
+        );
+      } else {
+        void reconcileDoneRecurrenceSplits(rootScopeId);
+        setInterval(() => {
+          void reconcileDoneRecurrenceSplits(rootScopeId);
+        }, DONE_RECURRENCE_RECONCILE_INTERVAL_MS);
       }
       try {
         if (await db.hasPendingLegacyScopes(rootScopeId)) {

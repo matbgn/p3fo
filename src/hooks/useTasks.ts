@@ -18,7 +18,8 @@ import type { Recurrence } from "@/lib/recurrence/types";
 import { compareCarryOverOrder, isCarriedOver } from "@/lib/planner/carry-over";
 import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosition, positionBetween, positionForDrop } from "@/lib/planner/position";
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
-import { adjustSeriesForAnchorMove, completionPending, completionPendingPlannedDate, countsFromCompletion, dueDateForOccurrence, filterWorkflowTasks, groupExceptionsBySeries, isOccurrenceDate, isSeriesExpandable, isSeriesTemplate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
+import { adjustSeriesForAnchorMove, completionPending, completionPendingPlannedDate, countsFromCompletion, doneTaskRecurrenceConversion, dueDateForOccurrence, filterWorkflowTasks, groupExceptionsBySeries, isOccurrenceDate, isSeriesExpandable, isSeriesTemplate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
+import { isSeriesStopTransition, resolveDoneRecurrenceAnchor } from "@/lib/recurrence/done-series";
 import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree } from "@/lib/scope-state";
 import { nearestScopeId } from "@/lib/scope-tree";
 import { getCirclesSnapshot } from "./useCircles";
@@ -920,9 +921,14 @@ async function updateStatus(taskId: string, status: TriageStatus): Promise<Updat
     if (tasksToUpdate.has(t.id)) {
       const now = Date.now();
       const dueDate = t.dueDate ?? (t.triageStatus !== 'Done' ? t.terminationDate : undefined);
+      // Stopping a series by marking its template terminal clears the rule so
+      // the stopped row cannot be mistaken for a legacy Done+recurrence row
+      // and reopened by the server reconciliation sweep.
+      const stopSeries = isSeriesStopTransition(t, status);
       const updatedTask = {
         ...t,
         triageStatus: status,
+        ...(stopSeries ? { recurrence: null } : {}),
         completedAt: status === 'Done' ? now : undefined,
         dueDate,
         terminationDate: status === 'Done' ? now : dueDate,
@@ -2344,7 +2350,11 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
     eventBus.publish('tasksChanged');
   }, []);
 
-  const updateTaskFields = React.useCallback(async (taskId: string, patch: Partial<Task>): Promise<Task | null> => {
+  const updateTaskFields = React.useCallback(async (
+    taskId: string,
+    patch: Partial<Task>,
+    options?: { throwOnError?: boolean },
+  ): Promise<Task | null> => {
     // A role-linked task belongs to the circle that encloses its role. The
     // editor only writes `roleId`, so derive the scope here; otherwise the card
     // stays in its old scope and disappears when navigating to the role's
@@ -2358,6 +2368,7 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
       if (roleScope) effectivePatch = { ...patch, scopeCircleId: roleScope };
     }
 
+    const previousTask = tasks.find((t) => t.id === taskId);
     const updated = applyTaskPatches(tasks, [{ id: taskId, patch: effectivePatch }]).get(taskId);
     if (!updated) return null;
 
@@ -2370,6 +2381,14 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
       await adapter.updateTask(taskId, taskToEntity(updated));
     } catch (error) {
       console.error('Error updating task fields:', error);
+      if (options?.throwOnError) {
+        if (previousTask) {
+          tasks = tasks.map((t) => (t.id === taskId ? previousTask : t));
+          syncTaskToYjs(taskId, previousTask);
+        }
+        eventBus.publish('tasksChanged');
+        throw error;
+      }
     }
 
     eventBus.publish('tasksChanged');
@@ -2461,6 +2480,46 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
   }, []);
 
   const setRecurrence = React.useCallback(async (taskId: string, recurrence: Recurrence | null) => {
+    const task = tasks.find((candidate) => candidate.id === taskId);
+    if (recurrence !== null && task) {
+      const anchorDate = resolveDoneRecurrenceAnchor({
+        plannedDate: task.plannedDate,
+        completedAt: task.completedAt,
+        terminationDate: task.terminationDate,
+      });
+      const conversion = doneTaskRecurrenceConversion(task, recurrence, anchorDate);
+      if (conversion) {
+        let persisted: Task | null;
+        try {
+          // Send the rule only: the server runs the same split and persists the
+          // rule on the Done row before creating the occurrence, so a failure
+          // or crash cannot leave an orphan occurrence the sweep cannot see.
+          persisted = await updateTaskFields(taskId, { recurrence }, { throwOnError: true });
+        } catch (error) {
+          console.error('Error converting done task to recurring series:', error);
+          toast.error('Could not save the repeat change. Please try again.');
+          return null;
+        }
+        if (!persisted) return null;
+        // Apply the matching local split after the server write succeeded.
+        const seriesTask = { ...persisted, ...conversion.seriesPatch } as Task;
+        const exceptionTask = conversion.exception;
+        let replaced = false;
+        tasks = tasks.map((candidate) => {
+          if (candidate.id === taskId) return seriesTask;
+          if (candidate.id === exceptionTask.id) {
+            replaced = true;
+            return exceptionTask;
+          }
+          return candidate;
+        });
+        if (!replaced) tasks = [...tasks, exceptionTask];
+        syncTaskToYjs(taskId, seriesTask);
+        syncTaskToYjs(exceptionTask.id, exceptionTask);
+        eventBus.publish('tasksChanged');
+        return seriesTask;
+      }
+    }
     return updateTaskFields(taskId, {
       recurrence,
       seriesId: null,
