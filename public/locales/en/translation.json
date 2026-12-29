@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Are you sure you want to delete user \"{{name}}\"? This action cannot be undone.",
     "deleteFailed": "Failed to delete user. Please try again.",
+    "usernameInvalid": "User name cannot be empty",
+    "usernameUpdateFailed": "Failed to update user name. Please try again.",
     "workloadInvalid": "Workload must be a number between 0 and 100",
     "workloadUpdateFailed": "Failed to update workload. Please try again.",
     "loading": "Loading users...",

@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Sind Sie sicher, dass Sie Benutzer \"{{name}}\" löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden.",
     "deleteFailed": "Benutzer konnte nicht gelöscht werden. Bitte versuchen Sie es erneut.",
+    "usernameInvalid": "Der Benutzername darf nicht leer sein",
+    "usernameUpdateFailed": "Benutzername konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "workloadInvalid": "Pensum muss eine Zahl zwischen 0 und 100 sein",
     "workloadUpdateFailed": "Pensum konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
     "loading": "Benutzer werden geladen...",

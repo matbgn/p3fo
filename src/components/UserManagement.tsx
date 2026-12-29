@@ -25,15 +25,51 @@ interface UserManagementProps {
     hideHeader?: boolean;
 }
 
+const useInlineEdit = () => {
+    const [editingId, setEditingId] = useState<string | null>(null);
+    const [value, setValue] = useState("");
+
+    const start = (userId: string, currentValue: string) => {
+        setEditingId(userId);
+        setValue(currentValue);
+    };
+
+    const cancel = () => {
+        setEditingId(null);
+        setValue("");
+    };
+
+    const finish = () => setEditingId(null);
+
+    return { editingId, value, setValue, start, cancel, finish };
+};
+
+interface InlineEditActionsProps {
+    onSave: () => void;
+    onCancel: () => void;
+    children: React.ReactNode;
+}
+
+const InlineEditActions: React.FC<InlineEditActionsProps> = ({ onSave, onCancel, children }) => (
+    <div className="flex items-center gap-1">
+        {children}
+        <Button size="icon" variant="ghost" className="h-8 w-8 text-green-600" onClick={onSave}>
+            <Check className="h-4 w-4" />
+        </Button>
+        <Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={onCancel}>
+            <X className="h-4 w-4" />
+        </Button>
+    </div>
+);
+
 export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = false }) => {
     const { t } = useTranslation();
     const { users, loading: usersLoading, deleteUser, updateUser } = useUsersContext();
     const { tasks } = useAllTasks();
     const { roles, grants, circles, rootScopeId, can, saveGrant, deleteGrant } = useAccess();
-    const [editingTrigram, setEditingTrigram] = useState<string | null>(null);
-    const [editValue, setEditValue] = useState("");
-    const [editingWorkload, setEditingWorkload] = useState<string | null>(null);
-    const [workloadValue, setWorkloadValue] = useState("");
+    const usernameEdit = useInlineEdit();
+    const trigramEdit = useInlineEdit();
+    const workloadEdit = useInlineEdit();
     const [grantUserId, setGrantUserId] = useState('');
     const [grantRoleId, setGrantRoleId] = useState('');
     const [grantScopeId, setGrantScopeId] = useState(rootScopeId);
@@ -175,45 +211,40 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
         }
     };
 
-    const startEditing = (userId: string, currentTrigram: string) => {
-        setEditingTrigram(userId);
-        setEditValue(currentTrigram);
-    };
-
-    const cancelEditing = () => {
-        setEditingTrigram(null);
-        setEditValue("");
+    const saveUsername = async (userId: string) => {
+        const username = usernameEdit.value.trim();
+        if (!username) {
+            alert(t('userManagement.usernameInvalid'));
+            return;
+        }
+        try {
+            await updateUser(userId, { username });
+            usernameEdit.finish();
+        } catch (error) {
+            console.error('Failed to update username:', error);
+            alert(t('userManagement.usernameUpdateFailed'));
+        }
     };
 
     const saveTrigram = async (userId: string) => {
         try {
-            await updateUser(userId, { trigram: editValue });
-            setEditingTrigram(null);
+            await updateUser(userId, { trigram: trigramEdit.value });
+            trigramEdit.finish();
         } catch (error) {
             console.error('Failed to update trigram:', error);
             alert(t('userManagement.workloadUpdateFailed'));
         }
     };
 
-    const startEditingWorkload = (userId: string, currentWorkload: number | undefined) => {
-        setEditingWorkload(userId);
-        setWorkloadValue(formatWorkloadPercentage(currentWorkload ?? 60));
-    };
-
-    const cancelEditingWorkload = () => {
-        setEditingWorkload(null);
-        setWorkloadValue("");
-    };
-
     const saveWorkload = async (userId: string) => {
         try {
-            const workload = parseWorkloadPercentage(workloadValue);
+            const workload = parseWorkloadPercentage(workloadEdit.value);
             if (workload === null) {
                 alert(t('userManagement.workloadInvalid'));
                 return;
             }
             await updateUser(userId, { workload });
-            setEditingWorkload(null);
+            workloadEdit.finish();
         } catch (error) {
             console.error('Failed to update workload:', error);
             alert(t('userManagement.workloadUpdateFailed'));
@@ -436,37 +467,65 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
                                                         {(user as UserWithTrigram).trigram || user.username.slice(0, 2).toUpperCase()}
                                                     </AvatarFallback>
                                                 </Avatar>
-                                                <span className="font-medium">{user.username}</span>
+                                                {canManageUsers && usernameEdit.editingId === user.userId ? (
+                                                    <div onClick={(event) => event.stopPropagation()}>
+                                                        <InlineEditActions
+                                                            onSave={() => void saveUsername(user.userId)}
+                                                            onCancel={usernameEdit.cancel}
+                                                        >
+                                                            <Input
+                                                                value={usernameEdit.value}
+                                                                onChange={(e) => usernameEdit.setValue(e.target.value)}
+                                                                className="h-8 w-40"
+                                                                autoFocus
+                                                                onKeyDown={(e) => {
+                                                                    if (e.key === 'Enter') saveUsername(user.userId);
+                                                                    if (e.key === 'Escape') usernameEdit.cancel();
+                                                                }}
+                                                            />
+                                                        </InlineEditActions>
+                                                    </div>
+                                                ) : (
+                                                    <span
+                                                        className={`font-medium ${canManageUsers ? 'cursor-pointer rounded px-1 -mx-1 hover:bg-muted' : ''}`}
+                                                        onDoubleClick={(event) => {
+                                                            if (canManageUsers) {
+                                                                event.stopPropagation();
+                                                                usernameEdit.start(user.userId, user.username);
+                                                            }
+                                                        }}
+                                                        title={canManageUsers ? t('userManagement.doubleClickEdit') : undefined}
+                                                    >
+                                                        {user.username}
+                                                    </span>
+                                                )}
                                                 {user.archived && (
                                                     <Badge variant="outline">{t('userManagement.archived')}</Badge>
                                                 )}
                                             </div>
                                         </TableCell>
                                         <TableCell onClick={(event) => event.stopPropagation()}>
-                                            {canManageUsers && editingTrigram === user.userId ? (
-                                                <div className="flex items-center gap-1">
+                                            {canManageUsers && trigramEdit.editingId === user.userId ? (
+                                                <InlineEditActions
+                                                    onSave={() => void saveTrigram(user.userId)}
+                                                    onCancel={trigramEdit.cancel}
+                                                >
                                                     <Input
-                                                        value={editValue}
-                                                        onChange={(e) => setEditValue(e.target.value.toUpperCase().slice(0, 3))}
+                                                        value={trigramEdit.value}
+                                                        onChange={(e) => trigramEdit.setValue(e.target.value.toUpperCase().slice(0, 3))}
                                                         className="w-16 h-8 font-mono uppercase"
                                                         maxLength={3}
                                                         autoFocus
                                                         onKeyDown={(e) => {
                                                             if (e.key === 'Enter') saveTrigram(user.userId);
-                                                            if (e.key === 'Escape') cancelEditing();
+                                                            if (e.key === 'Escape') trigramEdit.cancel();
                                                         }}
                                                     />
-                                                    <Button size="icon" variant="ghost" className="h-8 w-8 text-green-600" onClick={() => saveTrigram(user.userId)}>
-                                                        <Check className="h-4 w-4" />
-                                                    </Button>
-                                                    <Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={cancelEditing}>
-                                                        <X className="h-4 w-4" />
-                                                    </Button>
-                                                </div>
+                                                </InlineEditActions>
                                             ) : (
                                                 <div
                                                     className={`font-mono bg-muted/50 px-2 py-1 rounded w-fit ${canManageUsers ? 'cursor-pointer hover:bg-muted' : ''}`}
-                                                    onDoubleClick={() => canManageUsers && startEditing(user.userId, (user as UserWithTrigram).trigram || t('userManagement.noTrigram'))}
+                                                    onDoubleClick={() => canManageUsers && trigramEdit.start(user.userId, (user as UserWithTrigram).trigram || t('userManagement.noTrigram'))}
                                                     title={canManageUsers ? t('userManagement.doubleClickEdit') : undefined}
                                                 >
                                                     {(user as UserWithTrigram).trigram || t('userManagement.noTrigram')}
@@ -474,34 +533,31 @@ export const UserManagement: React.FC<UserManagementProps> = ({ hideHeader = fal
                                             )}
                                         </TableCell>
                                         <TableCell onClick={(event) => event.stopPropagation()}>
-                                            {canManageUsers && editingWorkload === user.userId ? (
-                                                <div className="flex items-center gap-1">
+                                            {canManageUsers && workloadEdit.editingId === user.userId ? (
+                                                <InlineEditActions
+                                                    onSave={() => void saveWorkload(user.userId)}
+                                                    onCancel={workloadEdit.cancel}
+                                                >
                                                     <Input
                                                         type="number"
                                                         min="0"
                                                         max="100"
                                                         step="0.01"
-                                                        value={workloadValue}
-                                                        onChange={(e) => setWorkloadValue(e.target.value)}
+                                                        value={workloadEdit.value}
+                                                        onChange={(e) => workloadEdit.setValue(e.target.value)}
                                                         className="w-20 h-8"
                                                         autoFocus
                                                         onKeyDown={(e) => {
                                                             if (e.key === 'Enter') saveWorkload(user.userId);
-                                                            if (e.key === 'Escape') cancelEditingWorkload();
+                                                            if (e.key === 'Escape') workloadEdit.cancel();
                                                         }}
                                                     />
                                                     <span className="text-xs">%</span>
-                                                    <Button size="icon" variant="ghost" className="h-8 w-8 text-green-600" onClick={() => saveWorkload(user.userId)}>
-                                                        <Check className="h-4 w-4" />
-                                                    </Button>
-                                                    <Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={cancelEditingWorkload}>
-                                                        <X className="h-4 w-4" />
-                                                    </Button>
-                                                </div>
+                                                </InlineEditActions>
                                             ) : (
                                                 <div
                                                     className={`bg-muted/50 px-2 py-1 rounded w-fit ${canManageUsers ? 'cursor-pointer hover:bg-muted' : ''}`}
-                                                    onDoubleClick={() => canManageUsers && startEditingWorkload(user.userId, user.workload)}
+                                                    onDoubleClick={() => canManageUsers && workloadEdit.start(user.userId, formatWorkloadPercentage(user.workload ?? 60))}
                                                     title={canManageUsers ? t('userManagement.doubleClickEdit') : undefined}
                                                 >
                                                     {formatWorkloadPercentage(user.workload ?? 60)}%

@@ -638,6 +638,8 @@
   "userManagement": {
     "deleteConfirm": "Êtes-vous sûr de vouloir supprimer l'utilisateur·rice \"{{name}}\" ? Cette action est irréversible.",
     "deleteFailed": "Échec de la suppression de l'utilisateur·rice. Veuillez réessayer.",
+    "usernameInvalid": "Le nom de l'utilisateur·rice ne peut pas être vide",
+    "usernameUpdateFailed": "Échec de la mise à jour du nom de l'utilisateur·rice. Veuillez réessayer.",
     "workloadInvalid": "La charge doit être un nombre entre 0 et 100",
     "workloadUpdateFailed": "Échec de la mise à jour de la charge. Veuillez réessayer.",
     "loading": "Chargement des utilisateur·rices...",
