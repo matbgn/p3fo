@@ -8,6 +8,7 @@ import { createDbClient } from './db/index.js';
 import { DbClient } from './db/index.js';
 import { backfillDoneRecurrenceSplits } from './db/done-recurrence-backfill.js';
 import { ensureWorkspaceRoot } from './workspace-root.js';
+import { APP_VERSION } from './version.js';
 import type { UserWorkloadRow } from './db/index.js';
 import { pokerRevealedProposalIdsSignature } from './db/index.js';
 import { mergeServerOwnedSprintArtifacts } from './db/sprint-artifact-merge.js';
@@ -18,6 +19,7 @@ import type { TaskEntity, VoteRankingBallot, VoteEntity, VoteRankingResult, Boar
 import { createDefaultAccessRoles, mergeDefaultAccessRoles, mergeSystemRole, systemRoleDefinitionChanged, OWNER_ROLE_ID, MEMBER_ROLE_ID } from '../src/lib/access/defaults.js';
 import { createAccessEvaluator, effectiveAccessLevel, expandAccessRoles, hasEffectiveOwner, hasOwnerGrant } from '../src/lib/access/evaluate.js';
 import { decideAccessProvisioning } from '../src/lib/access/provisioning.js';
+import { hasEffectiveOwnerConsideringDemo, withDemoOwnerGrant } from '../src/lib/access/demo-owner.js';
 import { ACCESS_RESOURCE_META, ACCESS_RESOURCES, uniqueResources, type AccessResource } from '../src/lib/access/resources.js';
 import { ACCESS_LEVEL_RANK, DEFAULT_ROOT_SCOPE_ID } from '../src/lib/access/types.js';
 import type { AccessLevel } from '../src/lib/access/types.js';
@@ -60,7 +62,7 @@ import {
   isOidcConfigured,
   safeReturnTo,
 } from './auth/oidc.js';
-import { resolveMcpAuth } from './auth/mcp.js';
+import { resolveMcpAuth, type McpAuthResult } from './auth/mcp.js';
 import { CURRENT_SCHEMA_VERSION } from '../src/lib/schema-version.js';
 import { computeQliAggregate } from '../src/lib/qol-scoring.js';
 import {
@@ -1246,24 +1248,35 @@ const MCP_PREFIX = '/mcp';
 app.use(async (req, res, next) => {
   if (!req.path.startsWith(MCP_PREFIX + '/')) return next();
 
-  if (authMode() === 'oidc' || process.env.P3FO_MCP_OIDC_AUDIENCE) {
+  if (authMode() === 'oidc') {
+    let mcp: McpAuthResult | null;
     try {
-      const mcp = await resolveMcpAuth(req);
-      if (!mcp) {
-        return res.status(401).json({ error: 'Unauthorized: invalid or missing OIDC service token' });
-      }
-      res.locals.auth = {
-        userId: mcp.userId,
-        session: null,
-        claims: mcp.claims,
-        csrfToken: null,
-        authMode: 'oidc',
-      };
-      req.url = req.url.replace(MCP_PREFIX, '');
-      return next();
-    } catch (error) {
-      return res.status(401).json({ error: 'Unauthorized: invalid service token' });
+      mcp = await resolveMcpAuth(req);
+    } catch {
+      return res.status(401).json({ error: 'Unauthorized: invalid OIDC bearer token' });
     }
+    if (!mcp) {
+      return res.status(401).json({ error: 'Unauthorized: invalid or missing OIDC bearer token' });
+    }
+    let userId: string | null;
+    try {
+      userId = await db.getUserIdByOidcSubject(mcp.issuer, mcp.subject);
+    } catch (error) {
+      console.error('MCP bearer-token subject lookup failed:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    if (!userId) {
+      return res.status(403).json({ error: 'Forbidden: OIDC token is not linked to a P3FO user' });
+    }
+    res.locals.auth = {
+      userId,
+      session: null,
+      claims: mcp.claims,
+      csrfToken: null,
+      authMode: 'oidc',
+    };
+    req.url = req.url.replace(MCP_PREFIX, '');
+    return next();
   }
 
   if (P3FO_API_KEY) {
@@ -1349,10 +1362,13 @@ async function linkOidcUser(claims: {
   name?: string;
   preferred_username?: string;
 }): Promise<{ user: Awaited<ReturnType<typeof db.getUserSettings>>; created: boolean }> {
-  const users = await db.listUsers();
-  const bySub = users.find((user) => user.oidcIssuer === claims.iss && user.oidcSub === claims.sub);
-  if (bySub) return { user: bySub, created: false };
+  const linkedUserId = await db.getUserIdByOidcSubject(claims.iss, claims.sub);
+  if (linkedUserId) {
+    const linkedUser = await db.getUserSettings(linkedUserId);
+    if (linkedUser) return { user: linkedUser, created: false };
+  }
 
+  const users = await db.listUsers();
   if (claims.email_verified && claims.email) {
     const matches = users.filter(
       (user) =>
@@ -1475,7 +1491,7 @@ async function reseedWorkspaceOwnerAfterReset(
  * organization/circle, so until then they cannot see any circle content. When
  * explicitly disabled, the legacy root Member grant is written. Owner
  * is granted only by the documented first-login escape hatch
- * (`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`) or in demo mode. This is the only place
+ * (`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`). This is the only place
  * an OIDC account is auto-provisioned, so revoking every grant of an existing
  * user actually revokes access instead of being undone on the next request.
  */
@@ -1500,24 +1516,16 @@ async function applyAccessProvisioning(
   userGrants: AccessGrantEntity[],
   newAccount: boolean,
 ): Promise<AccessGrantEntity[]> {
-  const isDemo = demoOpenOwner();
   const hasAnyGrant = userGrants.length > 0;
-  const rootGrant = userGrants.find(
-    (grant) =>
-      grant.effect === 'allow' &&
-      normalizeScopeSentinel(grant.scopeCircleId, rootScopeId) === rootScopeId,
-  );
-  // Only the non-demo zero-grant path needs to know whether any owner exists; a
-  // targeted query keeps the per-request path from loading the whole grants table.
-  const hasOwner = !isDemo && !hasAnyGrant ? await db.hasOwnerAccessGrant(rootScopeId) : false;
+  // Only the zero-grant path needs to know whether any owner exists; a targeted
+  // query keeps the per-request path from loading the whole grants table.
+  const hasOwner = !hasAnyGrant ? await db.hasOwnerAccessGrant(rootScopeId) : false;
   const action = decideAccessProvisioning({
     authMode: authMode(),
     hasOwner,
     allowFirstLoginOwner: allowFirstLoginOwner(),
-    demoOpenOwner: isDemo,
     strictProvisioning: strictProvisioning(),
     hasAnyGrant,
-    rootGrantRoleId: rootGrant?.roleId ?? null,
     newAccount,
   });
 
@@ -1527,18 +1535,6 @@ async function applyAccessProvisioning(
     // first. Only the documented escape hatch may claim the bootstrap owner.
     if (action === 'none-missing-owner') warnMissingOwnerOnce();
     return userGrants;
-  }
-
-  if (action === 'upgrade-root-owner') {
-    if (!rootGrant) return userGrants;
-    const upgraded: AccessGrantEntity = {
-      ...rootGrant,
-      roleId: OWNER_ROLE_ID,
-      includeDescendants: true,
-      updatedAt: new Date().toISOString(),
-    };
-    await db.upsertAccessGrant(upgraded);
-    return userGrants.map((grant) => (grant.id === upgraded.id ? upgraded : grant));
   }
 
   const grant = await insertSystemAccessGrant(
@@ -1575,10 +1571,11 @@ function allowFirstLoginOwner(): boolean {
 }
 
 /**
- * Demo/kiosk mode: in trusted (`P3FO_AUTH_MODE=none`) deployments, grant every
- * identity Owner at the workspace root so any visitor can manage the whole
- * board. This deliberately breaks the single-owner invariant and is never
- * honored in OIDC mode. Keep it off for any real or public workspace.
+ * Demo/kiosk mode: in trusted (`P3FO_AUTH_MODE=none`) deployments, treat every
+ * identity as Owner at the workspace root virtually so any visitor can manage
+ * the whole board without persisting a grant row per visitor. This deliberately
+ * breaks the single-owner invariant and is never honored in OIDC mode. Keep it
+ * off for any real or public workspace.
  */
 function demoOpenOwner(): boolean {
   return authMode() === 'none' && process.env.P3FO_DEMO_OPEN_OWNER === 'true';
@@ -1631,8 +1628,10 @@ async function ensureUserAccessGrant(
   // check when bootstrapping a zero-grant identity is a targeted query so
   // unassigned users do not load the whole grants table on the hot path.
   const userGrants = await db.listAccessGrants(userId);
-  // Every grant decision (demo upgrade, bootstrap Owner, strict zero-grant) lives
-  // in `decideAccessProvisioning` so the rule has one source of truth.
+  // Every persisted grant decision (bootstrap Owner, strict zero-grant) lives in
+  // `decideAccessProvisioning` so the rule has one source of truth. Demo
+  // open-owner is virtual and never writes a grant row.
+  if (demoOpenOwner()) return withDemoOwnerGrant(userId, rootScopeId, userGrants);
   return applyAccessProvisioning(userId, roles, rootScopeId, userGrants, false);
 }
 
@@ -1826,9 +1825,8 @@ function allowedScopeIds(
 ): string[] | null {
   if (requestedScope) {
     // Normalize the legacy 'root' sentinel before building the list: a client
-    // that still requests `?scope=root` must read the real root's rows (the
-    // admin migration rewrites legacy rows to that id), not a stranded 'root'
-    // row that no longer exists.
+    // that still requests `?scope=root` must read the real root's rows, not a
+    // stranded 'root' row that no longer exists.
     const scopeId = normalizeScopeSentinel(requestedScope, state.rootScopeId);
     if (!state.evaluator.can(resource, level, scopeId)) return null;
     const ids = [scopeId];
@@ -1837,9 +1835,9 @@ function allowedScopeIds(
   }
   const ids = [...state.evaluator.allowedScopes(resource, level, scopeBearingIds(state))];
   // `root` is the legacy scope sentinel used before the real root circle id
-  // existed. A root reader owns that data, so keep it visible until the boot
-  // migration rewrites it, instead of silently hiding rows restored from a
-  // pre-upgrade backup or written by an old replica during a rollout.
+  // existed. A root reader owns that data, so keep it visible instead of
+  // silently hiding rows restored from a pre-upgrade backup or written by an
+  // old replica during a rollout.
   if (ids.includes(state.rootScopeId) && !ids.includes('root')) ids.push('root');
   return ids;
 }
@@ -2237,6 +2235,8 @@ app.get('/api/health', async (req: Request, res: Response) => {
     res.json({
       ok: true,
       mode: DB_CLIENT,
+      version: APP_VERSION,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       // Advertises that board snapshot imports honor per-snapshot scopes and
       // `replaceScopes`; older servers lacked this and collapsed imports to root.
       scopedBoardSnapshotImport: true,
@@ -2345,8 +2345,25 @@ app.post('/api/access/roles', async (req: Request, res: Response) => {
     // lock so a concurrent role/grant change cannot race the invariant.
     const saved = await db.withAccessGrantLock(async () => {
       const allGrants = await db.listAccessGrants();
-      const hadOwner = hasEffectiveOwner(allGrants, state.rootScopeId, state.roles);
-      if (hadOwner && !hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return null;
+      const hadOwner = hasEffectiveOwnerConsideringDemo(
+        allGrants,
+        state.rootScopeId,
+        state.roles,
+        state.userId,
+        demoOpenOwner(),
+      );
+      if (
+        hadOwner &&
+        !hasEffectiveOwnerConsideringDemo(
+          allGrants,
+          state.rootScopeId,
+          prospectiveRoles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return null;
+      }
       return db.upsertAccessRole(role);
     });
     if (!saved) {
@@ -2411,7 +2428,17 @@ app.post('/api/access/roles/import', async (req: Request, res: Response) => {
     // against the retained grants under the same lock the grant import uses.
     const applied = await db.withAccessGrantLock(async () => {
       const allGrants = await db.listAccessGrants();
-      if (!hasEffectiveOwner(allGrants, state.rootScopeId, prospectiveRoles)) return false;
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          allGrants,
+          state.rootScopeId,
+          prospectiveRoles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return false;
+      }
       await db.importAccessRoles(roles);
       return true;
     });
@@ -2441,14 +2468,16 @@ app.get('/api/access/grants', async (req: Request, res: Response) => {
     }
     const state = await loadAccessStateCached(userId);
     const canManage = state.evaluator.can('access', 'read', state.rootScopeId);
-    // Owners/admins manage access across the workspace; everyone else only ever
-    // sees their own grants.
-    const grants = canManage ? await db.listAccessGrants() : state.grants;
     if (requestedUserId) {
-      return res.json(grants.filter((grant) => grant.userId === requestedUserId));
+      // The caller's own grants include the virtual demo Owner grant so the
+      // browser evaluator and its last-owner guards match server authorization.
+      return res.json(state.grants);
     }
+    // Owners/admins manage access across the workspace; everyone else only ever
+    // sees their own grants. The management table stays persisted-only: the
+    // virtual demo Owner grant is not a row an admin can edit or delete.
     res.json(
-      canManage ? grants : grants.filter((grant) => grant.userId === userId),
+      canManage ? await db.listAccessGrants() : state.grants.filter((grant) => grant.userId === userId),
     );
   } catch (error) {
     console.error('Error listing access grants:', error);
@@ -2512,7 +2541,17 @@ app.post('/api/access/grants', async (req: Request, res: Response) => {
       // Use the deny-aware check: a deny grant (or an allow grant of a role that
       // forbids `access`) that neutralizes the owner still leaves the owner
       // allow row in place, so `hasOwnerGrant` alone is bypassable.
-      if (!hasEffectiveOwner(nextGrants, state.rootScopeId, state.roles)) return null;
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          nextGrants,
+          state.rootScopeId,
+          state.roles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return null;
+      }
       return db.upsertAccessGrant(grant);
     });
     if (!saved) {
@@ -2537,7 +2576,17 @@ app.delete('/api/access/grants/:id', async (req: Request, res: Response) => {
       const grant = allGrants.find((entry) => entry.id === req.params.id);
       if (!grant) return 'not-found';
       const remaining = allGrants.filter((entry) => entry.id !== grant.id);
-      if (!hasEffectiveOwner(remaining, state.rootScopeId, state.roles)) return 'last-owner';
+      if (
+        !hasEffectiveOwnerConsideringDemo(
+          remaining,
+          state.rootScopeId,
+          state.roles,
+          state.userId,
+          demoOpenOwner(),
+        )
+      ) {
+        return 'last-owner';
+      }
       await db.deleteAccessGrant(grant.id);
       return 'deleted';
     });
@@ -2558,7 +2607,15 @@ app.post('/api/access/grants/import', async (req: Request, res: Response) => {
     const state = await requireAccess(req, res, 'access', 'manage');
     if (!state) return;
     const grants = Array.isArray(req.body) ? req.body as AccessGrantEntity[] : [];
-    if (!hasEffectiveOwner(grants, state.rootScopeId, state.roles)) {
+    if (
+      !hasEffectiveOwnerConsideringDemo(
+        grants,
+        state.rootScopeId,
+        state.roles,
+        state.userId,
+        demoOpenOwner(),
+      )
+    ) {
       return res.status(400).json({ error: 'Import must retain an effective owner grant' });
     }
     // Same privilege-amplification guard as POST /api/access/grants: importing a
@@ -3128,9 +3185,7 @@ app.post('/api/tasks/import', async (req: Request, res: Response) => {
     }
     // Imports from pre-scope backups omit `scopeCircleId` (or carry the legacy
     // 'root' sentinel). Resolve it to the workspace root here so a restore is
-    // directly usable instead of depending on the legacy-scope migration.
-    // Role-linked tasks follow the migration's rule and land in the role's
-    // enclosing circle.
+    // directly usable. Role-linked tasks land in the role's enclosing circle.
     const mappedTasks = (req.body as Array<Partial<TaskEntity>>).map((task) => {
       const requested = typeof task.scopeCircleId === 'string' ? task.scopeCircleId : null;
       const legacyScope = requested == null || requested === DEFAULT_ROOT_SCOPE_ID;
@@ -3469,7 +3524,17 @@ app.delete('/api/users/:userId', async (req: Request, res: Response) => {
       );
       if (ownsRoot) {
         const remaining = allGrants.filter((grant) => grant.userId !== userId);
-        if (!hasEffectiveOwner(remaining, access.rootScopeId, access.roles)) return 'last-owner';
+        if (
+          !hasEffectiveOwnerConsideringDemo(
+            remaining,
+            access.rootScopeId,
+            access.roles,
+            access.userId,
+            demoOpenOwner(),
+          )
+        ) {
+          return 'last-owner';
+        }
       }
       await db.deleteUser(userId);
       return 'deleted';
@@ -3931,7 +3996,7 @@ async function authorizeSnapshotImportPayload(
   // explicit `?scope` pins the whole import to that single scope. `replaceScopes`
   // names scopes whose empty history must also be cleared (full backups).
   // Normalize the legacy 'root' sentinel and reject role nodes so an import
-  // cannot recreate stranded 'root' rows after the admin migration.
+  // cannot recreate stranded 'root' rows.
   const resolvedSnapshotScopes = snapshots.map((snapshot) =>
     resolveWritableScope(
       access,
@@ -5323,31 +5388,6 @@ app.delete('/api/circles/:id', async (req: Request, res: Response) => {
     console.error('Error deleting circle:', error);
     const message = error instanceof Error ? error.message : String(error);
     res.status(500).json({ error: 'Failed to delete circle', details: message });
-  }
-});
-
-app.post('/api/migrate-legacy-scopes', async (req: Request, res: Response) => {
-  try {
-    // Heavyweight data migration: require a workspace-level manage permission.
-    // The server does NOT run this at boot, so this endpoint is the only way to
-    // rewrite pre-upgrade `'root'` rows and must be triggered explicitly.
-    const access = await requireAccess(req, res, 'access', 'manage');
-    if (!access) return;
-    await db.migrateLegacyScopes(access.rootScopeId);
-    const stranded = await db.findStrandedLegacyScopes(access.rootScopeId);
-    if (stranded.length > 0) {
-      // A scoped board/sprint write happened before the migration, so the
-      // legacy 'root' row can no longer be renamed without discarding data. Do
-      // not report a clean success: tell the operator exactly what to reconcile.
-      return res.status(409).json({
-        error: 'Legacy "root" rows are shadowed by a real-root row and need manual reconciliation',
-        conflicts: stranded,
-      });
-    }
-    res.status(204).end();
-  } catch (error) {
-    console.error('Error migrating legacy scopes:', error);
-    res.status(500).json({ error: 'Failed to migrate legacy scopes' });
   }
 });
 
@@ -9443,7 +9483,7 @@ async function startServer() {
     assertAuthConfiguration();
     if (demoOpenOwner()) {
       console.warn(
-        '[access] P3FO_DEMO_OPEN_OWNER=true: every trusted identity is granted Owner. ' +
+        '[access] P3FO_DEMO_OPEN_OWNER=true: every trusted identity is treated as Owner. ' +
           'This is a demo/kiosk switch and must never be enabled on a public workspace.',
       );
     }
@@ -9455,14 +9495,6 @@ async function startServer() {
     // bootstrap critical section single-writer across replicas.
     const root = await ensureWorkspaceRoot(db);
     const rootScopeId = root.id;
-    // The legacy-scope backfill is intentionally NOT run at startup: it rewrote
-    // legacy rows across ten tables in one transaction and blocked server
-    // readiness on large or locked tables. Operators can still trigger it on
-    // demand through the manager-only POST /api/migrate-legacy-scopes endpoint.
-    // We deliberately do not migrate at boot, but serving an upgraded workspace
-    // with un-migrated rows silently hides root-scoped boards/sprint state, so
-    // the pending/stranded checks run after `listen` (below) and make the
-    // migration loud without gating readiness on a full scan of large tables.
     // A poker reveal deadline persists on the vote, but its timer and readiness
     // set do not, so re-arm any armed round before serving traffic.
     await recoverPokerReveals();
@@ -9525,11 +9557,6 @@ async function startServer() {
     // orchestrator's startup grace; running it in the background keeps readiness
     // independent of the index build. Unique board indexes (needed by ON CONFLICT)
     // are already built in initialize().
-    //
-    // The legacy-scope probe is chained after the index build: on an upgraded
-    // database it scans the same large tables, and running it before `listen`
-    // (or before the indexes exist) blocked readiness on a full scan. It is
-    // diagnostic only, so it must never fail startup.
     void (async () => {
       let scopeIndexesReady = false;
       try {
@@ -9555,37 +9582,6 @@ async function startServer() {
         setInterval(() => {
           void reconcileDoneRecurrenceSplits(rootScopeId);
         }, DONE_RECURRENCE_RECONCILE_INTERVAL_MS);
-      }
-      try {
-        if (await db.hasPendingLegacyScopes(rootScopeId)) {
-          console.warn(
-            '[migration] Legacy "root"-scoped rows are still present. Run POST /api/migrate-legacy-scopes before using scoped boards/sprints; a write before migration can leave historical rows stranded under the legacy scope.',
-          );
-        }
-        const stranded = await db.findStrandedLegacyScopes(rootScopeId);
-        if (stranded.length > 0) {
-          console.warn(
-            `[migration] Legacy "root" rows for ${stranded.join(', ')} are shadowed by a real-root row and were preserved for rollback. Reconcile them manually; they are not served to clients.`,
-          );
-        }
-        // A pre-RBAC workspace could have several top-level circles (rendered
-        // under a virtual root). Bootstrap picks/creates one organization root
-        // and the default root grant covers only its subtree, so any other
-        // parentless circle and its data fall outside every root grant. Make
-        // that loud instead of silently hiding the data.
-        const allCircles = await db.getCircles();
-        const siblingRoots = allCircles.filter(
-          (circle) => !circle.parentId && circle.id !== rootScopeId && circle.nodeType !== 'role',
-        );
-        if (siblingRoots.length > 0) {
-          console.warn(
-            `[migration] ${siblingRoots.length} top-level circle(s) sit outside the workspace root (${siblingRoots
-              .map((circle) => circle.id)
-              .join(', ')}). Root grants do not cover them; reparent them under ${rootScopeId} or seed explicit grants before relying on scoped access.`,
-          );
-        }
-      } catch (error) {
-        console.error('Failed to check for pending legacy scopes:', error);
       }
       try {
         await auditAutoProvisionedRootMemberGrants(rootScopeId);

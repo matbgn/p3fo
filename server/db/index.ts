@@ -316,6 +316,8 @@ export interface DbClient {
 
   // User settings
   getUserSettings(userId: string): Promise<UserSettingsEntity | null>;
+  /** Resolve a P3FO user id from the OIDC issuer+subject linked at first login. */
+  getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null>;
   updateUserSettings(userId: string, data: Partial<UserSettingsEntity>): Promise<UserSettingsEntity>;
   listUsers(): Promise<UserSettingsEntity[]>;
   /**
@@ -482,16 +484,6 @@ export interface DbClient {
   importReminders(reminders: ReminderEntity[]): Promise<{ droppedReminderTaskLinks: number }>;
 
   // Auth sessions
-  migrateLegacyScopes(rootScopeId: string): Promise<void>;
-  /** True when pre-upgrade `'root'` rows still need POST /api/migrate-legacy-scopes. */
-  hasPendingLegacyScopes(rootScopeId: string): Promise<boolean>;
-  /**
-   * One-row-per-scope tables where a legacy `'root'` row is shadowed by a
-   * real-root row. The migration preserves the legacy row for rollback safety,
-   * so it must be reconciled manually rather than being served.
-   */
-  findStrandedLegacyScopes(rootScopeId: string): Promise<string[]>;
-
   createSession(session: SessionRecord): Promise<void>;
   getSession(idHash: string): Promise<SessionRecord | null>;
   touchSession(idHash: string, lastSeenAt: string): Promise<void>;

@@ -2,12 +2,11 @@ import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isPostgresForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
-import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { BOARD_SCOPE_TABLES, DEFAULTED_SCOPE_TABLES, SCOPE_COLUMN_ONLY_TABLES, SCOPED_TABLES } from './scope-tables.js';
 import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
@@ -286,15 +285,6 @@ export async function createPostgresClient(connectionString?: string): Promise<D
 }
 
 /**
- * Rows still carrying the legacy `'root'` sentinel (or NULL for tasks). The
- * sprintState branch only counts as pending when neither a legacy `'root'` nor
- * a real-root scoped row exists yet; gating it on the whole table let any
- * single circle's sprint write suppress the historical root sprint forever.
- * The statement text is shared with the SQLite client (see legacy-scopes.ts).
- */
-const LEGACY_SCOPES_PENDING_SQL = buildLegacyScopesPendingSql((index) => `$${index}`);
-
-/**
  * Fixed advisory-lock key that serializes the concurrent board-unique-index build
  * across replicas. Chosen once and never changed so all pods compete for it.
  */
@@ -310,9 +300,7 @@ const SCOPE_INDEX_ADVISORY_LOCK = 0x7033666f; // "p3fo"
 const LARGE_TABLE_INDEX_ADVISORY_LOCK = 0x70336671; // "p3fq"
 
 /** Large scope-filtered tables whose scope indexes are built after `listen`. */
-const SCOPE_INDEXED_TABLES = LEGACY_SCOPED_TABLES;
-/** One-row-per-scope board tables whose unique scope index is needed by ON CONFLICT. */
-const BOARD_SCOPE_TABLES = LEGACY_BOARD_TABLES;
+const SCOPE_INDEXED_TABLES = SCOPED_TABLES;
 
 interface ConcurrentIndexDefinition {
   name: string;
@@ -681,14 +669,13 @@ class PostgresClient implements DbClient {
       )
     `);
 
-    // Sprint ceremony state
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS "sprintState" (
-        "id" INTEGER PRIMARY KEY DEFAULT 1,
-        "data" JSONB
-      )
-    `);
+    // Legacy pre-scope tables (`sprintState`, `legacyScopeMigrations`) are not
+    // created by fresh databases and are deliberately left untouched on
+    // existing ones instead of being dropped at boot: dropping them would
+    // destroy the only copy of historical sprint state and break rollback to a
+    // pre-upgrade replica.
 
+    // Sprint ceremony state (per scope)
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
         "scopeCircleId" TEXT PRIMARY KEY,
@@ -697,58 +684,10 @@ class PostgresClient implements DbClient {
       )
     `);
 
-    // Marker for one-off legacy-scope migrations whose source row is preserved
-    // for rollback. Keeping the legacy `sprintState` row lets a rolled-back
-    // pre-upgrade replica still read sprint ceremony state, while this marker
-    // distinguishes a completed copy from a skipped one in findStrandedLegacyScopes.
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS "legacyScopeMigrations" (
-        "name" TEXT PRIMARY KEY,
-        "completedAt" TEXT NOT NULL
-      )
-    `);
-
     // Anonymous WHO-5 responses: one row per user per sprint, editable until the
     // sprint closes and only ever returned to the contributing user. Sprint ids
-    // are only unique per scope, so `scopeCircleId` is part of the key.
-    //
-    // Older databases created the table keyed only by (sprintId, userId). Those
-    // responses shipped before scopes existed and belong to the legacy root
-    // scope. Boot performs only the additive, mixed-version-safe part of the
-    // upgrade: add `scopeCircleId` (existing rows and pre-upgrade-replica writes
-    // default to `'root'`) and a unique index on the scoped triple so upgraded
-    // replicas can upsert with ON CONFLICT ("scopeCircleId","sprintId","userId").
-    // The legacy (sprintId, userId) primary key is intentionally kept so a
-    // pre-upgrade replica's ON CONFLICT ("sprintId","userId") keeps working
-    // during a rolling deploy. The destructive key swap happens only in the
-    // operator-triggered migrateLegacyScopes() path, after every replica runs
-    // the new version.
-    const wellbeingColumns = await this.pool.query(
-      `SELECT "column_name" FROM "information_schema"."columns"
-       WHERE "table_schema" = current_schema() AND "table_name" = 'sprintWellbeing'`,
-    );
-    if (wellbeingColumns.rowCount > 0) {
-      const wellbeingPk = await this.pool.query(
-        `SELECT a."attname" AS "column" FROM pg_constraint con
-         JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
-         WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'`,
-      );
-      const hasScopedWellbeingPk = isScopedWellbeingKey(
-        wellbeingPk.rows.map((row) => row.column as string),
-      );
-      if (!hasScopedWellbeingPk) {
-        await this.pool.query(
-          `ALTER TABLE "sprintWellbeing" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
-        );
-        await this.pool.query(
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_sprintWellbeing_scoped_key"
-             ON "sprintWellbeing" ("scopeCircleId", "sprintId", "userId")`,
-        );
-        console.warn(
-          '[db] sprintWellbeing scoped key prepared; run POST /api/migrate-legacy-scopes after all replicas are upgraded to finalize the primary key.',
-        );
-      }
-    }
+    // are only unique per scope, so `scopeCircleId` is part of the key. Databases
+    // upgraded from pre-scope releases already finalized this key before this version.
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS "sprintWellbeing" (
         "scopeCircleId" TEXT NOT NULL,
@@ -1033,18 +972,20 @@ class PostgresClient implements DbClient {
     // previously ran right after `userSettings` and crashed a fresh database
     // ("relation does not exist") because votes/frameworks/boardSnapshots and
     // the board tables are created later in this method.
-    for (const table of ['tasks', 'votes', 'frameworks', 'boardSnapshots', 'reminders', 'pomodoroSessions', 'fertilizationBoard', 'dreamBoard', 'salaryBoard']) {
+    for (const table of DEFAULTED_SCOPE_TABLES) {
       // Default to the legacy 'root' scope so adding the column to an existing
       // table is metadata-only: Postgres fills existing rows with the default
       // instead of needing a full-table UPDATE on the first deploy.
       await this.pool.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT DEFAULT 'root'`);
     }
-    // Existing rows already received the legacy 'root' sentinel from
-    // `ADD COLUMN ... DEFAULT 'root'` above (metadata-only on Postgres), so no
-    // NULL normalization runs here. Re-running `UPDATE ... WHERE IS NULL` on
-    // every boot scanned each large table to rewrite nothing, and the goal is
-    // that legacy data is only normalized by POST /api/migrate-legacy-scopes.
-    // A straggling NULL (a pre-default write) is handled by that migration.
+    for (const table of SCOPE_COLUMN_ONLY_TABLES) {
+      // Per-user tables with no scope reader: no legacy default is needed,
+      // matching the SQLite schema.
+      await this.pool.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT`);
+    }
+    // Existing rows receive the default from `ADD COLUMN ... DEFAULT 'root'`
+    // above (metadata-only on Postgres), so no NULL-normalization scan runs on
+    // every boot.
     //
     // The one-row-per-scope boards use a surrogate primary key so several scopes
     // can coexist. Allocating it with MAX(id)+1 raced concurrent writers into a
@@ -1461,10 +1402,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.buildConcurrentIndexes(
       [
         ...LARGE_TABLE_SCOPE_INDEXES,
-        // The legacy-scope migration places role-linked tasks with an UPDATE
-        // filtered on `roleId`; without this index each role iteration is a
-        // full sequential scan of `tasks`.
-        { name: 'idx_tasks_roleId', definition: '"tasks"("roleId")' },
         // Occurrence lookups (import/backfill) filter tasks by `seriesId`.
         { name: 'idx_tasks_seriesId', definition: '"tasks"("seriesId")' },
         // Partial index matching the periodic legacy Done-recurrence probe.
@@ -2050,6 +1987,14 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     return updated;
   }
 
+  async getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null> {
+    const result = await this.pool.query(
+      'SELECT "userId" FROM "userSettings" WHERE "oidcIssuer" = $1 AND "oidcSub" = $2 LIMIT 1',
+      [issuer, subject],
+    );
+    return (result.rows[0]?.userId as string | undefined) ?? null;
+  }
+
   async listUsers(): Promise<UserSettingsEntity[]> {
     const result = await this.pool.query('SELECT * FROM "userSettings"');
     return result.rows.map(row => this.mapUserSettingsDbRowToEntity(row));
@@ -2276,247 +2221,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
 
   async clearFilters(): Promise<void> {
     await this.pool.query('DELETE FROM "filters" WHERE "id" = 1');
-  }
-
-  async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
-    if (rootScopeId === 'root') return false;
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
-    const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
-    return pending.rows.length > 0;
-  }
-
-  async findStrandedLegacyScopes(rootScopeId: string): Promise<string[]> {
-    if (rootScopeId === 'root') return [];
-    const stranded: string[] = [];
-    // One-row-per-scope tables: the admin migration preserves a legacy 'root'
-    // row when a real-root row already exists (rollback safety), so it can no
-    // longer be renamed and must be reconciled by hand.
-    for (const table of LEGACY_ONE_ROW_TABLES) {
-      const row = await this.pool.query(
-        `SELECT 1 FROM "${table}" WHERE "scopeCircleId" = 'root' AND EXISTS (SELECT 1 FROM "${table}" WHERE "scopeCircleId" = $1)`,
-        [rootScopeId],
-      );
-      if (row.rows.length > 0) stranded.push(table);
-    }
-    // The legacy single-row `sprintState` is preserved after a successful copy
-    // so a rolled-back pre-upgrade replica still reads sprint ceremony state.
-    // The `legacyScopeMigrations` marker distinguishes that completed copy from a
-    // skipped one (a scoped sprint write created a real-root row first, so the
-    // historical state was shadowed and must be reconciled by hand).
-    const legacySprint = await this.pool.query(
-      `SELECT 1 FROM "sprintState"
-         WHERE "id" = 1 AND "data" IS NOT NULL
-           AND EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = $1)
-           AND NOT EXISTS (SELECT 1 FROM "legacyScopeMigrations" WHERE "name" = 'sprintState')`,
-      [rootScopeId],
-    );
-    if (legacySprint.rows.length > 0) stranded.push('sprintState');
-    // Pre-scope well-being rows keyed by (sprintId, userId) cannot move under a
-    // real-root row for the same sprint and user without violating the key, so
-    // those conflicts are preserved for manual reconciliation.
-    const shadowedWellbeing = await this.pool.query(
-      buildWellbeingStrandedSql((index) => `$${index}`),
-      [rootScopeId],
-    );
-    if (shadowedWellbeing.rows.length > 0) stranded.push('sprintWellbeing');
-    return stranded;
-  }
-
-  /**
-   * Finalize the scoped `sprintWellbeing` primary key. Boot only adds the scope
-   * column and the scoped unique index so a rolling deploy keeps pre-upgrade
-   * replicas working; this operator-triggered step drops the legacy
-   * (sprintId, userId) key and installs the scoped primary key once every
-   * replica runs the new version.
-   */
-  private async finalizeSprintWellbeingKey(): Promise<void> {
-    const columns = await this.pool.query(
-      `SELECT "column_name" FROM "information_schema"."columns"
-       WHERE "table_schema" = current_schema() AND "table_name" = 'sprintWellbeing'`,
-    );
-    if (columns.rowCount === 0) return;
-    const pk = await this.pool.query(
-      `SELECT a."attname" AS "column" FROM pg_constraint con
-       JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
-       WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'`,
-    );
-    if (isScopedWellbeingKey(pk.rows.map((row) => row.column as string))) return;
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        `ALTER TABLE "sprintWellbeing" ADD COLUMN IF NOT EXISTS "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
-      );
-      // Existing legacy rows keep the backfilled 'root' value, but new rows
-      // must supply the scope explicitly: fresh databases and SQLite define the
-      // column without a default, so drop it to keep migrated schemas aligned.
-      await client.query(
-        `ALTER TABLE "sprintWellbeing" ALTER COLUMN "scopeCircleId" DROP DEFAULT`,
-      );
-      const currentPkResult = await client.query(
-        `SELECT quote_ident(con."conname") AS "quoted_name",
-                array_agg(a."attname" ORDER BY a."attnum") AS "columns"
-         FROM pg_constraint con
-         JOIN pg_attribute a ON a."attrelid" = con."conrelid" AND a."attnum" = ANY(con."conkey")
-         WHERE con."conrelid" = '"sprintWellbeing"'::regclass AND con."contype" = 'p'
-         GROUP BY con."conname"
-         LIMIT 1`,
-      );
-      const currentPk = currentPkResult.rows[0] as
-        | { quoted_name: string; columns: string[] }
-        | undefined;
-      if (!currentPk || !isScopedWellbeingKey(currentPk.columns)) {
-        if (currentPk) {
-          await client.query(
-            `ALTER TABLE "sprintWellbeing" DROP CONSTRAINT ${currentPk.quoted_name}`,
-          );
-        }
-        await client.query(
-          `ALTER TABLE "sprintWellbeing" ADD PRIMARY KEY ("scopeCircleId", "sprintId", "userId")`,
-        );
-      }
-      // The scoped primary key's index now covers the same columns as the
-      // temporary unique index created at boot; drop the duplicate.
-      await client.query(`DROP INDEX IF EXISTS "idx_sprintWellbeing_scoped_key"`);
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  async migrateLegacyScopes(rootScopeId: string): Promise<void> {
-    // Finalize the scoped key before any early return: the additive boot
-    // migration defers this destructive swap until the operator runs it.
-    await this.finalizeSprintWellbeingKey();
-    if (rootScopeId === 'root') return;
-    // Cheap idempotency guard: after the first successful migration there is
-    // nothing left under 'root' (or NULL for tasks), so skip the full-table
-    // UPDATEs and the per-role placement on every subsequent boot.
-    const pendingParams = [rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId];
-    const pending = await this.pool.query(LEGACY_SCOPES_PENDING_SQL, pendingParams);
-    if (pending.rows.length === 0) return;
-    // Do NOT wrap the whole rewrite in one BEGIN/COMMIT: after the DEFAULT
-    // 'root' backfill every pre-upgrade row matches, so these UPDATEs rewrite
-    // the entire tasks/votes/frameworks/boardSnapshots tables. One transaction
-    // held every touched row lock until commit and rolled the whole migration
-    // back on any failure. Each phase is idempotent, so split it into short
-    // per-phase transactions (mirroring the chunked SQLite migration); an
-    // interrupted run safely resumes on the next call.
-    const runInTransaction = async <T>(
-      fn: (client: PoolClient) => Promise<T>,
-    ): Promise<T> => {
-      const client = await this.pool.connect();
-      try {
-        await client.query('BEGIN');
-        const result = await fn(client);
-        await client.query('COMMIT');
-        return result;
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
-    };
-
-    // Phase 1: copy the legacy single-row sprint state into the scoped table.
-    // Only when no root-scoped destination row already exists. Preserve the
-    // legacy source row so a rolled-back pre-upgrade replica still reads sprint
-    // ceremony state; record completion in `legacyScopeMigrations` so a skipped
-    // copy (destination pre-existed) is still distinguishable from a successful
-    // one in findStrandedLegacyScopes.
-    await runInTransaction(async (client) => {
-      const copied = await client.query(
-        `INSERT INTO "sprintStateScoped"("scopeCircleId", "data")
-         SELECT 'root', "data" FROM "sprintState"
-         WHERE "id" = 1 AND "data" IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" IN ('root', $1))
-         ON CONFLICT ("scopeCircleId") DO NOTHING`,
-        [rootScopeId],
-      );
-      if ((copied.rowCount ?? 0) > 0) {
-        await client.query(
-          `INSERT INTO "legacyScopeMigrations"("name", "completedAt")
-           VALUES ('sprintState', $1)
-           ON CONFLICT ("name") DO UPDATE SET "completedAt" = EXCLUDED."completedAt"`,
-          [new Date().toISOString()],
-        );
-      }
-    });
-
-    // Phase 2: place legacy role-linked tasks in the role's enclosing circle.
-    // Commit per role so a workspace with many role-linked tasks does not hold
-    // every touched row lock until the whole loop finishes; each UPDATE is
-    // idempotent and the phase resumes safely after an interruption.
-    const circles = (await this.pool.query('SELECT "id", "parentId", "nodeType" FROM "circles"')).rows as Array<{ id: string; parentId: string | null; nodeType: string }>;
-    const roleRows = (await this.pool.query('SELECT DISTINCT "roleId" FROM "tasks" WHERE "roleId" IS NOT NULL')).rows as Array<{ roleId: string }>;
-    for (const { roleId } of roleRows) {
-      const scopeId = nearestScopeId(circles, roleId);
-      if (!scopeId) continue;
-      await runInTransaction(async (client) => {
-        // Only the legacy sentinel/NULL is unmigrated. Including the real
-        // root scope id here would re-run the placement on every startup and
-        // silently pull a deliberately root-scoped role task into the role's
-        // circle each boot.
-        await client.query('UPDATE "tasks" SET "scopeCircleId" = $1 WHERE "roleId" = $2 AND ("scopeCircleId" IS NULL OR "scopeCircleId" = \'root\')', [scopeId, roleId]);
-      });
-    }
-
-    // Phase 3: rewrite each legacy-scoped table in bounded batches. Each batch
-    // commits separately so a large table does not hold every row lock until
-    // the whole table is rewritten; the phase is idempotent and resumes safely.
-    for (const table of LEGACY_SCOPED_TABLES) {
-      for (;;) {
-        const updated = await runInTransaction(async (client) => {
-          const result = await client.query(
-            `UPDATE "${table}" SET "scopeCircleId" = $1
-             WHERE "id" IN (SELECT "id" FROM "${table}" WHERE "scopeCircleId" = 'root' OR "scopeCircleId" IS NULL LIMIT $2)`,
-            [rootScopeId, LEGACY_MIGRATION_BATCH_SIZE],
-          );
-          return result.rowCount ?? 0;
-        });
-        if (updated === 0) break;
-      }
-    }
-
-    // Phase 4: rename the one-row-per-scope tables when no destination exists.
-    await runInTransaction(async (client) => {
-      const sprintTarget = await client.query('SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = $1', [rootScopeId]);
-      // If a destination row already exists, keep the legacy 'root' row instead
-      // of deleting it. Deleting silently discarded state that a mixed-version
-      // rollout could still write under 'root', and made rollback unsafe.
-      if (sprintTarget.rows.length === 0) {
-        await client.query(`UPDATE "sprintStateScoped" SET "scopeCircleId" = $1 WHERE "scopeCircleId" = 'root'`, [rootScopeId]);
-      }
-      for (const table of LEGACY_BOARD_TABLES) {
-        const target = await client.query(`SELECT 1 FROM "${table}" WHERE "scopeCircleId" = $1`, [rootScopeId]);
-        // Preserve the legacy 'root' row when a destination row exists (see
-        // sprint state note above).
-        if (target.rows.length === 0) {
-          await client.query(`UPDATE "${table}" SET "scopeCircleId" = $1 WHERE "scopeCircleId" = 'root'`, [rootScopeId]);
-        }
-      }
-    });
-
-    // Phase 5: move pre-scope well-being rows to the real root scope in bounded
-    // batches, matching Phase 3 so a large table does not hold every row lock
-    // until the whole rewrite finishes. Skip a row that already has a real-root
-    // counterpart so the composite primary key is never violated and no response
-    // is discarded; findStrandedLegacyScopes reports those conflicts for manual
-    // reconciliation.
-    for (;;) {
-      const updated = await runInTransaction(async (client) => {
-        const result = await client.query(
-          buildWellbeingMoveSql((index) => `$${index}`),
-          [rootScopeId, rootScopeId, rootScopeId, LEGACY_MIGRATION_BATCH_SIZE],
-        );
-        return result.rowCount ?? 0;
-      });
-      if (updated === 0) break;
-    }
   }
 
   // Fertilization Board
@@ -5461,7 +5165,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       'salaryBoard',
       'boardSnapshots',
       'sprintStateScoped',
-      'sprintState',
       'votes',
       'voteResponses',
       'voteRankingSubmissions',
@@ -5492,8 +5195,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       await client.query('DROP TABLE IF EXISTS "boardSnapshots" CASCADE');
       await client.query('DROP TABLE IF EXISTS "salaryBoard" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintState" CASCADE');
-      await client.query('DROP TABLE IF EXISTS "sprintStateScoped" CASCADE');
       await client.query('DROP TABLE IF EXISTS "legacyScopeMigrations" CASCADE');
+      await client.query('DROP TABLE IF EXISTS "sprintStateScoped" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintWellbeing" CASCADE');
       await client.query('DROP TABLE IF EXISTS "sprintRetroContribution" CASCADE');
       await client.query('DROP TABLE IF EXISTS "circles" CASCADE');

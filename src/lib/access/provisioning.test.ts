@@ -1,15 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from './defaults';
 import { decideAccessProvisioning, type AccessProvisioningInput } from './provisioning';
 
 const base: AccessProvisioningInput = {
   authMode: 'oidc',
   hasOwner: true,
   allowFirstLoginOwner: false,
-  demoOpenOwner: false,
   strictProvisioning: true,
   hasAnyGrant: false,
-  rootGrantRoleId: null,
   newAccount: true,
 };
 
@@ -40,7 +37,7 @@ describe('decideAccessProvisioning', () => {
     ).toBe('none');
   });
 
-  it('never touches an identity that already has grants outside demo mode', () => {
+  it('never touches an identity that already has grants', () => {
     expect(
       decideAccessProvisioning({
         ...base,
@@ -49,57 +46,6 @@ describe('decideAccessProvisioning', () => {
         newAccount: false,
       }),
     ).toBe('none');
-  });
-
-  it('grants Owner to every identity in trusted-mode demo open-owner mode', () => {
-    expect(
-      decideAccessProvisioning({ ...base, authMode: 'none', demoOpenOwner: true }),
-    ).toBe('grant-owner');
-    expect(
-      decideAccessProvisioning({
-        ...base,
-        authMode: 'none',
-        hasOwner: false,
-        demoOpenOwner: true,
-      }),
-    ).toBe('grant-owner');
-    // Non-root scoped grants do not prevent the root Owner grant in demo mode.
-    expect(
-      decideAccessProvisioning({
-        ...base,
-        authMode: 'none',
-        demoOpenOwner: true,
-        hasAnyGrant: true,
-      }),
-    ).toBe('grant-owner');
-  });
-
-  it('upgrades an existing root Member grant in demo mode instead of stacking grants', () => {
-    expect(
-      decideAccessProvisioning({
-        ...base,
-        authMode: 'none',
-        demoOpenOwner: true,
-        hasAnyGrant: true,
-        rootGrantRoleId: MEMBER_ROLE_ID,
-      }),
-    ).toBe('upgrade-root-owner');
-    expect(
-      decideAccessProvisioning({
-        ...base,
-        authMode: 'none',
-        demoOpenOwner: true,
-        hasAnyGrant: true,
-        rootGrantRoleId: OWNER_ROLE_ID,
-      }),
-    ).toBe('none');
-  });
-
-  it('never honors demo open-owner mode in OIDC mode', () => {
-    expect(decideAccessProvisioning({ ...base, demoOpenOwner: true })).toBe('none');
-    expect(decideAccessProvisioning({ ...base, hasOwner: false, demoOpenOwner: true })).toBe(
-      'none-missing-owner',
-    );
   });
 
   it('bootstraps the first owner on an ownerless trusted-mode workspace', () => {

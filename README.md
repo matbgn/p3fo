@@ -223,7 +223,8 @@ frameworks, circles, users, settings and data administration.
 - Live participation data (draft progress, last-seen, editing state) requires a
   moderator token; public endpoints only expose submitted ballots.
 - The optional `P3FO_API_KEY` remains for local `/mcp` use. In OIDC mode `/mcp` requires
-  an OIDC client-credentials bearer token mapped to a service user.
+  an OIDC bearer token whose issuer/client id match `P3FO_OIDC_*` and whose subject is
+  linked to a P3FO user.
 
 For browser-only/static deployments, set `VITE_P3FO_AUTH_MODE=oidc-pkce` with the public
 client variables. PKCE identifies the user, but localStorage remains client-controlled:
@@ -249,22 +250,13 @@ rooms are read-only. The server prunes Yjs map entries whose `scopeCircleId` doe
 the room and drops sync updates from read-only connections. REST remains authoritative for
 persistence; Yjs is not a field-level authorization boundary for writable collaborators.
 
-#### Bootstrapping an owner on an upgraded OIDC workspace
+#### Clearing all data in OIDC mode
 
-Upgrading to RBAC starts with an empty `accessGrants` table. A first login is **not**
-auto-promoted to Owner (that would let whoever signs in first claim the workspace), so no
-account holds `access` or `data.clear` manage and the migration endpoint cannot be invoked
-until an owner exists. To break the deadlock without exposing the workspace:
-
-1. Set `P3FO_ALLOW_FIRST_LOGIN_OWNER=true` and restart the server. This is an explicit,
-   temporary escape hatch; the first account to log in is granted Owner at the root scope.
-2. Sign in as the intended administrator so the Owner grant is written.
-3. Run `POST /api/migrate-legacy-scopes` (now reachable; it needs workspace `access` manage).
-4. Unset `P3FO_ALLOW_FIRST_LOGIN_OWNER` and restart so later accounts cannot self-promote.
-
-`POST /api/admin/clear-all-data` is refused in OIDC mode unless that escape hatch is enabled,
-because it drops access grants, sessions and OIDC identity rows; without the escape hatch no
-account could reclaim Owner afterwards.
+`POST /api/admin/clear-all-data` is refused in OIDC mode unless the first-login escape hatch
+(`P3FO_ALLOW_FIRST_LOGIN_OWNER=true`) is enabled, because it drops access grants, sessions and
+OIDC identity rows; without the escape hatch no account could reclaim Owner afterwards. The
+escape hatch is temporary and explicit; unset it after the intended administrator has signed
+in.
 
 #### Demo installations without authentication
 
@@ -273,10 +265,10 @@ workspace has no owner grant. `P3FO_ALLOW_FIRST_LOGIN_OWNER` is OIDC-only and ha
 effect in this mode.
 
 For a demo/kiosk where every visitor must be able to manage the workspace, set
-`P3FO_DEMO_OPEN_OWNER=true` (only honored with `P3FO_AUTH_MODE=none`). It upgrades every
-identity to Owner at the root, so any visitor can manage the whole board, users and data.
-This deliberately breaks the single-owner invariant; never enable it on a public or
-production workspace.
+`P3FO_DEMO_OPEN_OWNER=true` (only honored with `P3FO_AUTH_MODE=none`). It treats every
+identity as Owner at the root virtually, without persisting a grant row per visitor, so
+any visitor can manage the whole board, users and data. This deliberately breaks the
+single-owner invariant; never enable it on a public or production workspace.
 
 #### Users provisoning to corresponding circle(s)
 
@@ -408,6 +400,12 @@ docker compose logs -f
 ```
 
 The Docker image uses a **multi-stage build** (Node 24-slim), runs as a non-root `appuser`, and persists SQLite data in a named volume (`p3fo_data`).
+
+### Upgrading an existing stack
+
+`docker restart` keeps the container's existing image. After updating `DOCKER_IMAGE` in
+`.env`, recreate the container with `docker compose up -d` (or the Ansible `restart` task)
+and confirm `GET /api/health` reports the expected `version` and `schemaVersion`.
 
 Override database and auth configuration via environment variables in `docker-compose.yml` or `.env`.
 

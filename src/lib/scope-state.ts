@@ -91,9 +91,8 @@ export const isScopeInActiveScope = (scopeId?: string | null): boolean => {
   const activeScope = normalizeActiveScopeId(getActiveScopeId());
   // Mirror the server's `COALESCE("scopeCircleId", 'root') = scopeId` filter
   // exactly: a null/legacy-'root' row belongs to the literal 'root' scope, not
-  // to the real root id the admin migration has not rewritten yet. Normalizing
-  // the row scope to the real root would make the client count legacy rows the
-  // server excludes.
+  // to the real root id. Normalizing the row scope to the real root would make
+  // the client count legacy rows the server excludes.
   const rowScope = scopeId && scopeId !== 'root' ? scopeId : 'root';
   return rowScope === activeScope;
 };

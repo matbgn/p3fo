@@ -93,9 +93,8 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // scope and the Yjs room namespace.
       const { rootScopeId: nextRootScopeId, scopeParents: nextScopeParents } =
         deriveScopeSnapshot(loadedCircles);
-      // The server no longer migrates legacy scopes at boot. The browser must not
-      // trigger it either: the endpoint requires workspace manage permission and
-      // a member reload should not run a heavyweight migration.
+      // Legacy scopes were migrated before this version; the browser has no
+      // migration step to run on reload.
 
       let nextMyGrants = await adapter.listAccessGrants(userId);
       // The server provisions new accounts at the OIDC callback and treats a
@@ -210,6 +209,17 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [evaluator, rootScopeId],
   );
 
+  // The caller's own grants may include a virtual (unpersisted) demo Owner
+  // grant that the management table does not contain. Count it in the
+  // last-owner guards so they match the server's demo-aware invariant.
+  const guardGrants = useMemo(() => {
+    const byId = new Map(grants.map((grant) => [grant.id, grant]));
+    for (const grant of myGrants) {
+      if (!byId.has(grant.id)) byId.set(grant.id, grant);
+    }
+    return [...byId.values()];
+  }, [grants, myGrants]);
+
   const saveRole = useCallback(async (role: AccessRoleEntity) => {
     if (role.system) {
       const existing = roles.find((entry) => entry.id === role.id);
@@ -223,13 +233,16 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // the owner it is granted to (a role that forbids `access` denies its
     // holders), so reject a change that would leave no effective owner.
     const prospective = roles.filter((entry) => entry.id !== role.id).concat(role);
-    if (hasEffectiveOwner(grants, rootScopeId, roles) && !hasEffectiveOwner(grants, rootScopeId, prospective)) {
+    if (
+      hasEffectiveOwner(guardGrants, rootScopeId, roles) &&
+      !hasEffectiveOwner(guardGrants, rootScopeId, prospective)
+    ) {
       throw new Error('At least one effective owner must remain');
     }
     const adapter = await getPersistenceAdapter();
     await adapter.upsertAccessRole(role);
     await load();
-  }, [grants, load, roles, rootScopeId]);
+  }, [guardGrants, load, roles, rootScopeId]);
 
   const deleteRole = useCallback(async (roleId: string) => {
     const role = roles.find((entry) => entry.id === roleId);
@@ -248,9 +261,9 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // its allow row still exists, so saving one for the sole owner would lock the
     // browser-only workspace out of access management. `saveRole` and the HTTP
     // grant routes enforce this; browser mode must not be the weaker path.
-    const prospective = grants.filter((entry) => entry.id !== grant.id).concat(grant);
+    const prospective = guardGrants.filter((entry) => entry.id !== grant.id).concat(grant);
     if (
-      hasEffectiveOwner(grants, rootScopeId, roles) &&
+      hasEffectiveOwner(guardGrants, rootScopeId, roles) &&
       !hasEffectiveOwner(prospective, rootScopeId, roles)
     ) {
       throw new Error('At least one owner grant must remain');
@@ -258,7 +271,7 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const adapter = await getPersistenceAdapter();
     await adapter.upsertAccessGrant(grant);
     await load();
-  }, [grants, load, roles, rootScopeId]);
+  }, [guardGrants, load, roles, rootScopeId]);
 
   const deleteGrant = useCallback(async (grantId: string) => {
     // Mirror the server's deny-aware last-owner guard exactly. The server blocks
@@ -266,14 +279,14 @@ export const AccessProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // can be neutralized by a same-scope deny). Checking only for a remaining
     // allow row here would let browser mode delete the last effective owner that
     // the HTTP path rejects.
-    const remaining = grants.filter((entry) => entry.id !== grantId);
+    const remaining = guardGrants.filter((entry) => entry.id !== grantId);
     if (!hasEffectiveOwner(remaining, rootScopeId, roles)) {
       throw new Error('At least one owner grant must remain');
     }
     const adapter = await getPersistenceAdapter();
     await adapter.deleteAccessGrant(grantId);
     await load();
-  }, [grants, load, roles, rootScopeId]);
+  }, [guardGrants, load, roles, rootScopeId]);
 
   const value = useMemo<AccessContextValue>(() => ({
     loading,

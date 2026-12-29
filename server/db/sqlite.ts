@@ -1,12 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
-import { LEGACY_BOARD_TABLES, LEGACY_MIGRATION_BATCH_SIZE, LEGACY_ONE_ROW_TABLES, LEGACY_SCOPED_TABLES, buildLegacyScopesPendingSql, buildWellbeingMoveSql, buildWellbeingStrandedSql, isScopedWellbeingKey } from './legacy-scopes.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
 import { restoreVoteResponseTokens } from '../../src/lib/vote-response-restore.js';
-import { nearestScopeId } from '../../src/lib/scope-tree.js';
+import { BOARD_SCOPE_TABLES, DEFAULTED_SCOPE_TABLES, SCOPE_COLUMN_ONLY_TABLES, SCOPED_TABLES } from './scope-tables.js';
 import { MEMBER_ROLE_ID, OWNER_ROLE_ID } from '../../src/lib/access/defaults.js';
 import type {
   TaskEntity,
@@ -59,13 +58,9 @@ import type { BallotParticipationStat } from '../../src/lib/vote-ranking.js';
 import { mergeAttendeeDisplayName } from '../../src/lib/attendance.js';
 import { DEFAULT_CATEGORIES, sanitizeAppSettingsTaxonomy, sanitizeCategories, sanitizeColorLabels } from '../../src/lib/workspace-taxonomy.js';
 
-/**
- * SQLite `sprintWellbeing` table definition shared by the fresh-install create
- * and the migration rebuild (`_new` then rename), so a column change applied to
- * only one path cannot make migrated and new databases diverge.
- */
-function sprintWellbeingTableSql(tableName: string, ifNotExists = false): string {
-  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}"${tableName}" (
+/** SQLite `sprintWellbeing` table definition (scoped composite key). */
+function sprintWellbeingTableSql(tableName: string): string {
+  return `CREATE TABLE IF NOT EXISTS "${tableName}" (
       "scopeCircleId" TEXT NOT NULL,
       "sprintId" TEXT NOT NULL,
       "userId" TEXT NOT NULL,
@@ -411,15 +406,6 @@ export async function createSqliteClient(dbFile: string = './p3fo.db'): Promise<
   return new SqliteClient(db);
 }
 
-/**
- * Rows still carrying the legacy `'root'` sentinel (or NULL for tasks). The
- * sprintState branch only counts as pending when neither a legacy `'root'` nor
- * a real-root scoped row exists yet; gating it on the whole table let any
- * single circle's sprint write suppress the historical root sprint forever.
- * The statement text is shared with the Postgres client (see legacy-scopes.ts).
- */
-const LEGACY_SCOPES_PENDING_SQL = buildLegacyScopesPendingSql(() => '?');
-
 class SqliteClient implements DbClient {
   /**
    * Serializes access-grant mutations. `node:sqlite` is synchronous, but the
@@ -707,14 +693,13 @@ class SqliteClient implements DbClient {
         )
         `);
 
-    // Sprint ceremony state
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "sprintState" (
-          "id" INTEGER PRIMARY KEY,
-          "data" TEXT NOT NULL -- JSON string
-        )
-        `);
+    // Legacy pre-scope tables (`sprintState`, `legacyScopeMigrations`) are not
+    // created by fresh databases and are deliberately left untouched on
+    // existing ones instead of being dropped at boot: dropping them would
+    // destroy the only copy of historical sprint state and break rollback to a
+    // pre-upgrade replica.
 
+    // Sprint ceremony state (per scope)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS "sprintStateScoped" (
           "scopeCircleId" TEXT PRIMARY KEY,
@@ -723,49 +708,10 @@ class SqliteClient implements DbClient {
         )
         `);
 
-    // Marker for one-off legacy-scope migrations whose source row is preserved
-    // for rollback (mirrors the Postgres table).
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS "legacyScopeMigrations" (
-          "name" TEXT PRIMARY KEY,
-          "completedAt" TEXT NOT NULL
-        )
-        `);
-
     // Anonymous WHO-5 responses: one row per user per sprint, editable until the
     // sprint closes and only ever returned to the contributing user. Sprint ids
     // are only unique per scope, so `scopeCircleId` is part of the key.
-    //
-    // Older databases keyed this table only by (sprintId, userId). Those
-    // responses shipped before scopes existed and belong to the legacy root
-    // scope. Boot performs only the additive, mixed-version-safe part of the
-    // upgrade: add `scopeCircleId` (existing rows and pre-upgrade-replica writes
-    // default to `'root'`) and a unique index on the scoped triple so upgraded
-    // replicas can upsert with ON CONFLICT ("scopeCircleId","sprintId","userId").
-    // The legacy primary key is intentionally kept so a pre-upgrade replica
-    // keeps working; the destructive rebuild into the scoped primary key
-    // happens only in the operator-triggered migrateLegacyScopes() path.
-    const wellbeingColumns = this.db
-      .prepare('PRAGMA table_info("sprintWellbeing")')
-      .all() as { name: string; pk: number }[];
-    const wellbeingPkColumns = wellbeingColumns.filter((column) => column.pk > 0);
-    const hasScopedWellbeingPk = isScopedWellbeingKey(
-      wellbeingPkColumns.map((column) => column.name),
-    );
-    if (wellbeingColumns.length > 0 && !hasScopedWellbeingPk) {
-      if (!wellbeingColumns.some((column) => column.name === 'scopeCircleId')) {
-        this.db.exec(
-          `ALTER TABLE "sprintWellbeing" ADD COLUMN "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
-        );
-      }
-      this.db.exec(
-        `CREATE UNIQUE INDEX IF NOT EXISTS "idx_sprintWellbeing_scoped_key" ON "sprintWellbeing" ("scopeCircleId", "sprintId", "userId")`,
-      );
-      console.warn(
-        '[db] sprintWellbeing scoped key prepared; run POST /api/migrate-legacy-scopes after all replicas are upgraded to finalize the primary key.',
-      );
-    }
-    this.db.exec(sprintWellbeingTableSql('sprintWellbeing', true));
+    this.db.exec(sprintWellbeingTableSql('sprintWellbeing'));
 
     // Attributed retrospective contributions: one row per user per sprint,
     // revealed in the closing report only once the sprint is closed. Sprint ids
@@ -1158,32 +1104,25 @@ class SqliteClient implements DbClient {
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_userSettings_oidc" ON "userSettings"("oidcIssuer", "oidcSub") WHERE "oidcSub" IS NOT NULL`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_userSettings_email" ON "userSettings"("email")`);
 
-    addColumn('tasks', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('votes', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('frameworks', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('boardSnapshots', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('reminders', 'scopeCircleId', 'TEXT');
-    addColumn('pomodoroSessions', 'scopeCircleId', 'TEXT');
-    addColumn('fertilizationBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('dreamBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
-    addColumn('salaryBoard', 'scopeCircleId', "TEXT DEFAULT 'root'");
+    for (const table of DEFAULTED_SCOPE_TABLES) {
+      addColumn(table, 'scopeCircleId', "TEXT DEFAULT 'root'");
+    }
+    for (const table of SCOPE_COLUMN_ONLY_TABLES) {
+      addColumn(table, 'scopeCircleId', 'TEXT');
+    }
     // Only the tables that are actually scope-filtered keep a scope index.
     // Reminders and pomodoro sessions are per-user private data with no scope
-    // reader: leaving them out keeps them from re-flagging the legacy pending
-    // migration each time a new row is written. Existing rows already received
-    // the legacy 'root' sentinel from ADD COLUMN ... DEFAULT, so no NULL
-    // normalization runs at startup; POST /api/migrate-legacy-scopes owns any
-    // legacy rewrite (including a straggling NULL).
-    for (const table of LEGACY_SCOPED_TABLES) {
+    // reader.
+    for (const table of SCOPED_TABLES) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
     }
     // Scope filters use COALESCE("scopeCircleId", 'root'), which a plain column
     // index cannot satisfy. Add matching expression indexes so those filters
     // stay index-backed instead of falling back to a scan.
-    for (const table of LEGACY_SCOPED_TABLES) {
+    for (const table of SCOPED_TABLES) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_${table}_scope_coalesce" ON "${table}"(COALESCE("scopeCircleId", 'root'))`);
     }
-    for (const table of LEGACY_BOARD_TABLES) {
+    for (const table of BOARD_SCOPE_TABLES) {
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_${table}_scope" ON "${table}"("scopeCircleId")`);
     }
 
@@ -1214,13 +1153,6 @@ class SqliteClient implements DbClient {
 
     // Tasks organizational role link
     addColumn('tasks', 'roleId', 'TEXT');
-    // The legacy-scope migration places role-linked tasks with an UPDATE
-    // filtered on `roleId`. Build the index here, after the column is guaranteed
-    // to exist, so every SQLite database gets it. The priority table rebuild
-    // below recreates it for databases that take that branch; Postgres builds the
-    // equivalent index in `ensureScopeIndexes`, so this keeps the backends aligned.
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
-
     // Tasks linkedVoteIds column
     addColumn('tasks', 'linkedVoteIds', 'TEXT');
 
@@ -1426,9 +1358,6 @@ class SqliteClient implements DbClient {
           this.db.exec(`ALTER TABLE "tasks_new" RENAME TO "tasks";`);
           // Recreate indexes dropped with the table.
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_priority" ON "tasks"("priority")`);
-    // The legacy-scope migration places role-linked tasks with an UPDATE
-    // filtered on `roleId`; without this each role iteration scans the table.
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_roleId" ON "tasks"("roleId")`);
     // The rebuild dropped the scope indexes created earlier in migrateSchema.
     // Recreate them on the rebuilt table, otherwise scoped task filters fall back
     // to a full scan (and the `scopeCircleId` column must survive the copy).
@@ -2092,6 +2021,15 @@ class SqliteClient implements DbClient {
     return updated;
   }
 
+  async getUserIdByOidcSubject(issuer: string, subject: string): Promise<string | null> {
+    const row = this.db
+      .prepare(
+        'SELECT "userId" FROM "userSettings" WHERE "oidcIssuer" = ? AND "oidcSub" = ? LIMIT 1',
+      )
+      .get(issuer, subject) as { userId?: string } | undefined;
+    return row?.userId ?? null;
+  }
+
   async listUsers(): Promise<UserSettingsEntity[]> {
     const rows = this.db.prepare('SELECT * FROM "userSettings"').all() as unknown as UserSettingsDbRow[];
     return rows.map(row => ({
@@ -2353,197 +2291,6 @@ class SqliteClient implements DbClient {
 
   async clearFilters(): Promise<void> {
     this.db.prepare('DELETE FROM "filters" WHERE "id" = 1').run();
-  }
-
-  async hasPendingLegacyScopes(rootScopeId: string): Promise<boolean> {
-    if (rootScopeId === 'root') return false;
-    return Boolean(
-      this.db
-        .prepare(LEGACY_SCOPES_PENDING_SQL)
-        .get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId),
-    );
-  }
-
-  async findStrandedLegacyScopes(rootScopeId: string): Promise<string[]> {
-    if (rootScopeId === 'root') return [];
-    const stranded: string[] = [];
-    // One-row-per-scope tables: the admin migration preserves a legacy 'root'
-    // row when a real-root row already exists (rollback safety), so it can no
-    // longer be renamed and must be reconciled by hand.
-    for (const table of LEGACY_ONE_ROW_TABLES) {
-      const row = this.db
-        .prepare(
-          `SELECT 1 FROM "${table}" WHERE "scopeCircleId" = 'root' AND EXISTS (SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?)`,
-        )
-        .get(rootScopeId);
-      if (row) stranded.push(table);
-    }
-    // The legacy single-row `sprintState` is preserved after a successful copy
-    // so a rolled-back pre-upgrade replica still reads sprint ceremony state.
-    // The `legacyScopeMigrations` marker distinguishes that completed copy from a
-    // skipped one (a scoped sprint write created a real-root row first).
-    const legacySprint = this.db
-      .prepare(
-        `SELECT 1 FROM "sprintState"
-           WHERE "id" = 1 AND "data" IS NOT NULL
-             AND EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?)
-             AND NOT EXISTS (SELECT 1 FROM "legacyScopeMigrations" WHERE "name" = 'sprintState')`,
-      )
-      .get(rootScopeId);
-    if (legacySprint) stranded.push('sprintState');
-    // Pre-scope well-being rows keyed by (sprintId, userId) cannot move under a
-    // real-root row for the same sprint and user without violating the key, so
-    // those conflicts are preserved for manual reconciliation.
-    const shadowedWellbeing = this.db
-      .prepare(buildWellbeingStrandedSql(() => '?'))
-      .get(rootScopeId);
-    if (shadowedWellbeing) stranded.push('sprintWellbeing');
-    return stranded;
-  }
-
-  /**
-   * Finalize the scoped `sprintWellbeing` primary key. Boot only adds the scope
-   * column and the scoped unique index so a mixed-version deploy keeps
-   * pre-upgrade replicas working; this operator-triggered step rebuilds the
-   * table with the scoped primary key once every replica runs the new version.
-   */
-  private finalizeSprintWellbeingKey(): void {
-    const columns = this.db
-      .prepare('PRAGMA table_info("sprintWellbeing")')
-      .all() as { name: string; pk: number }[];
-    if (columns.length === 0) return;
-    const pkColumns = columns.filter((column) => column.pk > 0);
-    if (isScopedWellbeingKey(pkColumns.map((column) => column.name))) return;
-    // SQLite DDL is transactional, so wrapping the rebuild (and dropping any
-    // stale temp table from an interrupted attempt) keeps a crash from losing
-    // shipped responses or blocking the next run on CREATE TABLE.
-    this.db.exec('BEGIN');
-    try {
-      if (!columns.some((column) => column.name === 'scopeCircleId')) {
-        this.db.exec(
-          `ALTER TABLE "sprintWellbeing" ADD COLUMN "scopeCircleId" TEXT NOT NULL DEFAULT 'root'`,
-        );
-      }
-      this.db.exec(`
-        DROP TABLE IF EXISTS "sprintWellbeing_new";
-        ${sprintWellbeingTableSql('sprintWellbeing_new')};
-        INSERT INTO "sprintWellbeing_new"("scopeCircleId", "sprintId", "userId", "answers", "submittedAt")
-          SELECT "scopeCircleId", "sprintId", "userId", "answers", "submittedAt" FROM "sprintWellbeing";
-        DROP TABLE "sprintWellbeing";
-        ALTER TABLE "sprintWellbeing_new" RENAME TO "sprintWellbeing";
-        `);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already be closed; the original error is what matters.
-      }
-      throw error;
-    }
-  }
-
-  async migrateLegacyScopes(rootScopeId: string): Promise<void> {
-    // Finalize the scoped key before any early return: the additive boot
-    // migration defers this destructive rebuild until the operator runs it.
-    this.finalizeSprintWellbeingKey();
-    if (rootScopeId === 'root') return;
-    // Cheap idempotency guard: skip the full-table rewrite once nothing is left
-    // under the legacy 'root' sentinel (or NULL for tasks).
-    if (!this.db.prepare(LEGACY_SCOPES_PENDING_SQL).get(rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId, rootScopeId)) return;
-    // `node:sqlite` is synchronous, so a single full-table transaction blocks the
-    // event loop (and every other request) for the whole rewrite. Split it into
-    // short per-phase transactions and yield between them; every phase is
-    // idempotent, so an interrupted run safely resumes on the next call.
-    const runInTransaction = <T>(fn: () => T): T => {
-      this.db.exec('BEGIN');
-      try {
-        const result = fn();
-        this.db.exec('COMMIT');
-        return result;
-      } catch (error) {
-        this.db.exec('ROLLBACK');
-        throw error;
-      }
-    };
-    const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-    // Phase 1: copy the legacy single-row sprint state into the scoped table.
-    // Only when no root-scoped destination row already exists. Preserve the
-    // legacy source row so a rolled-back pre-upgrade replica still reads sprint
-    // ceremony state; record completion in `legacyScopeMigrations` so a skipped
-    // copy is still distinguishable from a successful one in findStrandedLegacyScopes.
-    runInTransaction(() => {
-      const result = this.db.prepare(`INSERT OR IGNORE INTO "sprintStateScoped"("scopeCircleId", "data") SELECT 'root', "data" FROM "sprintState" WHERE "id" = 1 AND "data" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" IN ('root', ?))`).run(rootScopeId);
-      if (Number(result.changes) > 0) {
-        this.db.prepare(`INSERT OR REPLACE INTO "legacyScopeMigrations"("name", "completedAt") VALUES ('sprintState', ?)`).run(new Date().toISOString());
-      }
-    });
-    await yieldToEventLoop();
-
-    // Phase 2: place legacy role-linked tasks in the role's enclosing circle.
-    // One transaction (and a yield) per role keeps the synchronous rewrite from
-    // blocking the event loop for the whole workspace and releases locks early;
-    // each UPDATE is idempotent and the phase resumes safely.
-    const circles = this.db.prepare('SELECT "id", "parentId", "nodeType" FROM "circles"').all() as Array<{ id: string; parentId: string | null; nodeType: string }>;
-    const roleRows = this.db.prepare('SELECT DISTINCT "roleId" FROM "tasks" WHERE "roleId" IS NOT NULL').all() as Array<{ roleId: string }>;
-    for (const { roleId } of roleRows) {
-      const scopeId = nearestScopeId(circles, roleId);
-      if (!scopeId) continue;
-      runInTransaction(() => {
-        // Only the legacy sentinel/NULL is unmigrated. Including the real
-        // root scope id here would re-run the placement on every startup and
-        // silently pull a deliberately root-scoped role task into the role's
-        // circle each boot.
-        this.db.prepare('UPDATE "tasks" SET "scopeCircleId" = ? WHERE "roleId" = ? AND ("scopeCircleId" IS NULL OR "scopeCircleId" = \'root\')').run(scopeId, roleId);
-      });
-      await yieldToEventLoop();
-    }
-    await yieldToEventLoop();
-
-    // Phase 3: rewrite each legacy-scoped table in bounded batches. `node:sqlite`
-    // is synchronous, so a single full-table UPDATE would block the event loop;
-    // each batch commits separately and yields before the next.
-    for (const table of LEGACY_SCOPED_TABLES) {
-      for (;;) {
-        const changes = runInTransaction(() =>
-          this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "id" IN (SELECT "id" FROM "${table}" WHERE "scopeCircleId" = 'root' OR "scopeCircleId" IS NULL LIMIT ?)`).run(rootScopeId, LEGACY_MIGRATION_BATCH_SIZE).changes,
-        );
-        if (Number(changes) === 0) break;
-        await yieldToEventLoop();
-      }
-    }
-
-    // Phase 4: rename the one-row-per-scope tables when no destination exists.
-    runInTransaction(() => {
-      const sprintTarget = this.db.prepare('SELECT 1 FROM "sprintStateScoped" WHERE "scopeCircleId" = ?').get(rootScopeId);
-      // If a destination row already exists, keep the legacy 'root' row instead
-      // of deleting it. Deleting silently discarded state that a mixed-version
-      // rollout could still write under 'root', and made rollback unsafe.
-      if (!sprintTarget) this.db.prepare(`UPDATE "sprintStateScoped" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
-      for (const table of LEGACY_BOARD_TABLES) {
-        const target = this.db.prepare(`SELECT 1 FROM "${table}" WHERE "scopeCircleId" = ?`).get(rootScopeId);
-        // Preserve the legacy 'root' row when a destination row exists; do not
-        // delete it (see sprint state note above).
-        if (!target) this.db.prepare(`UPDATE "${table}" SET "scopeCircleId" = ? WHERE "scopeCircleId" = 'root'`).run(rootScopeId);
-      }
-    });
-
-    // Phase 5: move pre-scope well-being rows to the real root scope in bounded
-    // batches. `node:sqlite` is synchronous, so a single full-table UPDATE would
-    // block the event loop; each batch commits separately and yields before the
-    // next. Skip a row that already has a real-root counterpart so the composite
-    // primary key is never violated and no response is discarded;
-    // findStrandedLegacyScopes reports those conflicts for manual reconciliation.
-    for (;;) {
-      const changes = runInTransaction(() =>
-        this.db
-          .prepare(buildWellbeingMoveSql(() => '?'))
-          .run(rootScopeId, rootScopeId, rootScopeId, LEGACY_MIGRATION_BATCH_SIZE).changes,
-      );
-      if (Number(changes) === 0) break;
-      await yieldToEventLoop();
-    }
   }
 
   // Fertilization Board
@@ -5413,7 +5160,6 @@ class SqliteClient implements DbClient {
       'salaryBoard',
       'boardSnapshots',
       'sprintStateScoped',
-      'sprintState',
       'votes',
       'voteResponses',
       'voteRankingSubmissions',
@@ -5441,8 +5187,8 @@ class SqliteClient implements DbClient {
       this.db.exec('DROP TABLE IF EXISTS "boardSnapshots"');
       this.db.exec('DROP TABLE IF EXISTS "salaryBoard"');
       this.db.exec('DROP TABLE IF EXISTS "sprintState"');
-      this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
       this.db.exec('DROP TABLE IF EXISTS "legacyScopeMigrations"');
+      this.db.exec('DROP TABLE IF EXISTS "sprintStateScoped"');
       this.db.exec('DROP TABLE IF EXISTS "sprintWellbeing"');
       this.db.exec('DROP TABLE IF EXISTS "sprintRetroContribution"');
       this.db.exec('DROP TABLE IF EXISTS "circles"');

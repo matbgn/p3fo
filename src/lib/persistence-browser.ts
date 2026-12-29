@@ -808,7 +808,7 @@ export class BrowserJsonPersistence implements PersistenceAdapter {
    * Before scoping, boards and sprint state were stored under `baseKey`. They are
    * now stored under `${baseKey}_${scopeCircleId}`; without this fallback an
    * existing browser-only deployment would silently lose visibility of its data
-   * on upgrade (the migration endpoint only covers server rows).
+   * on upgrade (browser localStorage is not migrated by the server).
    *
    * The legacy value is workspace-global, so only the resolved root scope may
    * adopt it. Adopting it from whichever scope happens to read first let a child
