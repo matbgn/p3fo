@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.4.0 (2026-12-29)
+
+### Features
+
+- **user mgmt:** add inline username editing in user list (114afed)
+- **planner:** add completion-based daily repeat (70b7e59)
+
+### Bug Fixes
+
+- **planner:** split done recurrence into series (830e3c0)
+
+---
+
 ## v1.3.0 (2026-12-28)
 
 ### Features
@@ -137,19 +150,5 @@
 
 - **voting:** add scheduling vote mode (452e931)
 - **voting:** add event attendance RSVP mode (73ee059)
-
----
-
-## v0.42.0 (2026-11-24)
-
-### Features
-
-- **timer:** add cross-device tracking and restore (b20446d)
-
-### Bug Fixes
-
-- **timer dial:** render timer splash as modal dialog (6d58884)
-- **planner:** show done tasks on completion day (796b6fd)
-- **timer dial:** isolate dialog interactions from draggable cards (54d06fb)
 
 ---
