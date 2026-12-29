@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.1 (2026-12-29)
+
+---
+
 ## v1.4.0 (2026-12-29)
 
 ### Features
@@ -141,14 +145,5 @@
 - **planner:** support quick-add syntax in scratch search (6564fa2)
 - **voting:** improve scheduling coverage heatmap (d912ddb)
 - **voting:** name presence-only participants (32453f7)
-
----
-
-## v0.43.0 (2026-11-25)
-
-### Features
-
-- **voting:** add scheduling vote mode (452e931)
-- **voting:** add event attendance RSVP mode (73ee059)
 
 ---
