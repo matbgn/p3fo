@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport, SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
 import { isSqliteForeignKeyViolation, resolveReminderTaskLinks, withReminderTaskLinkFallback } from './reminder-task-links.js';
@@ -481,7 +481,6 @@ class SqliteClient implements DbClient {
         "seriesId" TEXT,
         "occurrenceDate" TEXT,
         "deletedAt" TEXT,
-        "doneRecurrenceReconciledAt" TEXT,
         FOREIGN KEY("parentId") REFERENCES "tasks"("id")
       )
     `);
@@ -1183,12 +1182,8 @@ class SqliteClient implements DbClient {
     addColumn('tasks', 'seriesId', 'TEXT');
     addColumn('tasks', 'occurrenceDate', 'TEXT');
     addColumn('tasks', 'deletedAt', 'TEXT');
-    addColumn('tasks', 'doneRecurrenceReconciledAt', 'TEXT');
-    // Occurrence lookups filter tasks by `seriesId`; the partial index matches
-    // the periodic legacy Done-recurrence probe (normally empty once reconciled).
-    // The `triageStatus = 'Done'` predicate keeps active recurring templates out.
+    // Occurrence lookups (import/backfill) filter tasks by `seriesId`.
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_seriesId" ON "tasks"("seriesId")`);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_done_recurrence_legacy" ON "tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`);
 
     // Lazy backfill: before the temporal split, terminationDate was both the
     // deadline and the completion timestamp. Preserve both meanings for rows
@@ -1332,7 +1327,6 @@ class SqliteClient implements DbClient {
               "seriesId" TEXT,
               "occurrenceDate" TEXT,
               "deletedAt" TEXT,
-              "doneRecurrenceReconciledAt" TEXT,
               FOREIGN KEY("parentId") REFERENCES "tasks"("id")
             );
           `);
@@ -1345,13 +1339,13 @@ class SqliteClient implements DbClient {
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
               "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
-              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "doneRecurrenceReconciledAt"
+              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             )
             SELECT
               "id", "parentId", "title", "createdAt", "triageStatus", "urgent", "impact", "majorIncident", "sprintTarget",
               "difficulty", "timer", "category", "terminationDate", "dueDate", "dueTime", "completedAt", "comment", "durationInMinutes",
               "priority", "updatedAt", "userId", "roleId", "scopeCircleId", "linkedVoteIds", "blockedSince", "plannedDate", "plannedTime",
-              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt", "doneRecurrenceReconciledAt"
+              "plannedPosition", "color", "recurrence", "seriesId", "occurrenceDate", "deletedAt"
             FROM "tasks";
           `);
           this.db.exec(`DROP TABLE "tasks";`);
@@ -1363,9 +1357,8 @@ class SqliteClient implements DbClient {
     // to a full scan (and the `scopeCircleId` column must survive the copy).
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope" ON "tasks"("scopeCircleId")`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_scope_coalesce" ON "tasks"(COALESCE("scopeCircleId", 'root'))`);
-    // Same rebuild caveat for the recurrence lookup/legacy-probe indexes.
+    // Same rebuild caveat for the recurrence lookup index.
     this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_seriesId" ON "tasks"("seriesId")`);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS "idx_tasks_done_recurrence_legacy" ON "tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`);
           console.log('tasks.priority migrated to REAL.');
         } finally {
           if (wasFkEnabled) this.db.exec('PRAGMA foreign_keys = ON');
@@ -1391,7 +1384,7 @@ class SqliteClient implements DbClient {
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; parentIds?: string[]; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; afterId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1416,10 +1409,9 @@ class SqliteClient implements DbClient {
       params.push(options.parentId);
     }
 
-    if (options?.legacyDoneRecurrence) {
-      // Literal predicate matching `idx_tasks_done_recurrence_legacy` so the
-      // periodic legacy-row probe is an index scan, not a table scan.
-      conditions.push(LEGACY_DONE_RECURRENCE_PREDICATE);
+    if (options?.parentIds && options.parentIds.length > 0) {
+      conditions.push(`"parentId" IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(Array.from(new Set(options.parentIds))));
     }
 
     if (options?.afterId !== undefined) {
@@ -1558,13 +1550,54 @@ class SqliteClient implements DbClient {
       }));
   }
 
-  async markDoneRecurrenceReconciled(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
-    this.db
+  async bulkUpdateTaskParents(
+    items: { id: string; parentId: string | null; updatedAt: string | null }[],
+  ): Promise<{ missingIds: string[] }> {
+    if (items.length === 0) return { missingIds: [] };
+    const statement = this.db.prepare(
+      'UPDATE "tasks" SET "parentId" = ?, "updatedAt" = COALESCE(?, "updatedAt") WHERE "id" = ?',
+    );
+    const updatedIds: string[] = [];
+    this.db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        const result = statement.run(item.parentId, item.updatedAt, item.id);
+        if (result.changes > 0) updatedIds.push(item.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    const updatedSet = new Set(updatedIds);
+    return {
+      missingIds: items.map((item) => item.id).filter((id) => !updatedSet.has(id)),
+    };
+  }
+
+  async bulkDeleteTasks(ids: string[]): Promise<void> {
+    const unique = Array.from(new Set(ids));
+    if (unique.length === 0) return;
+    const descendants = this.db
       .prepare(
-        'UPDATE "tasks" SET "doneRecurrenceReconciledAt" = ? WHERE "id" IN (SELECT value FROM json_each(?))',
+        `WITH RECURSIVE descendants(id, depth) AS (
+           SELECT id, 0 FROM "tasks" WHERE id IN (SELECT value FROM json_each(?))
+           UNION ALL
+           SELECT t.id, d.depth + 1 FROM "tasks" t
+           INNER JOIN descendants d ON t."parentId" = d.id
+         )
+         SELECT id FROM descendants GROUP BY id ORDER BY MAX(depth) DESC`,
       )
-      .run(new Date().toISOString(), JSON.stringify(Array.from(new Set(ids))));
+      .all(JSON.stringify(unique)) as { id: string }[];
+    const deleteStmt = this.db.prepare('DELETE FROM "tasks" WHERE "id" = ?');
+    this.db.exec('BEGIN');
+    try {
+      for (const row of descendants) deleteStmt.run(row.id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   async createTask(input: Partial<TaskEntity>): Promise<TaskEntity> {
@@ -1734,34 +1767,9 @@ class SqliteClient implements DbClient {
   }
 
   async deleteTask(id: string): Promise<void> {
-    this.db.exec('BEGIN');
-    try {
-      // Find all descendants recursively using a CTE with depth to ensure bottom-up deletion
-      const descendants = this.db.prepare(`
-        WITH RECURSIVE descendants(id, depth) AS (
-          SELECT id, 1 FROM "tasks" WHERE "parentId" = ?
-          UNION ALL
-          SELECT t.id, d.depth + 1 FROM "tasks" t
-          INNER JOIN descendants d ON t."parentId" = d.id
-        )
-        SELECT id FROM descendants ORDER BY depth DESC
-      `).all(id) as { id: string }[];
-
-      const deleteStmt = this.db.prepare('DELETE FROM "tasks" WHERE "id" = ?');
-
-      // Delete descendants first (deepest first) to avoid FK violations
-      for (const row of descendants) {
-        deleteStmt.run(row.id);
-      }
-
-      // Finally delete the parent
-      deleteStmt.run(id);
-
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    // Share the recursive subtree delete with bulkDeleteTasks so cascade
+    // ordering cannot drift between the two paths.
+    await this.bulkDeleteTasks([id]);
   }
 
   async bulkUpdateTaskPriorities(items: { id: string; priority: number | undefined }[]): Promise<void> {

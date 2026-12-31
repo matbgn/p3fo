@@ -1,6 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, LEGACY_DONE_RECURRENCE_PREDICATE, LEGACY_DONE_RECURRENCE_INDEX_PREDICATE, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
+import { DbClient, SessionRecord, SprintWellbeingRecord, SprintRetroContributionRecord, VoteResponseUpsert, VoteResetGuard, VotePokerWriteGuard, POKER_BLIND_WARMUP_DAYS, accessGrantRootAllowPredicate, voteResetGuardMatches, votePokerWriteGuardMatches, applyTaskTemporalMirror, parseStoredColumnOrder, type SeriesOccurrenceRow, type UserProfileRow, type UserWorkloadRow } from './index.js';
 import type { SprintRetroContributionExport } from '../../src/lib/sprint-types.js';
 import type { SprintStateEntity } from '../../src/lib/sprint-types.js';
 import { applyStoredSprintArtifacts, collectSprintArtifacts, mergeServerOwnedSprintArtifacts, parseSprintArtifacts } from './sprint-artifact-merge.js';
@@ -448,7 +448,6 @@ class PostgresClient implements DbClient {
         "seriesId" TEXT,
         "occurrenceDate" TEXT,
         "deletedAt" TIMESTAMP WITH TIME ZONE,
-        "doneRecurrenceReconciledAt" TIMESTAMP WITH TIME ZONE,
         CONSTRAINT "fk_tasks_parent" FOREIGN KEY ("parentId") REFERENCES "tasks" ("id") ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE
       )
     `);
@@ -1234,7 +1233,6 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await addColumn('tasks', 'seriesId', 'TEXT');
     await addColumn('tasks', 'occurrenceDate', 'TEXT');
     await addColumn('tasks', 'deletedAt', 'TIMESTAMP WITH TIME ZONE');
-    await addColumn('tasks', 'doneRecurrenceReconciledAt', 'TIMESTAMP WITH TIME ZONE');
 
     // Lazy backfill: before the temporal split, terminationDate was both the
     // deadline and the completion timestamp. Preserve both meanings for rows
@@ -1402,16 +1400,8 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     await this.buildConcurrentIndexes(
       [
         ...LARGE_TABLE_SCOPE_INDEXES,
-        // Occurrence lookups (import/backfill) filter tasks by `seriesId`.
+        // Occurrence lookups (import) filter tasks by `seriesId`.
         { name: 'idx_tasks_seriesId', definition: '"tasks"("seriesId")' },
-        // Partial index matching the periodic legacy Done-recurrence probe.
-        // The predicate includes `triageStatus = 'Done'` so active recurring
-        // templates (also `seriesId IS NULL` + `recurrence`) are not indexed;
-        // normally empty once reconciled, so the sweep is a cheap index lookup.
-        {
-          name: 'idx_tasks_done_recurrence_legacy',
-          definition: `"tasks"("id") WHERE ${LEGACY_DONE_RECURRENCE_INDEX_PREDICATE}`,
-        },
       ],
       LARGE_TABLE_INDEX_ADVISORY_LOCK,
     );
@@ -1437,7 +1427,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
     excludeStatuses?: string[],
     triageStatuses?: string[],
     includeSubtasks?: boolean,
-    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; legacyDoneRecurrence?: boolean; afterId?: string },
+    options?: { search?: string; active?: boolean; includeDeleted?: boolean; scopeIds?: string[]; parentId?: string; parentIds?: string[]; unassigned?: boolean; userIds?: string[]; skipCount?: boolean; afterId?: string },
   ): Promise<{ data: TaskEntity[]; total: number }> {
     const conditions: string[] = [];
     const params: (string | number | boolean | null | string[])[] = [];
@@ -1464,11 +1454,9 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       params.push(options.parentId);
     }
 
-    if (options?.legacyDoneRecurrence) {
-      // Literal predicate matching `idx_tasks_done_recurrence_legacy` (a bound
-      // parameter would not let the planner prove the partial-index predicate)
-      // so the periodic legacy-row probe is an index scan, not a table scan.
-      conditions.push(LEGACY_DONE_RECURRENCE_PREDICATE);
+    if (options?.parentIds && options.parentIds.length > 0) {
+      conditions.push(`"parentId" = ANY($${paramIndex++}::text[])`);
+      params.push(Array.from(new Set(options.parentIds)));
     }
 
     if (options?.afterId !== undefined) {
@@ -1598,11 +1586,42 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       }));
   }
 
-  async markDoneRecurrenceReconciled(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
+  async bulkUpdateTaskParents(
+    items: { id: string; parentId: string | null; updatedAt: string | null }[],
+  ): Promise<{ missingIds: string[] }> {
+    if (items.length === 0) return { missingIds: [] };
+    const result = await this.pool.query(
+      `UPDATE "tasks" AS t
+       SET "parentId" = v."parentId",
+           "updatedAt" = COALESCE(v."updatedAt", t."updatedAt")
+       FROM unnest($1::text[], $2::text[], $3::timestamptz[])
+         AS v("id", "parentId", "updatedAt")
+       WHERE t."id" = v."id"
+       RETURNING t."id"`,
+      [
+        items.map((item) => item.id),
+        items.map((item) => item.parentId),
+        items.map((item) => item.updatedAt),
+      ],
+    );
+    const updatedSet = new Set(result.rows.map((row) => row.id as string));
+    return {
+      missingIds: items.map((item) => item.id).filter((id) => !updatedSet.has(id)),
+    };
+  }
+
+  async bulkDeleteTasks(ids: string[]): Promise<void> {
+    const unique = Array.from(new Set(ids));
+    if (unique.length === 0) return;
     await this.pool.query(
-      'UPDATE "tasks" SET "doneRecurrenceReconciledAt" = NOW() WHERE "id" = ANY($1::text[])',
-      [Array.from(new Set(ids))],
+      `WITH RECURSIVE descendants AS (
+         SELECT id FROM "tasks" WHERE "id" = ANY($1::text[])
+         UNION
+         SELECT t.id FROM "tasks" t
+         INNER JOIN descendants d ON t."parentId" = d.id
+       )
+       DELETE FROM "tasks" WHERE "id" IN (SELECT id FROM descendants)`,
+      [unique],
     );
   }
 
@@ -1730,7 +1749,7 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
       updatedTask.deletedAt ?? null,
       updatedTask.roleId ?? null,
       updatedTask.scopeCircleId ?? 'root',
-      id
+      id,
     ];
 
     await this.pool.query(`
@@ -1749,27 +1768,9 @@ await addColumn('appSettings', 'travelerConfig', 'JSONB');
   }
 
   async deleteTask(id: string): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      // Delete recursive tasks (Cascade)
-      await client.query(`
-        WITH RECURSIVE descendants AS (
-            SELECT id FROM "tasks" WHERE "id" = $1
-            UNION
-            SELECT t.id FROM "tasks" t
-            INNER JOIN descendants d ON t."parentId" = d.id
-        )
-        DELETE FROM "tasks"
-        WHERE "id" IN (SELECT id FROM descendants)
-      `, [id]);
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+    // Share the recursive subtree delete with bulkDeleteTasks so cascade
+    // semantics cannot drift between the two paths.
+    await this.bulkDeleteTasks([id]);
   }
 
   async bulkUpdateTaskPriorities(items: { id: string; priority: number | undefined }[]): Promise<void> {

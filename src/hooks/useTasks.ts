@@ -19,8 +19,8 @@ import { compareCarryOverOrder, isCarriedOver } from "@/lib/planner/carry-over";
 import { appendPosition, compareDayOrder, duplicateTaskPosition, maxPlannedPosition, positionBetween, positionForDrop } from "@/lib/planner/position";
 import { normalizeDueTimestamp, resolveTaskDueFields } from "@/lib/planner/dates";
 import { adjustSeriesForAnchorMove, completionPending, completionPendingPlannedDate, countsFromCompletion, doneTaskRecurrenceConversion, dueDateForOccurrence, filterWorkflowTasks, groupExceptionsBySeries, isOccurrenceDate, isSeriesExpandable, isSeriesTemplate, occurrenceId, parseStoredRecurrence, resolveSeriesAnchorDate, uniqueTasksById } from "@/lib/recurrence/engine";
-import { isSeriesStopTransition, resolveDoneRecurrenceAnchor } from "@/lib/recurrence/done-series";
-import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree } from "@/lib/scope-state";
+import { buildUncheckedSubtaskCopy, collectCloneableDescendants, collectLiveDescendantsMany, isSeriesStopTransition, planDoneRecurrenceSubtaskSplit, resolveDoneRecurrenceAnchor } from "@/lib/recurrence/done-series";
+import { getActiveScopeId, getScopeRevision, isScopeInActiveSubtree, normalizeActiveScopeId } from "@/lib/scope-state";
 import { nearestScopeId } from "@/lib/scope-tree";
 import { getCirclesSnapshot } from "./useCircles";
 if (typeof crypto.randomUUID !== 'function') {
@@ -2489,6 +2489,25 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
       });
       const conversion = doneTaskRecurrenceConversion(task, recurrence, anchorDate);
       if (conversion) {
+        const previousIds = new Set(tasks.map((candidate) => candidate.id));
+        const now = Date.now();
+        // The done card keeps its existing checklist; the series template gets
+        // unchecked copies for future occurrences (Plain Week v0.4.17). Mirror
+        // the server split: load descendants from an existing occurrence row
+        // too, and only touch rows in the task's scope.
+        const exceptionId = conversion.exception.id;
+        const descendantRoots = [taskId, exceptionId];
+        const descendantsByRoot = collectLiveDescendantsMany(tasks, descendantRoots);
+        const splitScope = normalizeActiveScopeId(task.scopeCircleId);
+        const { subtaskPlan } = planDoneRecurrenceSubtaskSplit({
+          seriesId: taskId,
+          exceptionId,
+          descendantGroups: descendantRoots.map((rootId) => descendantsByRoot.get(rootId)),
+          splitScope,
+          normalizeScope: normalizeActiveScopeId,
+          now,
+        });
+
         let persisted: Task | null;
         try {
           // Send the rule only: the server runs the same split and persists the
@@ -2502,22 +2521,133 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
         }
         if (!persisted) return null;
         // Apply the matching local split after the server write succeeded.
-        const seriesTask = { ...persisted, ...conversion.seriesPatch } as Task;
-        const exceptionTask = conversion.exception;
-        let replaced = false;
-        tasks = tasks.map((candidate) => {
-          if (candidate.id === taskId) return seriesTask;
-          if (candidate.id === exceptionTask.id) {
-            replaced = true;
-            return exceptionTask;
+        const seriesTask = {
+          ...persisted,
+          ...conversion.seriesPatch,
+        } as Task;
+        const exceptionTask = { ...conversion.exception };
+        const reparentedById = new Map(subtaskPlan.reparented.map((row) => [row.id, row]));
+        const nextTasks: Task[] = [];
+        for (const candidate of tasks) {
+          if (candidate.id === taskId) {
+            nextTasks.push(seriesTask);
+            continue;
           }
-          return candidate;
+          if (candidate.id === exceptionTask.id) {
+            nextTasks.push(exceptionTask);
+            continue;
+          }
+          const reparented = reparentedById.get(candidate.id);
+          // A subtask may have been edited over Yjs while the server split
+          // request was in flight. Patch only the structural fields onto the
+          // latest row instead of replacing it with the pre-await plan
+          // snapshot, which would revert the concurrent edit for every client.
+          nextTasks.push(
+            reparented
+              ? {
+                  ...candidate,
+                  parentId: reparented.parentId,
+                  updatedAt: reparented.updatedAt ?? candidate.updatedAt,
+                }
+              : candidate,
+          );
+        }
+        if (!nextTasks.some((candidate) => candidate.id === exceptionTask.id)) {
+          nextTasks.push(exceptionTask);
+        }
+        const nextIndexById = new Map<string, number>();
+        nextTasks.forEach((candidate, index) => {
+          if (!nextIndexById.has(candidate.id)) nextIndexById.set(candidate.id, index);
         });
-        if (!replaced) tasks = [...tasks, exceptionTask];
-        syncTaskToYjs(taskId, seriesTask);
-        syncTaskToYjs(exceptionTask.id, exceptionTask);
+        for (const copy of subtaskPlan.copies) {
+          if (nextIndexById.has(copy.id)) {
+            // Existing copies are never rewritten by the server split; keep
+            // the latest row so a concurrent edit is not reverted.
+            continue;
+          }
+          if (previousIds.has(copy.id)) {
+            // Existed before the request and was deleted concurrently: do not
+            // resurrect it from the pre-await plan.
+            continue;
+          }
+          nextIndexById.set(copy.id, nextTasks.length);
+          nextTasks.push(copy);
+        }
+        // Deleted subtask tombstones stay in the local store but must not be
+        // re-added to the synced children arrays.
+        const recomputedTasks = recomputeChildrenFromParentId(nextTasks, {
+          excludeDeleted: true,
+        });
+        const presentIds = new Set(recomputedTasks.map((row) => row.id));
+        // Use the shared split plan's child links for the split rows instead of
+        // re-deriving scope filtering here; drop links whose concurrently
+        // deleted row is no longer present.
+        const plannedSeriesChildren = subtaskPlan.seriesChildren.filter((id) =>
+          presentIds.has(id),
+        );
+        const plannedExceptionChildren = subtaskPlan.exceptionChildren.filter(
+          (id) => presentIds.has(id),
+        );
+        tasks = recomputedTasks.map((row) => {
+          if (row.id === taskId) {
+            return { ...row, children: plannedSeriesChildren };
+          }
+          if (row.id === exceptionTask.id) {
+            return { ...row, children: plannedExceptionChildren };
+          }
+          return row;
+        });
+
+        const tasksById = new Map(tasks.map((candidate) => [candidate.id, candidate]));
+        const finalSeries = tasksById.get(taskId) ?? seriesTask;
+        const finalException = tasksById.get(exceptionTask.id) ?? exceptionTask;
+        const finalReparented = subtaskPlan.reparented
+          .map((row) => tasksById.get(row.id))
+          .filter((row): row is Task => row !== undefined);
+        // Drop copies that existed before the request and were deleted while it
+        // was in flight instead of falling back to the stale pre-await plan row.
+        const finalCopies = subtaskPlan.copies
+          .map((row) => tasksById.get(row.id))
+          .filter((row): row is Task => row !== undefined);
+        transactResource('tasks', () => {
+          for (const row of [
+            finalSeries,
+            finalException,
+            ...finalReparented,
+            ...finalCopies,
+          ]) {
+            syncTaskToYjs(row.id, row);
+          }
+        });
+
+        // Browser JSON mode has no server split to persist the occurrence or
+        // the subtask rows; HTTP mode already persisted them in the server's
+        // matching split.
+        if (getSelectedMode() === 'browser-json') {
+          try {
+            const persistence = await import('@/lib/persistence-factory').then(m => m.getPersistenceAdapter());
+            const adapter = await persistence;
+            const newRows = [finalException, ...finalCopies].filter(
+              (row) => !previousIds.has(row.id),
+            );
+            const updatedRows = [
+              finalSeries,
+              ...finalReparented,
+              ...[finalException, ...finalCopies].filter((row) => previousIds.has(row.id)),
+            ];
+            if (newRows.length > 0) {
+              await adapter.createTasks(newRows.map((row) => taskToEntity(row)));
+            }
+            if (updatedRows.length > 0) {
+              await adapter.bulkUpdateTasks(updatedRows.map((row) => taskToEntity(row)));
+            }
+          } catch (error) {
+            console.error('Error persisting recurring subtasks:', error);
+          }
+        }
+
         eventBus.publish('tasksChanged');
-        return seriesTask;
+        return finalSeries;
       }
     }
     return updateTaskFields(taskId, {
@@ -2591,47 +2721,25 @@ export function useTasks(options?: { subscribe?: boolean; includeRecurring?: boo
 
     await createTaskRecord(occurrence);
 
-    // Clone the series' subtasks with one index pass and a single persistence
-    // batch. Cloning each descendant with its own full-store write was O(n·k)
-    // and published a tasksChanged event per child.
-    const childrenByParent = new Map<string, Task[]>();
-    for (const task of source) {
-      if (!task.parentId) continue;
-      const siblings = childrenByParent.get(task.parentId);
-      if (siblings) siblings.push(task);
-      else childrenByParent.set(task.parentId, [task]);
-    }
-
+    // Clone the series' live subtasks in one breadth-first pass and a single
+    // persistence batch. Reuse the shared live-descendant walk so deleted
+    // subtasks are not resurrected and the traversal cannot drift from the
+    // split path. Cloning each descendant with its own full-store write was
+    // O(n·k) and published a tasksChanged event per child.
     const clones: Task[] = [];
-    const collectClones = (sourceParentId: string, targetParentId: string) => {
-      for (const child of childrenByParent.get(sourceParentId) ?? []) {
-        const cloneId = crypto.randomUUID();
-        clones.push({
-          ...child,
+    const cloneIdBySourceId = new Map<string, string>([[seriesId, id]]);
+    for (const child of collectCloneableDescendants(source, seriesId)) {
+      const cloneId = crypto.randomUUID();
+      cloneIdBySourceId.set(child.id, cloneId);
+      clones.push(
+        buildUncheckedSubtaskCopy(child, {
           id: cloneId,
-          parentId: targetParentId,
+          parentId: cloneIdBySourceId.get(child.parentId as string) ?? id,
           children: [],
-          plannedDate: null,
-          plannedTime: null,
-          plannedPosition: null,
-          recurrence: null,
-          seriesId: null,
-          occurrenceDate: null,
-          deletedAt: undefined,
-          triageStatus: child.triageStatus === 'Done' ? 'Backlog' : child.triageStatus,
-          completedAt: undefined,
-          terminationDate: undefined,
-          dueDate: undefined,
-          dueTime: undefined,
-          timer: [],
-          blockedSince: undefined,
-          createdAt: now,
-          updatedAt: now,
-        });
-        collectClones(child.id, cloneId);
-      }
-    };
-    collectClones(seriesId, id);
+          now,
+        }),
+      );
+    }
 
     if (clones.length > 0) {
       try {

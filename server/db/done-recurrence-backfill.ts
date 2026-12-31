@@ -1,258 +1,372 @@
-import type { DbClient, SeriesOccurrenceRow } from './index.js';
+/**
+ * Helpers for splitting a Done recurring task into its series template, Done
+ * occurrence and checklist subtask changes.
+ *
+ * There is intentionally no legacy Done+recurrence backfill/reconciliation
+ * sweep here: no recurrence card was marked Done after 1.3.0, and every fleet
+ * instance was verified to have zero legacy Done+recurrence rows.
+ */
+import type { DbClient } from './index.js';
 import type { TaskEntity } from '../../src/lib/persistence-types.js';
 import { normalizeRootScopeId } from '../../src/lib/scope-tree.js';
 import {
-  doneRecurrenceSplit,
-  isDoneRecurrenceSplitCandidate,
-  isOwnedOccurrence,
-  isSplitExceptionFor,
-  occurrenceId,
-  resolveDoneRecurrenceAnchor,
+  planDoneRecurrenceSubtaskSplit,
+  type DoneRecurrenceSubtaskPlan,
 } from '../../src/lib/recurrence/done-series.js';
+import { fetchTaskDescendantsByRoots } from './task-descendants.js';
 
-type BackfillClient = Pick<
+type SubtaskRollbackClient = Pick<
   DbClient,
-  | 'getTasks'
-  | 'getTasksByIds'
-  | 'getSeriesOccurrences'
-  | 'importTasks'
-  | 'updateTask'
-  | 'deleteTask'
-  | 'markDoneRecurrenceReconciled'
+  'deleteTask' | 'bulkUpdateTaskParents' | 'bulkDeleteTasks'
 >;
+type SubtaskSplitClient = SubtaskRollbackClient & Pick<DbClient, 'importTasks' | 'updateTask'>;
+type SubtaskPrepareClient = SubtaskRollbackClient & Pick<DbClient, 'getTasks' | 'getTasksByIds'>;
 
 /**
- * Rows per batch. Each batch is a keyset-paginated read and an event-loop
- * yield in between, so a large history cannot turn into an unbounded
- * background scan.
+ * Move the plan's reparented originals under the Done occurrence without
+ * re-upserting their full rows: a user may edit a subtask concurrently, and a
+ * full-row upsert from a stale snapshot would revert those edits. The batched
+ * parent patch updates only the structural fields in one statement/transaction
+ * instead of 2N serial round-trips.
  */
-export const DONE_RECURRENCE_BACKFILL_BATCH_SIZE = 200;
+export async function bulkReparentDoneRecurrenceSubtasks(
+  client: Pick<DbClient, 'bulkUpdateTaskParents'>,
+  reparented: readonly TaskEntity[],
+): Promise<string[]> {
+  if (reparented.length === 0) return [];
+  const { missingIds } = await client.bulkUpdateTaskParents(
+    reparented.map((row) => ({
+      id: row.id,
+      parentId: row.parentId ?? null,
+      updatedAt: row.updatedAt ?? null,
+    })),
+  );
+  return missingIds;
+}
 
-export type DoneRecurrenceConflict = {
-  taskId: string;
-  exceptionId: string;
-};
-
-export type DoneRecurrenceBackfillFailure = {
-  taskId: string;
-  exceptionId: string;
-  message: string;
-};
-
-export type DoneRecurrenceBackfillResult = {
-  converted: number;
-  /**
-   * Legacy rows left unconverted because their deterministic occurrence id is
-   * already owned by a different series or scope. Reported to the caller and
-   * marked reconciled so the sweep stops reselecting them; resolving the
-   * ownership conflict is manual.
-   */
-  conflicts: DoneRecurrenceConflict[];
-  /** Rows whose write failed; left unmarked so a later sweep retries them. */
-  failures: DoneRecurrenceBackfillFailure[];
-};
-
-export type DoneRecurrenceBackfillOptions = {
-  /** Workspace root id, used to normalize the legacy `'root'` scope sentinel. */
-  rootScopeId?: string;
-};
-
-const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-/**
- * Reconcile Done tasks written with a recurrence by earlier versions: split
- * each into the active series template plus a Done occurrence on its anchor
- * date so it stops being a hidden, non-expanding template.
- *
- * Stopping a series now clears its rule (see `isSeriesStopTransition`), so a
- * Done+recurrence row written by current code can no longer exist; only rows
- * from before the split (or written by a pre-split replica during a rolling
- * deploy) reach this sweep. A historical stopped template that already has
- * occurrence rows is still preserved here, since its occurrence history proves
- * it was a template rather than a legacy Done write. The one exception is an
- * interrupted split that left only its deterministic Done exception behind:
- * that exception is recognized by its split shape (see
- * `isSplitExceptionFor`), so the repair completes instead of being skipped as
- * a stopped template forever.
- *
- * Preserved templates and ownership conflicts are stamped as reconciled so the
- * periodic query stops selecting them; only rows still needing work (and
- * transient failures) stay in the scan set. Reads are batched per page (fresh
- * rows and existing occurrences) while writes stay per row. Each fresh row is
- * re-checked before writing so a concurrent edit made by a live replica during
- * a rolling deploy is not overwritten by a stale batch snapshot.
- */
-export async function backfillDoneRecurrenceSplits(
-  client: BackfillClient,
-  options: DoneRecurrenceBackfillOptions = {},
-): Promise<DoneRecurrenceBackfillResult> {
-  const rootScopeId = options.rootScopeId ?? 'root';
-  let converted = 0;
-  const conflicts: DoneRecurrenceConflict[] = [];
-  const failures: DoneRecurrenceBackfillFailure[] = [];
-  let cursor = '';
-
-  for (;;) {
-    const { data } = await client.getTasks(
-      undefined,
-      { limit: DONE_RECURRENCE_BACKFILL_BATCH_SIZE },
-      undefined,
-      undefined,
-      undefined,
-      {
-        includeDeleted: false,
-        skipCount: true,
-        legacyDoneRecurrence: true,
-        afterId: cursor,
-      },
-    );
-    if (data.length === 0) break;
-    cursor = data[data.length - 1].id;
-
-    const candidates = data.filter(isDoneRecurrenceSplitCandidate);
-
-    if (candidates.length > 0) {
-      // Re-read the page's rows in one query so concurrent edits on another
-      // replica are not clobbered by the earlier batch snapshot.
-      const freshRows = await client.getTasksByIds(candidates.map((task) => task.id));
-      const freshById = new Map(freshRows.map((task) => [task.id, task]));
-      const freshCandidates = candidates
-        .map((task) => freshById.get(task.id))
-        .filter((current): current is TaskEntity =>
-          Boolean(current) && isDoneRecurrenceSplitCandidate(current),
-        );
-
-      const occurrencesBySeries = new Map<string, SeriesOccurrenceRow[]>();
-      if (freshCandidates.length > 0) {
-        const occurrences = await client.getSeriesOccurrences(
-          freshCandidates.map((task) => task.id),
-        );
-        for (const occurrence of occurrences) {
-          const list = occurrencesBySeries.get(occurrence.seriesId);
-          if (list) list.push(occurrence);
-          else occurrencesBySeries.set(occurrence.seriesId, [occurrence]);
-        }
-      }
-
-      const pending: Array<{
-        current: TaskEntity;
-        anchorDate: string;
-        exceptionId: string;
-      }> = [];
-      const reconciledIds: string[] = [];
-
-      for (const current of freshCandidates) {
-        const occurrences = occurrencesBySeries.get(current.id) ?? [];
-        const anchorDate = resolveDoneRecurrenceAnchor(current);
-        if (
-          occurrences.length === 0 ||
-          (occurrences.length === 1 &&
-            isSplitExceptionFor(current, occurrences[0], anchorDate))
-        ) {
-          pending.push({
-            current,
-            anchorDate,
-            exceptionId: occurrenceId(current.id, anchorDate),
-          });
-        } else {
-          // A historical stopped template; leave its template + occurrence
-          // history intact and stop re-reading it on every sweep.
-          reconciledIds.push(current.id);
-        }
-      }
-
-      if (pending.length > 0) {
-        const existingExceptions = await client.getTasksByIds(
-          Array.from(new Set(pending.map((item) => item.exceptionId))),
-        );
-        const existingById = new Map(existingExceptions.map((task) => [task.id, task]));
-        const now = new Date().toISOString();
-
-        for (const { current, anchorDate, exceptionId } of pending) {
-          const existing = existingById.get(exceptionId);
-          if (existing) {
-            const sameScope =
-              normalizeRootScopeId(existing.scopeCircleId, rootScopeId) ===
-              normalizeRootScopeId(current.scopeCircleId, rootScopeId);
-            if (!isOwnedOccurrence(existing, current.id, anchorDate) || !sameScope) {
-              console.error(
-                `Done-recurrence backfill skipped ${current.id}: ${exceptionId} already belongs to another series or scope`,
-              );
-              conflicts.push({ taskId: current.id, exceptionId });
-              reconciledIds.push(current.id);
-              continue;
-            }
-          }
-
-          const split = doneRecurrenceSplit(current, {
-            recurrence: current.recurrence,
-            anchorDate,
-            now,
-          });
-          const exceptionPatch = {
-            ...split.exceptionPatch,
-            scopeCircleId: current.scopeCircleId,
-            updatedAt: now,
-          } as Partial<TaskEntity>;
-          const exceptionRow = {
-            ...current,
-            ...exceptionPatch,
-          } as TaskEntity;
-          const seriesPatch = {
-            ...split.seriesPatch,
-            dueTime: current.dueTime ?? null,
-            updatedAt: now,
-          } as Partial<TaskEntity>;
-
-          // Write the Done occurrence first so a series write failure cannot
-          // lose the completion record; clean up a newly inserted occurrence
-          // if the series write fails so the row can be retried safely. A
-          // single failing row is reported and skipped so it cannot block the
-          // rest of the historical sweep.
-          let createdException = false;
-          try {
-            if (existing) {
-              const updatedException = await client.updateTask(exceptionId, exceptionPatch);
-              if (!updatedException) {
-                throw new Error(`occurrence row ${exceptionId} disappeared during update`);
-              }
-            } else {
-              await client.importTasks([exceptionRow]);
-              createdException = true;
-            }
-            const updatedSeries = await client.updateTask(current.id, seriesPatch);
-            if (!updatedSeries) {
-              if (createdException) {
-                await client.deleteTask(exceptionId).catch(() => undefined);
-              }
-              continue;
-            }
-            converted += 1;
-          } catch (error) {
-            if (createdException) {
-              await client.deleteTask(exceptionId).catch(() => undefined);
-            }
-            const message = error instanceof Error ? error.message : String(error);
-            console.error(
-              `Done-recurrence backfill failed for ${current.id}: ${message}`,
-            );
-            failures.push({ taskId: current.id, exceptionId, message });
-          }
-        }
-      }
-
-      if (reconciledIds.length > 0) {
-        try {
-          await client.markDoneRecurrenceReconciled(reconciledIds);
-        } catch (error: unknown) {
-          console.error('Failed to mark reconciled Done-recurrence rows:', error);
-        }
-      }
-    }
-
-    if (data.length < DONE_RECURRENCE_BACKFILL_BATCH_SIZE) break;
-    await yieldToEventLoop();
+export async function reparentDoneRecurrenceSubtasks(
+  client: Pick<DbClient, 'bulkUpdateTaskParents'>,
+  reparented: readonly TaskEntity[],
+): Promise<void> {
+  const missingIds = await bulkReparentDoneRecurrenceSubtasks(client, reparented);
+  if (missingIds.length > 0) {
+    throw new Error(`subtask row ${missingIds[0]} disappeared during reparent`);
   }
+}
 
-  return { converted, conflicts, failures };
+/**
+ * Merge descendant rows collected for one or more roots, keep only those in
+ * the split scope, and build the shared subtask plan. Every server split path
+ * uses this so scope filtering and planning cannot drift between them.
+ */
+export function planDoneRecurrenceSubtasks(options: {
+  seriesId: string;
+  exceptionId: string;
+  descendantGroups: ReadonlyArray<readonly TaskEntity[] | undefined>;
+  scopeCircleId?: string | null;
+  rootScopeId?: string;
+  now: string | number;
+}): { descendantRows: TaskEntity[]; subtaskPlan: DoneRecurrenceSubtaskPlan<TaskEntity> } {
+  const rootScopeId = options.rootScopeId ?? 'root';
+  const splitScope = normalizeRootScopeId(options.scopeCircleId, rootScopeId);
+  return planDoneRecurrenceSubtaskSplit({
+    seriesId: options.seriesId,
+    exceptionId: options.exceptionId,
+    descendantGroups: options.descendantGroups,
+    splitScope,
+    normalizeScope: (scopeCircleId) => normalizeRootScopeId(scopeCircleId, rootScopeId),
+    now: options.now,
+  });
+}
+
+/** Load the deterministic copy ids that already exist across one or more plans. */
+export async function loadExistingSubtaskCopyIds(
+  client: Pick<DbClient, 'getTasksByIds'>,
+  plans: ReadonlyArray<Pick<DoneRecurrenceSubtaskPlan<TaskEntity>, 'copies'>>,
+): Promise<Set<string>> {
+  const copyIds = Array.from(
+    new Set(plans.flatMap((plan) => plan.copies.map((copy) => copy.id))),
+  );
+  if (copyIds.length === 0) return new Set();
+  return new Set((await client.getTasksByIds(copyIds)).map((row) => row.id));
+}
+
+type SubtaskExceptionWrite =
+  | { mode: 'none' }
+  | { mode: 'insert'; row: TaskEntity }
+  | { mode: 'update'; patch: Partial<TaskEntity> };
+
+/** Exception write accepted by the request-side split writer: never updates. */
+type RequestSubtaskExceptionWrite = Exclude<SubtaskExceptionWrite, { mode: 'update' }>;
+
+/** Rows to upsert for one split: new copies plus an inserted occurrence. */
+function collectDoneRecurrenceSubtaskImportRows(options: {
+  subtaskPlan: Pick<DoneRecurrenceSubtaskPlan<TaskEntity>, 'copies'>;
+  existingCopyIds: ReadonlySet<string>;
+  exception?: SubtaskExceptionWrite;
+}): TaskEntity[] {
+  const copyRows = options.subtaskPlan.copies.filter(
+    (copy) => !options.existingCopyIds.has(copy.id),
+  );
+  const exception = options.exception ?? { mode: 'none' };
+  return exception.mode === 'insert' ? [exception.row, ...copyRows] : copyRows;
+}
+
+async function updateDoneRecurrenceSubtaskException(
+  client: Pick<DbClient, 'updateTask'>,
+  exceptionId: string,
+  patch: Partial<TaskEntity>,
+): Promise<void> {
+  const updatedException = await client.updateTask(exceptionId, patch);
+  if (!updatedException) {
+    throw new Error(`occurrence row ${exceptionId} disappeared during update`);
+  }
+}
+
+/**
+ * Apply the exception/copy/reparent writes for one split. Copies are always
+ * written before originals are reparented so a crash cannot leave originals
+ * moved under the occurrence with no template copies.
+ */
+export async function writeDoneRecurrenceSubtaskChanges(
+  client: SubtaskSplitClient,
+  options: {
+    subtaskPlan: Pick<DoneRecurrenceSubtaskPlan<TaskEntity>, 'copies' | 'reparented'>;
+    existingCopyIds: ReadonlySet<string>;
+    exception?: RequestSubtaskExceptionWrite;
+  },
+): Promise<void> {
+  const importRows = collectDoneRecurrenceSubtaskImportRows(options);
+  if (importRows.length > 0) await client.importTasks(importRows);
+  await reparentDoneRecurrenceSubtasks(client, options.subtaskPlan.reparented);
+}
+
+/**
+ * Prepare a Done-recurrence subtask split in one place: batched descendant
+ * load, scope filtering, planning, existing-copy lookup and rollback closure.
+ * Shared by the HTTP POST/PATCH split paths.
+ */
+export async function prepareDoneRecurrenceSubtaskSplit(
+  client: SubtaskPrepareClient,
+  options: {
+    seriesId: string;
+    exceptionId: string;
+    descendantRootIds: string[];
+    scopeCircleId?: string | null;
+    rootScopeId?: string;
+    now: string | number;
+    deleteException: boolean;
+  },
+): Promise<{
+  subtaskPlan: DoneRecurrenceSubtaskPlan<TaskEntity>;
+  existingCopyIds: Set<string>;
+  rollbackSubtasks: () => Promise<boolean>;
+}> {
+  const descendantsByRoot = await fetchTaskDescendantsByRoots(
+    client,
+    options.descendantRootIds,
+  );
+  const { descendantRows, subtaskPlan } = planDoneRecurrenceSubtasks({
+    seriesId: options.seriesId,
+    exceptionId: options.exceptionId,
+    descendantGroups: options.descendantRootIds.map(
+      (rootId) => descendantsByRoot.get(rootId) ?? [],
+    ),
+    scopeCircleId: options.scopeCircleId,
+    rootScopeId: options.rootScopeId,
+    now: options.now,
+  });
+  const existingCopyIds = await loadExistingSubtaskCopyIds(client, [subtaskPlan]);
+  const rollbackSubtasks = createDoneRecurrenceSubtaskRollback(client, {
+    exceptionId: options.exceptionId,
+    deleteException: options.deleteException,
+    subtaskPlan,
+    existingCopyIds,
+    descendantRows,
+  });
+  return { subtaskPlan, existingCopyIds, rollbackSubtasks };
+}
+
+/**
+ * Best-effort rollback for a partially written Done-recurrence subtask split:
+ * remove rows this attempt created and restore the reparented originals.
+ * Shared by the HTTP update and create routes so their rollback guards cannot
+ * drift.
+ */
+export async function rollbackDoneRecurrenceSubtasks(
+  client: SubtaskRollbackClient,
+  options: {
+    exceptionId: string;
+    deleteException: boolean;
+    copies: TaskEntity[];
+    existingCopyIds: ReadonlySet<string>;
+    reparented: TaskEntity[];
+    originalDescendantsById: ReadonlyMap<string, TaskEntity>;
+  },
+): Promise<boolean> {
+  // Restore the reparented originals *before* deleting the occurrence:
+  // deleteTask cascades through descendants, so deleting first would remove
+  // their deeper subtasks and the restore below only brings back direct rows.
+  let restoredOriginals = true;
+  if (options.reparented.length > 0) {
+    try {
+      // A row deleted concurrently has nothing to restore: bulkUpdateTaskParents
+      // reports it as missing and deleting the occurrence next cannot cascade
+      // into it. One batched parent patch replaces 2N serial round-trips.
+      await client.bulkUpdateTaskParents(
+        options.reparented.map((row) => {
+          const original = options.originalDescendantsById.get(row.id) ?? row;
+          return {
+            id: original.id,
+            parentId: original.parentId ?? null,
+            updatedAt: original.updatedAt ?? null,
+          };
+        }),
+      );
+    } catch (error) {
+      restoredOriginals = false;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        `Done-recurrence rollback failed to restore subtasks for ${options.exceptionId}: ${message}`,
+      );
+    }
+  }
+  // Only delete the occurrence once every reparented original is back under
+  // the series template. If the restore failed, the originals (and their
+  // deeper subtrees) still hang off the occurrence and deleting it would
+  // cascade-delete them permanently; leave the row in its repairable state.
+  let exceptionRemoved = true;
+  if (options.deleteException && restoredOriginals) {
+    try {
+      await client.deleteTask(options.exceptionId);
+    } catch {
+      exceptionRemoved = false;
+    }
+  }
+  const copyById = new Map(options.copies.map((copy) => [copy.id, copy]));
+  const childrenByCopyId = new Map<string, string[]>();
+  for (const copy of options.copies) {
+    const parentId = copy.parentId;
+    if (!parentId || !copyById.has(parentId)) continue;
+    const siblings = childrenByCopyId.get(parentId);
+    if (siblings) siblings.push(copy.id);
+    else childrenByCopyId.set(parentId, [copy.id]);
+  }
+  // A pre-existing copy in a subtree forbids cascading from its ancestor.
+  const hasExistingCopyInSubtree = new Set<string>();
+  for (const copy of options.copies) {
+    if (!options.existingCopyIds.has(copy.id)) continue;
+    let ancestor = copyById.get(copy.parentId ?? '');
+    while (ancestor && !hasExistingCopyInSubtree.has(ancestor.id)) {
+      hasExistingCopyInSubtree.add(ancestor.id);
+      ancestor = copyById.get(ancestor.parentId ?? '');
+    }
+  }
+  let copiesRemoved = true;
+  const coveredByCascade = new Set<string>();
+  // New copy subtrees with no pre-existing copy inside: one batched cascading
+  // delete removes all of them (and all their descendants are copies too).
+  const pureCopyRootIds = options.copies
+    .filter(
+      (copy) =>
+        !options.existingCopyIds.has(copy.id) &&
+        !copyById.has(copy.parentId ?? '') &&
+        !hasExistingCopyInSubtree.has(copy.id),
+    )
+    .map((copy) => copy.id);
+  if (pureCopyRootIds.length > 0) {
+    try {
+      await client.bulkDeleteTasks(pureCopyRootIds);
+      for (const rootId of pureCopyRootIds) {
+        const subtree = [rootId];
+        for (let index = 0; index < subtree.length; index++) {
+          if (coveredByCascade.has(subtree[index])) continue;
+          coveredByCascade.add(subtree[index]);
+          for (const childId of childrenByCopyId.get(subtree[index]) ?? []) {
+            subtree.push(childId);
+          }
+        }
+      }
+    } catch {
+      copiesRemoved = false;
+    }
+  }
+  // Remaining copies (mixed with pre-existing ones, or whose cascading delete
+  // failed) are removed deepest-first. deleteTask cascades through every
+  // descendant, so an ancestor of a pre-existing copy must be skipped too:
+  // deleting it after its surviving child would still remove that child.
+  for (const copy of [...options.copies].reverse()) {
+    if (options.existingCopyIds.has(copy.id)) continue;
+    if (coveredByCascade.has(copy.id)) continue;
+    if (hasExistingCopyInSubtree.has(copy.id)) {
+      // Cleanup is incomplete: report it so callers keep the recoverable state
+      // instead of treating the rollback as a clean removal.
+      copiesRemoved = false;
+      continue;
+    }
+    try {
+      await client.deleteTask(copy.id);
+    } catch {
+      copiesRemoved = false;
+    }
+  }
+  return restoredOriginals && exceptionRemoved && copiesRemoved;
+}
+
+/**
+ * Build the rollback closure for one Done-recurrence split. Shared by the HTTP
+ * update and create routes so both derive the original descendant map and
+ * rollback arguments identically.
+ */
+export function createDoneRecurrenceSubtaskRollback(
+  client: SubtaskRollbackClient,
+  options: {
+    exceptionId: string;
+    deleteException: boolean;
+    subtaskPlan: Pick<DoneRecurrenceSubtaskPlan<TaskEntity>, 'copies' | 'reparented'>;
+    existingCopyIds: ReadonlySet<string>;
+    descendantRows: TaskEntity[];
+  },
+): () => Promise<boolean> {
+  const originalDescendantsById = new Map(
+    options.descendantRows.map((row) => [row.id, row]),
+  );
+  return () =>
+    rollbackDoneRecurrenceSubtasks(client, {
+      exceptionId: options.exceptionId,
+      deleteException: options.deleteException,
+      copies: options.subtaskPlan.copies,
+      existingCopyIds: options.existingCopyIds,
+      reparented: options.subtaskPlan.reparented,
+      originalDescendantsById,
+    });
+}
+
+/**
+ * Shared cleanup for a failed split attempt: roll the subtask split back and,
+ * only when cleanup succeeded, restore the pre-split row or remove the series
+ * template the attempt created. If cleanup failed the caller leaves the
+ * pending row (or the created template) recoverable instead of dropping the
+ * recurrence rule or orphaning rows.
+ */
+export async function rollbackDoneRecurrenceSplitAttempt(
+  client: Pick<DbClient, 'updateTask' | 'deleteTask'>,
+  options: {
+    rollbackSubtasks: () => Promise<boolean>;
+    restoreTask?: { id: string; row: TaskEntity };
+    deleteTemplateId?: string;
+  },
+): Promise<void> {
+  const rolledBack = await options.rollbackSubtasks();
+  if (!rolledBack) return;
+  if (options.restoreTask) {
+    await client
+      .updateTask(options.restoreTask.id, {
+        ...options.restoreTask.row,
+      } as Partial<TaskEntity>)
+      .catch(() => undefined);
+  }
+  if (options.deleteTemplateId) {
+    await client.deleteTask(options.deleteTemplateId).catch(() => undefined);
+  }
 }

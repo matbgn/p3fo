@@ -182,7 +182,14 @@ export const tasksToEntities = (tasks: readonly Task[]): TaskEntity[] => {
  * @param tasks - Array of Task objects with potentially stale children arrays
  * @returns New array of Task objects with children recomputed from parentId
  */
-export const recomputeChildrenFromParentId = (tasks: Task[]): Task[] => {
+export const recomputeChildrenFromParentId = (
+    tasks: Task[],
+    options?: {
+        excludeDeleted?: boolean;
+        /** Optional parent/child predicate for filtering the derived links. */
+        includeChild?: (child: Task, parent: Task) => boolean;
+    },
+): Task[] => {
     const taskMap: { [id: string]: Task } = {};
 
     // First pass: reset children to empty, map by id
@@ -192,7 +199,9 @@ export const recomputeChildrenFromParentId = (tasks: Task[]): Task[] => {
 
     // Second pass: populate children from parentId
     tasks.forEach(task => {
+        if (options?.excludeDeleted && task.deletedAt != null) return;
         if (task.parentId && taskMap[task.parentId]) {
+            if (options?.includeChild && !options.includeChild(task, taskMap[task.parentId])) return;
             taskMap[task.parentId].children!.push(task.id);
         }
     });

@@ -20,7 +20,17 @@ import {
   repairDateKey,
   ruleSummary,
 } from './engine';
-import { isOwnedOccurrence, isSeriesStopTransition, resolveDoneRecurrenceAnchor, resolveDoneRecurrenceCompletion } from './done-series';
+import {
+  collectCloneableDescendants,
+  collectLiveDescendants,
+  doneRecurrenceSubtaskPlan,
+  isOwnedOccurrence,
+  isSeriesStopTransition,
+  planDoneRecurrenceSubtaskSplit,
+  resolveDoneRecurrenceAnchor,
+  resolveDoneRecurrenceCompletion,
+  subtaskCopyId,
+} from './done-series';
 import type { Task } from '@/hooks/useTasks';
 
 function makeSeries(overrides: Partial<Task> = {}): Task {
@@ -914,3 +924,242 @@ describe('stopping a series template', () => {
     expect(isOwnedOccurrence(occurrence, 's', '2026-03-09')).toBe(false);
   });
 });
+
+describe('a done task\'s subtasks when it is given a rule', () => {
+  function subtask(overrides: Partial<Task> & { id: string; parentId: string | null }): Task {
+    return makeSeries({
+      title: overrides.id,
+      triageStatus: 'Backlog',
+      recurrence: null,
+      seriesId: null,
+      occurrenceDate: null,
+      ...overrides,
+    });
+  }
+
+  const doneAt = new Date(2026, 11, 28, 12, 0, 0, 0).getTime();
+  const children: Task[] = [
+    subtask({ id: 'a', parentId: 'haircut', title: 'Brush', triageStatus: 'Done', completedAt: doneAt }),
+    subtask({ id: 'b', parentId: 'haircut', title: 'Rinse', triageStatus: 'Backlog' }),
+    subtask({ id: 'a1', parentId: 'a', title: 'Brush teeth', triageStatus: 'Done', completedAt: doneAt }),
+    subtask({ id: 'd', parentId: 'haircut', title: 'Deleted', deletedAt: 1 }),
+    subtask({ id: 'd1', parentId: 'd', title: 'Deleted child' }),
+  ];
+
+  it('collects only live descendants of the task', () => {
+    const descendants = collectLiveDescendants(children, 'haircut');
+    expect(descendants.map((item) => item.id)).toEqual(['a', 'b', 'a1']);
+  });
+
+  it('excludes nested recurrence/series roots and their subtrees from occurrence clones', () => {
+    const nested: Task[] = [
+      ...children,
+      subtask({
+        id: 'active',
+        parentId: 'haircut',
+        title: 'Active nested series',
+        triageStatus: 'Ready',
+        recurrence: { freq: 'daily' } as unknown as Task['recurrence'],
+      }),
+      subtask({ id: 'active1', parentId: 'active', title: 'Nested checklist' }),
+      subtask({
+        id: 'occ',
+        parentId: 'haircut',
+        title: 'Nested occurrence',
+        seriesId: 'other-series',
+        occurrenceDate: '2026-12-18',
+      }),
+      subtask({ id: 'occ1', parentId: 'occ', title: 'Occurrence child' }),
+    ];
+    expect(collectCloneableDescendants(nested, 'haircut').map((item) => item.id)).toEqual([
+      'a',
+      'b',
+      'a1',
+    ]);
+  });
+
+  it('plans split subtasks through the shared scope/group composition', () => {
+    const scoped = [
+      subtask({ id: 'a', parentId: 'haircut', scopeCircleId: 'root' }),
+      subtask({ id: 'b', parentId: 'haircut', scopeCircleId: 'other' }),
+    ];
+    const { descendantRows, subtaskPlan } = planDoneRecurrenceSubtaskSplit({
+      seriesId: 'haircut',
+      exceptionId: 'haircut:2026-12-19',
+      descendantGroups: [scoped],
+      splitScope: 'root',
+      normalizeScope: (scope) => scope ?? 'root',
+      now: 1234,
+    });
+    expect(descendantRows.map((item) => item.id)).toEqual(['a']);
+    expect(subtaskPlan.copies.map((item) => item.id)).toEqual([
+      subtaskCopyId('haircut', 'a'),
+    ]);
+  });
+
+  it('moves the checked checklist to the Done occurrence and leaves unchecked copies on the template', () => {
+    const now = 1234;
+    const descendants = collectLiveDescendants(children, 'haircut');
+    const plan = doneRecurrenceSubtaskPlan('haircut', 'haircut:2026-12-19', descendants, now);
+
+    expect(plan.exceptionChildren).toEqual(['a', 'b']);
+    expect(plan.seriesChildren).toEqual([
+      subtaskCopyId('haircut', 'a'),
+      subtaskCopyId('haircut', 'b'),
+    ]);
+
+    expect(plan.reparented).toMatchObject([
+      { id: 'a', parentId: 'haircut:2026-12-19', triageStatus: 'Done', completedAt: doneAt, updatedAt: now },
+      { id: 'b', parentId: 'haircut:2026-12-19', triageStatus: 'Backlog', updatedAt: now },
+    ]);
+
+    const copiesById = new Map(plan.copies.map((item) => [item.id, item]));
+    expect(copiesById.get(subtaskCopyId('haircut', 'a'))).toMatchObject({
+      id: subtaskCopyId('haircut', 'a'),
+      parentId: 'haircut',
+      triageStatus: 'Backlog',
+      completedAt: undefined,
+      children: [subtaskCopyId('haircut', 'a1')],
+      seriesId: null,
+      recurrence: null,
+      timer: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(copiesById.get(subtaskCopyId('haircut', 'b'))).toMatchObject({
+      parentId: 'haircut',
+      triageStatus: 'Backlog',
+      completedAt: undefined,
+      children: [],
+    });
+    expect(copiesById.get(subtaskCopyId('haircut', 'a1'))).toMatchObject({
+      parentId: subtaskCopyId('haircut', 'a'),
+      triageStatus: 'Backlog',
+      completedAt: undefined,
+      children: [],
+    });
+  });
+
+  it('is deterministic across client and server splits', () => {
+    expect(subtaskCopyId('series', 'child')).toBe(
+      subtaskCopyId('series', 'child'),
+    );
+    const first = doneRecurrenceSubtaskPlan('series', 'series:2026-12-19', children, '2026-12-28T00:00:00.000Z');
+    const second = doneRecurrenceSubtaskPlan('series', 'series:2026-12-19', children, '2026-12-28T00:00:00.000Z');
+    expect(first).toEqual(second);
+  });
+
+  it('is a no-op when the done task has no subtasks', () => {
+    expect(doneRecurrenceSubtaskPlan('haircut', 'haircut:2026-12-19', [], 1)).toEqual({
+      reparented: [],
+      copies: [],
+      seriesChildren: [],
+      exceptionChildren: [],
+    });
+  });
+
+  it('re-plans an interrupted split from the original checklist without duplicating copies', () => {
+    const now = 1234;
+    const exceptionId = 'haircut:2026-12-19';
+    const initial = doneRecurrenceSubtaskPlan(
+      'haircut',
+      exceptionId,
+      collectLiveDescendants(children, 'haircut'),
+      now,
+    );
+    // Simulate a crash after the occurrence, reparented originals and copies
+    // were written but before the series template was updated.
+    const partialRows: Task[] = [
+      ...initial.reparented,
+      ...children.filter((item) => item.id === 'a1').map((item) => ({ ...item })),
+      ...initial.copies,
+    ];
+    const retried = doneRecurrenceSubtaskPlan(
+      'haircut',
+      exceptionId,
+      partialRows,
+      now,
+    );
+
+    expect(retried.exceptionChildren).toEqual(initial.exceptionChildren);
+    expect(retried.seriesChildren).toEqual(initial.seriesChildren);
+    expect(retried.reparented.map((item) => item.id)).toEqual(
+      initial.reparented.map((item) => item.id),
+    );
+    expect(retried.copies.map((item) => item.id).sort()).toEqual(
+      initial.copies.map((item) => item.id).sort(),
+    );
+    expect(
+      retried.copies.every((item) => item.id.endsWith('--subtask--haircut')),
+    ).toBe(true);
+  });
+
+  it('does not consume a nested split candidate subtree in an ancestor plan', () => {
+    const nested: Task[] = [
+      subtask({ id: 'a', parentId: 'haircut', title: 'Brush', triageStatus: 'Done' }),
+      subtask({
+        id: 'c',
+        parentId: 'haircut',
+        title: 'Recurring child',
+        triageStatus: 'Done',
+        recurrence: { freq: 'daily' } as unknown as Task['recurrence'],
+      }),
+      subtask({ id: 'c1', parentId: 'c', title: 'Child of recurring child' }),
+    ];
+    const plan = doneRecurrenceSubtaskPlan(
+      'haircut',
+      'haircut:2026-12-19',
+      nested,
+      1234,
+    );
+
+    expect(plan.exceptionChildren).toEqual(['a']);
+    expect(plan.seriesChildren).toEqual([subtaskCopyId('haircut', 'a'), 'c']);
+    expect(plan.reparented.map((item) => item.id)).toEqual(['a']);
+    expect(plan.copies.map((item) => item.id)).toEqual([
+      subtaskCopyId('haircut', 'a'),
+    ]);
+  });
+
+  it('does not reparent or clone a nested active series template or occurrence', () => {
+    const nested: Task[] = [
+      subtask({ id: 'a', parentId: 'haircut', title: 'Brush' }),
+      subtask({
+        id: 'active',
+        parentId: 'haircut',
+        title: 'Active nested series',
+        triageStatus: 'Ready',
+        recurrence: { freq: 'daily' } as unknown as Task['recurrence'],
+      }),
+      subtask({ id: 'active1', parentId: 'active', title: 'Nested checklist' }),
+      subtask({
+        id: 'occ',
+        parentId: 'haircut',
+        title: 'Nested occurrence',
+        triageStatus: 'Done',
+        recurrence: null,
+        seriesId: 'other-series',
+        occurrenceDate: '2026-12-18',
+      }),
+      subtask({ id: 'occ1', parentId: 'occ', title: 'Occurrence child' }),
+    ];
+    const plan = doneRecurrenceSubtaskPlan(
+      'haircut',
+      'haircut:2026-12-19',
+      nested,
+      1234,
+    );
+
+    expect(plan.reparented.map((item) => item.id)).toEqual(['a']);
+    expect(plan.copies.map((item) => item.id)).toEqual([
+      subtaskCopyId('haircut', 'a'),
+    ]);
+    expect(plan.seriesChildren).toEqual([
+      subtaskCopyId('haircut', 'a'),
+      'active',
+      'occ',
+    ]);
+    expect(plan.exceptionChildren).toEqual(['a']);
+  });
+});
+
