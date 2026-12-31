@@ -266,7 +266,8 @@ docker-build version="$(git-sv cv)":
   echo "Building p3fo docker image with version {{version}}..."
 
   image_ref="{{DOCKER_IMAGE_NAME}}:{{version}}"
-  LAST_P3FO_HASH="$(docker image inspect --format '{{{{.Id}}}}' "$image_ref" 2>/dev/null | head -n 1)"
+  archive_zst=~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst
+  LAST_P3FO_HASH="$(docker image inspect --format '{{{{.Id}}' "$image_ref" 2>/dev/null | head -n 1)"
   echo "Last p3fo hash: $LAST_P3FO_HASH"
 
   # Build with version tag. The Sentry SDK is lazy-loaded after first paint;
@@ -278,28 +279,28 @@ docker-build version="$(git-sv cv)":
     --build-arg "VITE_SENTRY_TRACES_SAMPLE_RATE=${VITE_SENTRY_TRACES_SAMPLE_RATE:-}" \
     -t "{{DOCKER_IMAGE_NAME}}":"{{version}}" .
 
-  P3FO_CHANGED="$(docker image inspect --format '{{{{.Id}}}}' "$image_ref" 2>/dev/null | head -n 1)"
+  P3FO_CHANGED="$(docker image inspect --format '{{{{.Id}}' "$image_ref" 2>/dev/null | head -n 1)"
   echo "New p3fo hash: $P3FO_CHANGED"
 
-  if [ "$LAST_P3FO_HASH" != "$P3FO_CHANGED" ] && [ -n "$P3FO_CHANGED" ]; then
+  if [ -n "$P3FO_CHANGED" ] && { [ "$LAST_P3FO_HASH" != "$P3FO_CHANGED" ] || [ ! -f "$archive_zst" ]; }; then
     echo "Tagging p3fo docker image with version {{version}}..."
     docker tag "$image_ref" "{{DOCKER_IMAGE_NAME}}:latest"
     echo "Saving p3fo docker image to compressed tar file (zstd)..."
     docker save "{{DOCKER_IMAGE_NAME}}":"{{version}}" \
-      | zstd -T0 -3 -q -f -o ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst
+      | zstd -T0 -3 -q -f -o "$archive_zst"
     rm -f ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar
-    echo "Compressed tar file created: ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst ($(du -h --apparent-size ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst | cut -f1))"
+    echo "Compressed tar file created: $archive_zst ($(du -h --apparent-size "$archive_zst" | cut -f1))"
   else
     echo "p3fo docker image has not changed"
     # Migrate an existing uncompressed archive once, so repeated deploys also
     # benefit from the smaller upload.
-    if [ ! -f ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst ] \
+    if [ ! -f "$archive_zst" ] \
        && [ -f ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar ]; then
       echo "Compressing existing p3fo.tar (one-off migration)..."
-      zstd -T0 -3 -q -f -o ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst \
+      zstd -T0 -3 -q -f -o "$archive_zst" \
         ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar
       rm -f ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar
-      echo "Compressed tar file created: ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst ($(du -h --apparent-size ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst | cut -f1))"
+      echo "Compressed tar file created: $archive_zst ($(du -h --apparent-size "$archive_zst" | cut -f1))"
     fi
   fi
 
