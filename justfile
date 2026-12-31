@@ -265,10 +265,9 @@ docker-build version="$(git-sv cv)":
 
   echo "Building p3fo docker image with version {{version}}..."
 
-  LAST_P3FO_HASH="$(docker images --format '{{{{.ID}}' p3fo)"
+  image_ref="{{DOCKER_IMAGE_NAME}}:{{version}}"
+  LAST_P3FO_HASH="$(docker image inspect --format '{{{{.Id}}}}' "$image_ref" 2>/dev/null | head -n 1)"
   echo "Last p3fo hash: $LAST_P3FO_HASH"
-  LAST_P3FO_VERSION="$(docker images --format '{{{{.Tag}}' '{{DOCKER_IMAGE_NAME}}' | sort -V | tail -n 1)"
-  echo "Last p3fo version: $LAST_P3FO_VERSION"
 
   # Build with version tag. The Sentry SDK is lazy-loaded after first paint;
   # set VITE_SENTRY_DSN in the environment to embed the Rustrak/Sentry DSN in
@@ -279,13 +278,12 @@ docker-build version="$(git-sv cv)":
     --build-arg "VITE_SENTRY_TRACES_SAMPLE_RATE=${VITE_SENTRY_TRACES_SAMPLE_RATE:-}" \
     -t "{{DOCKER_IMAGE_NAME}}":"{{version}}" .
 
-  P3FO_CHANGED="$(docker images --format '{{{{.ID}}' p3fo)"
+  P3FO_CHANGED="$(docker image inspect --format '{{{{.Id}}}}' "$image_ref" 2>/dev/null | head -n 1)"
   echo "New p3fo hash: $P3FO_CHANGED"
 
-  if [ "$LAST_P3FO_HASH" != "$P3FO_CHANGED" ] || [ "$LAST_P3FO_VERSION" != "{{version}}" ]; then
+  if [ "$LAST_P3FO_HASH" != "$P3FO_CHANGED" ] && [ -n "$P3FO_CHANGED" ]; then
     echo "Tagging p3fo docker image with version {{version}}..."
-    # docker tag is already done above, but ensuring latest is updated
-    docker tag p3fo:latest p3fo:latest
+    docker tag "$image_ref" "{{DOCKER_IMAGE_NAME}}:latest"
     echo "Saving p3fo docker image to compressed tar file (zstd)..."
     docker save "{{DOCKER_IMAGE_NAME}}":"{{version}}" \
       | zstd -T0 -3 -q -f -o ~/Dev/itpark/infrastructure-as-code/ansible/dist/p3fo.tar.zst
