@@ -32,9 +32,7 @@ a pass/fail report.
 5. Starts a Yjs observer that counts task-map updates and bytes.
 6. Runs Locust with creator, mover, assigner, reader, mixed, or timetable
    personas.
-7. Collects OpenTelemetry spans from ClickHouse (backend HTTP, frontend HTTP,
-   React commits, browser long tasks) and combines them with the browser probe.
-8. Writes `bench/results/<run-id>/report.md`, `summary.json`, Locust CSV/HTML,
+7. Writes `bench/results/<run-id>/report.md`, `summary.json`, Locust CSV/HTML,
    server/frontend logs, the raw probe JSON, and timetable integrity metrics.
 
 The browser probe now measures the load **from navigation start**, before it
@@ -48,24 +46,18 @@ first-paint problems could not show up in the bench.
 - `sqlite3` (falls back to a file copy if missing)
 - `google-chrome` for `--browser` (override with `CHROME_BIN`)
 - A production `dist/` for `just bench-first-paint-3g` (run `just build` first);
-  it emulates the network locally and does not need a deployed URL or ClickHouse
+  it emulates the network locally and does not need a deployed URL
 - `pnpm build` works for `--production` (it builds both the frontend and the
   compiled server)
-- The HyperDX stack for OTel collection (`just dev-otel`), or `--no-otel`
-- The stack binds p3fo-specific host ports: OTLP HTTP `14318`, ClickHouse `18123`, HyperDX UI `18088`
 - Python packages `websockets` and `requests` for the browser probe/Locust
 
-When the OTel stack is expected but unreachable, the OTel-dependent gates
-(`Worst render p95`, `Frontend GET p95`) fail instead of passing silently.
 `just tests` skips the load bench with a warning when its prerequisites are
-missing; `just pre-commit` does not. It starts the ClickHouse/OTel compose
-stack if needed, then fails if `locust`, Chrome, ClickHouse, or the OTel
-collector still cannot be reached.
+missing; `just pre-commit` fails if `locust` or Chrome cannot be found.
 
-The React profiler only records commits of 16 ms or more. If the frontend HTTP
-spans prove the SDK is alive but the render list is empty, the gate reports
-`no commit >= 16 ms` and passes; a completely empty frontend telemetry set
-still fails.
+The bench disables Sentry telemetry so runs stay self-contained. Span-level
+gates from the former OpenTelemetry/ClickHouse stack (`Worst render p95`,
+`Frontend GET p95`) were removed; browser paint, frame pacing, long tasks and
+API latency gates remain.
 
 ## Usage
 
@@ -126,7 +118,6 @@ any of them fails.
 | Lost timer entry rate | 1 % of successful starts |
 
 Override with `--max-api-p95-ms`, `--max-error-rate`,
-`--max-render-p95-ms`, `--max-frontend-get-p95-ms`,
 `--max-frame-p99-ms`, `--max-long-tasks-per-min`, `--max-fcp-ms`,
 `--max-board-ready-ms`, `--max-initial-transfer-mb`,
 `--max-bundle-compression-ratio`, `--max-timetable-p95-ms`, and
@@ -150,12 +141,11 @@ echo $?   # non-zero
 # Green: every check in the report is PASS and the exit code is zero.
 ```
 
-Before the fixes, the code was red on the p9* gates: frame p99 (~117 ms vs
-25 ms), long tasks (~159/min vs 10), frontend GET p95 (~135 ms vs 50 ms), and
-React commit p95 (~60 ms vs 33 ms). API p95 and error rate passed, which
-isolated the failure to the client. After the fixes, three consecutive 25-user
-runs pass all gates (API p95 13-14 ms, render p95 18-19 ms, frontend GET p95
-5.9-22.1 ms, frame p99 16.8 ms, 0 long tasks/min).
+Before the fixes, the code was red on the paint gates: frame p99 was ~117 ms
+(vs 25 ms) and long tasks ~159/min (vs 10), while API p95 and error rate
+passed, which isolated the failure to the client. After the fixes, consecutive
+25-user runs passed all remaining gates (API p95 13-14 ms, frame p99 16.8 ms,
+0 long tasks/min).
 
 The gate is load-aware. Paint gates are noisier at low load (1-user frame p99
 ranged from 33 ms to 83 ms across runs), so use 25 users for a stable signal and
@@ -170,10 +160,10 @@ comparison, let each run create a new timestamped directory and diff the
 
 Measured on this machine with the isolated snapshot and an unfiltered board:
 
-| Run | Users | API p95 | React commit p95 | Frame p99 | Long tasks/min |
-|---|---|---|---|---|---|
-| Pre-fix | 8 | 14 ms | ~60 ms | 116.6 ms | 159 |
-| Post-fix | 25 | 13-14 ms | 18-19 ms | 16.8 ms | 0 |
+| Run | Users | API p95 | Frame p99 | Long tasks/min |
+|---|---|---|---|---|
+| Pre-fix | 8 | 14 ms | 116.6 ms | 159 |
+| Post-fix | 25 | 13-14 ms | 16.8 ms | 0 |
 
 The API stayed flat while paint degraded with the number of concurrent editors,
 which confirmed the client-side diagnosis. Use these numbers only as a
@@ -183,14 +173,12 @@ to a different host.
 ## Interpreting the results
 
 - **API p95 low, frame p99 high** → the server is fine and the jank is client
-  rendering. Look at `react.render: Root-App` count/avg and the long-task list.
-  This was the P3FO failure mode before the fixes: every task update triggered
-  a `tasksChanged` event that re-rendered the board and every mounted card.
+  rendering. Look at the browser probe's long-task and paint data (and the
+  `react.render` spans in Rustrak when telemetry is enabled). This was the
+  P3FO failure mode before the fixes: every task update triggered a
+  `tasksChanged` event that re-rendered the board and every mounted card.
 - **API p95 high, frame p99 low** → backend or database contention; compare
-  `PATCH`/`GET` backend spans with Locust response times.
-- **Frontend HTTP p95 much higher than backend p95** → browser connection
-  queueing or the Vite dev proxy, typically at page load when many cards fetch
-  their votes at once.
+  Locust endpoint timings with the server log.
 - **Yjs events/s high with large update bytes** → fan-out volume. A single task
   object is re-broadcast as a full map value, so update bytes grow with task
   size and the number of mutations.
@@ -282,11 +270,6 @@ after the new shell loads. For an emergency purge (for example a CDN that
 ignores the origin headers), purge the CDN/Caddy cache or change the asset
 hash/build version.
 
-Production runs use `--no-otel` by default in `just bench-production`: the
-production Express server does not proxy the frontend's `/v1/traces` export
-(Vite does in dev), so frontend React-commit spans are unavailable there until
-that route is wired. The backend still exports OTel spans when enabled.
-
 ## Network profiles
 
 `--network` uses Chrome DevTools network emulation. Available profiles:
@@ -338,7 +321,4 @@ network-path work.
 - Dev-server runs include Vite module compilation and unbundled source. Use
   `--production` for authoritative paint numbers; the dev timetable run can
   show multi-second frames that do not reproduce against the production bundle.
-- Bench telemetry uses per-run service names
-  (`p3fo-bench-<run-id>` / `p3fo-bench-<run-id>-frontend`) so live sessions do
-  not contaminate the OTel queries.
 - `bench/results/` is intentionally ignored by git.

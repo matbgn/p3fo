@@ -1,9 +1,9 @@
 import React, { memo } from "react";
-import { otelProfilerCallback } from "@/telemetry";
+import { telemetryProfilerCallback } from "@/telemetry";
 
 /**
  * Wrap a component with React.Profiler so every mount/update is emitted
- * as an OpenTelemetry span (`react.render: <ComponentName>`).
+ * as a telemetry span (`react.render: <ComponentName>`).
  *
  * Usage:
  *   import { withProfiler } from "@/components/WithProfiler";
@@ -19,7 +19,7 @@ export function withProfiler<P extends Record<string, unknown>>(
   const ProfilerWrapper: React.FC<P> = (props) => {
     const id = displayName ?? (Component.displayName || Component.name || "Unknown");
     return (
-      <React.Profiler id={id} onRender={otelProfilerCallback}>
+      <React.Profiler id={id} onRender={telemetryProfilerCallback}>
         <Component {...props} />
       </React.Profiler>
     );

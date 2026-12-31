@@ -1,0 +1,19 @@
+services:
+  rustrak:
+    image: rustrak/rustrak-server:latest
+    container_name: p3fo-rustrak
+    ports:
+      # Local development only: never expose the dev instance beyond loopback.
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - rustrak_data:/data
+    environment:
+      # No committed defaults: `just dev-rustrak` generates and persists these
+      # in the gitignored .env.rustrak file, or set them explicitly.
+      - SESSION_SECRET_KEY=${RUSTRAK_SESSION_SECRET_KEY:?Set RUSTRAK_SESSION_SECRET_KEY (use 'just dev-rustrak' or openssl rand -hex 32)}
+      - CREATE_SUPERUSER=${RUSTRAK_CREATE_SUPERUSER:?Set RUSTRAK_CREATE_SUPERUSER (use 'just dev-rustrak' or email/password)}
+      - RUSTRAK_TELEMETRY=off
+    restart: unless-stopped
+
+volumes:
+  rustrak_data:

@@ -67,10 +67,6 @@ export default defineConfig(({ mode }) => {
             if (id.includes('node_modules/react-big-calendar') || id.includes('node_modules/moment') || id.includes('node_modules/date-fns')) {
               return 'calendar-vendor';
             }
-            // OpenTelemetry SDK — only loaded when VITE_OTEL_ENABLED=true
-            if (id.includes('node_modules/@opentelemetry')) {
-              return 'otel-vendor';
-            }
             return undefined;
           },
         },
@@ -95,11 +91,6 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: process.env.API_TARGET || 'http://localhost:5172',
           changeOrigin: true,
-        },
-        '/v1/traces': {
-          target: process.env.OTEL_COLLECTOR_URL || 'http://localhost:14318',
-          changeOrigin: true,
-          rewrite: (path) => path,
         },
       },
     },

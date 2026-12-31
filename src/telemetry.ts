@@ -1,32 +1,48 @@
 // src/telemetry.ts
-// Public API for OpenTelemetry instrumentation.
+// Public API for frontend telemetry (Sentry SDK → self-hosted Rustrak).
 //
 // IMPORTANT: This module must stay LIGHTWEIGHT — it is imported synchronously
 // by main.tsx, App.tsx, TaskBoard.tsx, and (transitively) collaboration.ts
-// before React's first paint. The heavy @opentelemetry/* SDK is loaded
-// lazily ONLY when VITE_OTEL_ENABLED === 'true', and even then deferred until
-// after first paint via requestIdleCallback.
+// before React's first paint. The heavy @sentry/react SDK is loaded lazily
+// ONLY when VITE_SENTRY_DSN is set, and even then deferred until after first
+// paint via requestIdleCallback.
 //
 // When telemetry is disabled (the production default), every export here is a
 // zero-cost no-op so the critical render path is unaffected.
 
-import type { Tracer } from '@opentelemetry/api';
+/** Whether the Sentry SDK should be loaded at all. */
+export const isTelemetryEnabled: boolean =
+  typeof import.meta.env.VITE_SENTRY_DSN === 'string' &&
+  import.meta.env.VITE_SENTRY_DSN.trim().length > 0 &&
+  !(
+    typeof window !== 'undefined' &&
+    (window as unknown as { __P3FO_DISABLE_TELEMETRY__?: boolean })
+      .__P3FO_DISABLE_TELEMETRY__ === true
+  );
 
-/** Whether the OTel SDK should be loaded at all. */
-export const isOtelEnabled: boolean =
-  import.meta.env.VITE_OTEL_ENABLED === 'true';
+export const SPAN_STATUS_ERROR = 2 as const;
+
+export interface TelemetrySpan {
+  end: (timestamp?: Date | number) => void;
+  setStatus: (status: { code: 0 | 1 | 2; message?: string }) => void;
+  recordException: (exception: unknown) => void;
+  addEvent: (name: string, attributes?: Record<string, unknown>) => void;
+  setAttributes: (attrs: Record<string, unknown>) => void;
+}
+
+export interface TelemetryTracer {
+  startSpan: (
+    name: string,
+    options?: {
+      attributes?: Record<string, unknown>;
+      startTime?: Date;
+    },
+  ) => TelemetrySpan;
+}
 
 // ── No-op stubs (used when disabled, or before the real SDK loads) ──────────
 
-interface NoopSpan {
-  end: (_timestamp?: unknown) => void;
-  setStatus: (_status: unknown) => void;
-  recordException: (_exception: unknown) => void;
-  addEvent: (_name: string, _attributes?: unknown) => void;
-  setAttributes: (_attrs: unknown) => void;
-}
-
-const noopSpan: NoopSpan = {
+const noopSpan: TelemetrySpan = {
   end: () => {},
   setStatus: () => {},
   recordException: () => {},
@@ -34,15 +50,15 @@ const noopSpan: NoopSpan = {
   setAttributes: () => {},
 };
 
-const noopTracer: Tracer = {
-  startSpan: () => noopSpan as never,
-} as unknown as Tracer;
+const noopTracer: TelemetryTracer = {
+  startSpan: () => noopSpan,
+};
 
 // ── Live exports ────────────────────────────────────────────────────────────
 // `export let` gives us live ES-module bindings so consumers (yjs-telemetry.ts)
 // pick up the real tracer once the SDK finishes loading.
 
-export let tracer: Tracer = noopTracer;
+export let tracer: TelemetryTracer = noopTracer;
 export let provider: unknown = null;
 
 // The real profiler callback, swapped in once the SDK loads.
@@ -60,9 +76,9 @@ let realProfilerCallback:
 /**
  * React Profiler callback — no-op when telemetry is disabled or before the
  * SDK has finished loading. Usage:
- *   <Profiler id="MyComponent" onRender={otelProfilerCallback}>
+ *   <Profiler id="MyComponent" onRender={telemetryProfilerCallback}>
  */
-export function otelProfilerCallback(
+export function telemetryProfilerCallback(
   id: string,
   phase: 'mount' | 'update',
   actualDuration: number,
@@ -78,23 +94,23 @@ export function otelProfilerCallback(
 
 // ── Lazy SDK initialisation ─────────────────────────────────────────────────
 
-if (isOtelEnabled && typeof window !== 'undefined') {
-  const loadOtel = () => {
-    import('./otel-init')
+if (isTelemetryEnabled && typeof window !== 'undefined') {
+  const loadTelemetry = () => {
+    import('./sentry-init')
       .then((mod) => {
         tracer = mod.tracer;
         provider = mod.provider;
-        realProfilerCallback = mod.otelProfilerCallback;
+        realProfilerCallback = mod.telemetryProfilerCallback;
       })
       .catch((err) => {
-        console.warn('[Telemetry] Failed to load OpenTelemetry SDK:', err);
+        console.warn('[Telemetry] Failed to load Sentry SDK:', err);
       });
   };
 
   // Defer until the browser is idle so first paint is never blocked.
   if ('requestIdleCallback' in window) {
-    (window as unknown as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(loadOtel);
+    (window as unknown as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(loadTelemetry);
   } else {
-    setTimeout(loadOtel, 2000);
+    setTimeout(loadTelemetry, 2000);
   }
 }

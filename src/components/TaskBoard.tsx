@@ -2,7 +2,7 @@ import React, { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { otelProfilerCallback } from "@/telemetry";
+import { telemetryProfilerCallback } from "@/telemetry";
 import { Input } from "@/components/ui/input";
 import { Plus, CornerDownRight, FolderTree, Printer, Filter, ChevronDown, ChevronRight, PlusCircle, MinusCircle } from "lucide-react";
 import { FilterControls, Filters } from "./FilterControls";
@@ -636,7 +636,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
   );
 
   return (
-    <React.Profiler id="TaskBoard" onRender={otelProfilerCallback}>
+    <React.Profiler id="TaskBoard" onRender={telemetryProfilerCallback}>
     <FocusModeOverlay>
     <div className="w-full h-full flex flex-col">
       {isFocusMode && (

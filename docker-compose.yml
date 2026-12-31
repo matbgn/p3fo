@@ -4,6 +4,9 @@ services:
       context: .
       args:
         - VITE_BASE_URL=${VITE_BASE_URL:-/}
+        - VITE_SENTRY_DSN=${VITE_SENTRY_DSN:-}
+        - VITE_SENTRY_ENVIRONMENT=${VITE_SENTRY_ENVIRONMENT:-production}
+        - VITE_SENTRY_TRACES_SAMPLE_RATE=${VITE_SENTRY_TRACES_SAMPLE_RATE:-}
     container_name: p3fo
     ports:
       - "5173:5173"
@@ -39,6 +42,11 @@ services:
       - P3FO_DEMO_OPEN_OWNER=${P3FO_DEMO_OPEN_OWNER}
       # Optional shared API key for `/mcp`.
       - P3FO_API_KEY=${P3FO_API_KEY}
+      # Sentry-compatible telemetry endpoint (self-hosted Rustrak). Leave unset
+      # to keep server-side telemetry disabled.
+      - SENTRY_DSN=${SENTRY_DSN}
+      - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-production}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-}
     volumes:
       - p3fo_data:/home/nonroot/data
     healthcheck:

@@ -1,8 +1,8 @@
 """P3FO load bench orchestrator.
 
 Creates an isolated SQLite snapshot, starts the backend (and optionally the
-Vite frontend plus a headless Chrome paint probe), runs Locust, collects
-OpenTelemetry spans from ClickHouse, and writes a repeatable report.
+Vite frontend plus a headless Chrome paint probe), runs Locust, and writes a
+repeatable report.
 
 Examples:
     python3 bench/orchestrator.py --users 10 --duration 30
@@ -28,14 +28,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 BENCH = REPO / "bench"
 RESULTS = BENCH / "results"
-
-# The browser probe's BatchSpanProcessor exports on page close, after the
-# measurement window. The collector then inserts into ClickHouse
-# asynchronously, so querying immediately can miss spans that are still in
-# flight. Poll for a bounded time until frontend telemetry is visible.
-FRONTEND_SETTLE_TIMEOUT_S = 120.0
-FRONTEND_SETTLE_POLL_S = 2.0
-
 
 def now_utc():
     return datetime.now(timezone.utc)
@@ -107,194 +99,6 @@ def snapshot_db(source, destination):
     raise RuntimeError(f"SQLite snapshot failed: {last_error}")
 
 
-def clickhouse_query(url, sql):
-    request = urllib.request.Request(
-        url,
-        data=(sql.strip() + "\nFORMAT JSON").encode("utf-8"),
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8")).get("data", [])
-
-
-def collect_otel(clickhouse, start, end, backend_service, frontend_service):
-    if not clickhouse:
-        return {}
-    start_s = start.strftime("%Y-%m-%d %H:%M:%S.%f")
-    end_s = end.strftime("%Y-%m-%d %H:%M:%S.%f")
-    window = (
-        f"Timestamp >= toDateTime64('{start_s}', 3, 'UTC') "
-        f"AND Timestamp <= toDateTime64('{end_s}', 3, 'UTC')"
-    )
-    queries = {
-        "backend_http": f"""
-            SELECT SpanName, count() AS count,
-                   round(quantile(0.5)(Duration) / 1e6, 1) AS p50_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms,
-                   round(quantile(0.99)(Duration) / 1e6, 1) AS p99_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{backend_service}'
-              AND SpanName IN ('GET', 'POST', 'PATCH', 'DELETE', 'PUT')
-            GROUP BY SpanName ORDER BY count DESC
-        """,
-        "backend_routes": f"""
-            SELECT replaceRegexpAll(replaceRegexpAll(SpanAttributes['http.url'], 'https?://[^/]+', ''), '[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}', ':id') AS route,
-                   count() AS count,
-                   round(quantile(0.5)(Duration) / 1e6, 1) AS p50_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms,
-                   round(quantile(0.99)(Duration) / 1e6, 1) AS p99_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{backend_service}'
-              AND SpanName IN ('GET', 'POST', 'PATCH', 'DELETE', 'PUT')
-            GROUP BY route ORDER BY count DESC LIMIT 15
-        """,
-        "frontend_http": f"""
-            SELECT SpanName, count() AS count,
-                   round(quantile(0.5)(Duration) / 1e6, 1) AS p50_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms,
-                   round(quantile(0.99)(Duration) / 1e6, 1) AS p99_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{frontend_service}'
-              AND SpanName LIKE 'HTTP %'
-            GROUP BY SpanName ORDER BY count DESC
-        """,
-        "frontend_routes": f"""
-            SELECT replaceRegexpAll(SpanAttributes['http.url'], 'https?://[^/]+', '') AS route,
-                   count() AS count,
-                   round(quantile(0.5)(Duration) / 1e6, 1) AS p50_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms,
-                   round(quantile(0.99)(Duration) / 1e6, 1) AS p99_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{frontend_service}'
-              AND SpanName LIKE 'HTTP %'
-            GROUP BY route ORDER BY count DESC LIMIT 15
-        """,
-        "react_render": f"""
-            SELECT SpanName, count() AS count,
-                   round(avg(Duration) / 1e6, 1) AS avg_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{frontend_service}'
-              AND SpanName LIKE 'react.render%'
-            GROUP BY SpanName ORDER BY count DESC
-        """,
-        "long_tasks": f"""
-            SELECT count() AS count,
-                   round(avg(Duration) / 1e6, 1) AS avg_ms,
-                   round(max(Duration) / 1e6, 1) AS max_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{frontend_service}'
-              AND SpanName = 'browser.long_task'
-        """,
-        "yjs": f"""
-            SELECT SpanName, count() AS count,
-                   round(avg(Duration) / 1e6, 1) AS avg_ms,
-                   round(quantile(0.95)(Duration) / 1e6, 1) AS p95_ms
-            FROM default.otel_traces
-            WHERE {window} AND ServiceName = '{frontend_service}'
-              AND SpanName LIKE 'yjs.%'
-            GROUP BY SpanName ORDER BY count DESC
-        """,
-    }
-    result = {}
-    for name, sql in queries.items():
-        try:
-            result[name] = clickhouse_query(clickhouse, sql)
-        except Exception as exc:
-            result[name] = {"error": str(exc)}
-    return result
-
-
-def frontend_telemetry_present(otel):
-    """True when the frontend service produced at least one span.
-
-    An aggregate query such as ``long_tasks`` always returns one row, so this
-    only counts it when the row reports a non-zero count. Error entries are
-    dicts, not lists, and are ignored so a failed query does not look like
-    data.
-    """
-    if not otel:
-        return False
-    for key in ("frontend_http", "frontend_routes", "react_render", "yjs"):
-        rows = otel.get(key)
-        if isinstance(rows, list) and any(isinstance(row, dict) for row in rows):
-            return True
-    long_tasks = otel.get("long_tasks")
-    if isinstance(long_tasks, list) and long_tasks:
-        row = long_tasks[0]
-        if isinstance(row, dict) and row.get("error") is None:
-            try:
-                return int(row.get("count", 0) or 0) > 0
-            except (TypeError, ValueError):
-                return False
-    return False
-
-
-def frontend_span_count(clickhouse, start, end, frontend_service):
-    start_s = start.strftime("%Y-%m-%d %H:%M:%S.%f")
-    end_s = end.strftime("%Y-%m-%d %H:%M:%S.%f")
-    rows = clickhouse_query(
-        clickhouse,
-        f"""
-            SELECT count() AS count
-            FROM default.otel_traces
-            WHERE Timestamp >= toDateTime64('{start_s}', 3, 'UTC')
-              AND Timestamp <= toDateTime64('{end_s}', 3, 'UTC')
-              AND ServiceName = '{frontend_service}'
-        """,
-    )
-    if not rows:
-        return 0
-    try:
-        return int(rows[0].get("count", 0) or 0)
-    except (TypeError, ValueError, AttributeError):
-        return 0
-
-
-def wait_for_frontend_alive(
-    clickhouse,
-    start,
-    end,
-    frontend_service,
-    timeout=FRONTEND_SETTLE_TIMEOUT_S,
-    poll=FRONTEND_SETTLE_POLL_S,
-):
-    """True once the frontend service has any span in ``[start, end]``.
-
-    The probe loads and warms the board before the measurement window opens,
-    so its page-load spans (the only frontend HTTP/render spans in an idle
-    steady state) can fall entirely outside the measurement window. A wider
-    liveness window proves the OTel SDK is alive without changing the
-    in-window performance metrics. Retries because the collector inserts
-    asynchronously.
-    """
-    if not clickhouse:
-        return False
-    deadline = time.time() + timeout
-    attempts = 0
-    while True:
-        attempts += 1
-        try:
-            if frontend_span_count(clickhouse, start, end, frontend_service) > 0:
-                if attempts > 1:
-                    print(f"[bench] frontend telemetry alive after {attempts} attempts")
-                return True
-        except Exception:
-            pass
-        if time.time() >= deadline:
-            print(
-                f"[bench] no frontend spans in liveness window after {timeout:.0f}s",
-                file=sys.stderr,
-            )
-            return False
-        time.sleep(poll)
-
-
 def read_locust_csv(path):
     if not path.exists():
         return {}
@@ -348,7 +152,6 @@ def table(headers, rows):
 
 def render_report(context):
     locust = context["locust"]
-    otel = context["otel"]
     browser = context["browser"]
     yjs = context["yjs"]
     aggregate = locust.get("aggregate", {})
@@ -415,80 +218,7 @@ def render_report(context):
                 ),
             ]
         ),
-        "## Backend HTTP spans",
-        "",
-        table(
-            ["Span", "Count", "p50", "p95", "p99", "Max"],
-            [
-                [row["SpanName"], row["count"], row["p50_ms"], row["p95_ms"], row["p99_ms"], row["max_ms"]]
-                for row in (otel.get("backend_http") or [])
-                if isinstance(row, dict) and "SpanName" in row
-            ],
-        ),
-        "### Backend routes",
-        "",
-        table(
-            ["Route", "Count", "p50", "p95", "p99", "Max"],
-            [
-                [row["route"], row["count"], row["p50_ms"], row["p95_ms"], row["p99_ms"], row["max_ms"]]
-                for row in (otel.get("backend_routes") or [])
-                if isinstance(row, dict) and "route" in row
-            ],
-        ),
-        "## Frontend HTTP spans",
-        "",
-        table(
-            ["Span", "Count", "p50", "p95", "p99", "Max"],
-            [
-                [row["SpanName"], row["count"], row["p50_ms"], row["p95_ms"], row["p99_ms"], row["max_ms"]]
-                for row in (otel.get("frontend_http") or [])
-                if isinstance(row, dict) and "SpanName" in row
-            ],
-        ),
-        "### Frontend routes",
-        "",
-        table(
-            ["Route", "Count", "p50", "p95", "p99", "Max"],
-            [
-                [row["route"], row["count"], row["p50_ms"], row["p95_ms"], row["p99_ms"], row["max_ms"]]
-                for row in (otel.get("frontend_routes") or [])
-                if isinstance(row, dict) and "route" in row
-            ],
-        ),
-        "## React commits",
-        "",
-        table(
-            ["Profiler", "Count", "Avg", "p95", "Max"],
-            [
-                [row["SpanName"], row["count"], row["avg_ms"], row["p95_ms"], row["max_ms"]]
-                for row in (otel.get("react_render") or [])
-                if isinstance(row, dict) and "SpanName" in row
-            ],
-        ),
     ]
-
-    long_tasks = otel.get("long_tasks") or []
-    if isinstance(long_tasks, dict):
-        if "error" in long_tasks:
-            lines += [
-                "## Long tasks (OTel)",
-                "",
-                f"_unavailable: {long_tasks['error']}_",
-                "",
-            ]
-            long_tasks = []
-        else:
-            long_tasks = [long_tasks]
-    if isinstance(long_tasks, list) and long_tasks and isinstance(long_tasks[0], dict):
-        row = long_tasks[0]
-        lines += [
-            "## Long tasks (OTel)",
-            "",
-            f"- Count: `{row.get('count', 0)}`",
-            f"- Average: `{row.get('avg_ms', 0)} ms`",
-            f"- Max: `{row.get('max_ms', 0)} ms`",
-            "",
-        ]
 
     if browser:
         lines += [
@@ -631,7 +361,7 @@ def render_report(context):
     return "\n".join(lines)
 
 
-def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only=False, scenario="mixed", frontend_alive=False):
+def evaluate_gates(args, locust, browser, integrity=None, first_paint_only=False, scenario="mixed"):
     aggregate = locust.get("aggregate", {})
     requests = aggregate.get("requests", 0)
     failures = aggregate.get("failures", 0)
@@ -656,51 +386,6 @@ def evaluate_gates(args, locust, otel, browser, integrity=None, first_paint_only
     else:
         add("API p95", aggregate.get("p95_ms", 0), args.max_api_p95_ms, aggregate.get("p95_ms", 0) <= args.max_api_p95_ms, " ms")
         add("Error rate", error_rate * 100, args.max_error_rate * 100, error_rate <= args.max_error_rate, "%")
-
-    otel_expected = not args.no_otel and not first_paint_only
-
-    frontend_http = [row for row in (otel.get("frontend_http") or []) if isinstance(row, dict) and "SpanName" in row]
-    render_rows = [row for row in (otel.get("react_render") or []) if isinstance(row, dict) and "p95_ms" in row]
-    if render_rows:
-        worst = max(render_rows, key=lambda row: float(row["p95_ms"]))
-        add("Worst render p95", float(worst["p95_ms"]), args.max_render_p95_ms, float(worst["p95_ms"]) <= args.max_render_p95_ms, " ms")
-    elif otel_expected and (frontend_http or frontend_alive):
-        # The profiler only emits spans for commits >= 16 ms. Frontend spans
-        # (from this window or the probe's own lifetime) prove the SDK is
-        # alive, so an empty render list means every in-window commit was
-        # faster than the profiler threshold, not that telemetry is missing.
-        gates.append([
-            "Worst render p95",
-            "no commit >= 16 ms",
-            f"{args.max_render_p95_ms} ms",
-            "PASS",
-        ])
-    elif otel_expected:
-        # No frontend spans at all: the SDK did not load, so this is a real
-        # telemetry failure rather than a fast run.
-        gates.append(["Worst render p95", "no OTel data", f"{args.max_render_p95_ms} ms", "FAIL"])
-    # --no-otel and probe-only runs omit the OTel gates entirely rather than
-    # reporting a SKIP that could be mistaken for a pass.
-
-    get_rows = [row for row in frontend_http if row["SpanName"] == "HTTP GET"]
-    if get_rows:
-        worst_get = max(float(row["p95_ms"]) for row in get_rows)
-        add("Frontend GET p95", worst_get, args.max_frontend_get_p95_ms, worst_get <= args.max_frontend_get_p95_ms, " ms")
-    elif otel_expected and not (frontend_http or render_rows) and not frontend_alive:
-        gates.append(["Frontend GET p95", "no OTel data", f"{args.max_frontend_get_p95_ms} ms", "FAIL"])
-    elif otel_expected:
-        # The probe loads and warms the board before the measurement window
-        # opens, and steady-state board updates arrive over Yjs, so a measured
-        # run can legitimately issue no frontend GETs. Frontend spans (from
-        # this window or the probe's own lifetime) prove the SDK is alive;
-        # only fail when there is no telemetry at all.
-        gates.append([
-            "Frontend GET p95",
-            "no GET traffic",
-            f"{args.max_frontend_get_p95_ms} ms",
-            "PASS",
-        ])
-    # --no-otel and probe-only runs omit this gate instead of reporting SKIP.
 
     if scenario == "timetable" and not first_paint_only:
         timetable_rows = [
@@ -850,20 +535,14 @@ def main():
     parser.add_argument("--timetable-tasks", type=int, default=2)
     parser.add_argument("--timetable-entries", type=int, default=24)
     parser.add_argument("--timetable-sync", action="store_true")
-    parser.add_argument("--no-otel", action="store_true")
-    parser.add_argument("--clickhouse", default=os.environ.get("CLICKHOUSE_URL", "http://localhost:18123"))
-    parser.add_argument("--backend-service", default="")
-    parser.add_argument("--frontend-service", default="")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--keep-db", action="store_true")
     parser.add_argument("--enforce", action="store_true")
     parser.add_argument("--max-api-p95-ms", type=float, default=33.0)
     parser.add_argument("--max-error-rate", type=float, default=0.01)
-    parser.add_argument("--max-render-p95-ms", type=float, default=33.0)
     parser.add_argument("--max-frame-p99-ms", type=float, default=25.0)
     parser.add_argument("--max-long-tasks-per-min", type=float, default=10.0)
-    parser.add_argument("--max-frontend-get-p95-ms", type=float, default=50.0)
     parser.add_argument("--max-timetable-p95-ms", type=float, default=50.0)
     parser.add_argument("--max-lost-timer-entry-rate", type=float, default=0.01)
     parser.add_argument("--max-fcp-ms", type=float, default=50.0)
@@ -905,12 +584,6 @@ def main():
     else:
         target = args.host or f"http://127.0.0.1:{api_port}"
 
-    backend_service = args.backend_service or (
-        f"p3fo-bench-{run_id}" if isolated else "p3fo-backend"
-    )
-    frontend_service = args.frontend_service or (
-        f"p3fo-bench-{run_id}-frontend" if args.frontend else "p3fo-frontend"
-    )
     mode = "first-paint" if first_paint_only else ("production" if args.production else "dev")
     integrity_out = run_dir / "timetable_integrity.json"
 
@@ -919,8 +592,7 @@ def main():
         build_env.update(
             {
                 "VITE_BASE_URL": "/",
-                "VITE_OTEL_ENABLED": "false" if args.no_otel else "true",
-                "VITE_OTEL_SERVICE_NAME": frontend_service,
+                "VITE_SENTRY_DSN": "",
             }
         )
         print("[bench] building production frontend and server...")
@@ -942,8 +614,6 @@ def main():
     probe = None
     observer = None
     probe_log = None
-    probe_started_at = None
-    probe_ended_at = None
     started_at = now_utc()
     try:
         if isolated:
@@ -963,16 +633,13 @@ def main():
                     # (`assertAuthConfiguration`) does not abort the first-paint
                     # server, which now runs with NODE_ENV=production.
                     "P3FO_AUTH_MODE": "none",
-                    "OTEL_EXPORTER_OTLP_ENDPOINT": env.get(
-                        "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:14318/v1/traces"
-                    ),
-                    "OTEL_SERVICE_NAME": backend_service,
+                    "SENTRY_DSN": "",
                 }
             )
             if args.production:
                 env.update({"NODE_ENV": "production", "VITE_BASE_URL": "/"})
                 server = subprocess.Popen(
-                    ["node", "dist/server/server/index.js"],
+                    ["node", "--import", "@sentry/node/import", "dist/server/server/index.js"],
                     cwd=REPO,
                     env=env,
                     stdout=server_log,
@@ -1000,8 +667,7 @@ def main():
                 {
                     "API_TARGET": target,
                     "WS_TARGET": target.replace("http://", "ws://").replace("https://", "wss://"),
-                    "VITE_OTEL_ENABLED": "true" if not args.no_otel else "false",
-                    "VITE_OTEL_SERVICE_NAME": frontend_service,
+                    "VITE_SENTRY_DSN": "",
                 }
             )
             frontend = subprocess.Popen(
@@ -1060,7 +726,6 @@ def main():
                     "--ready-file",
                     str(probe_ready),
                 ]
-            probe_started_at = now_utc()
             probe = subprocess.Popen(
                 probe_cmd,
                 cwd=REPO,
@@ -1083,7 +748,7 @@ def main():
                 else:
                     print("[bench] browser probe did not become ready", file=sys.stderr)
 
-        if isolated and not args.no_otel and not first_paint_only:
+        if isolated and not first_paint_only:
             observer_env = os.environ.copy()
             observer_env.update(
                 {
@@ -1108,8 +773,6 @@ def main():
                 print("[bench] Yjs observer did not connect", file=sys.stderr)
 
         locust_proc = None
-        measure_start = now_utc()
-        measure_end = measure_start
         if not first_paint_only:
             locust_env = os.environ.copy()
             locust_env.update(
@@ -1162,7 +825,6 @@ def main():
                 locust_proc.wait(timeout=args.duration + 180)
             except subprocess.TimeoutExpired:
                 stop_process(locust_proc, "locust")
-            measure_end = now_utc()
             if locust_proc.returncode not in (0, None):
                 print(f"[bench] locust exited with {locust_proc.returncode}", file=sys.stderr)
 
@@ -1172,7 +834,6 @@ def main():
                 probe.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 stop_process(probe, "browser probe")
-            probe_ended_at = now_utc()
         if observer is not None:
             try:
                 observer.wait(timeout=args.duration + 120)
@@ -1184,44 +845,13 @@ def main():
         browser = load_json(probe_out)
         yjs = load_json(yjs_out)
         integrity = load_json(integrity_out) if args.scenario == "timetable" else {}
-        otel = {}
-        frontend_alive = False
-        if not args.no_otel and not first_paint_only:
-            otel = collect_otel(
-                args.clickhouse, measure_start, measure_end, backend_service, frontend_service
-            )
-            frontend_alive = frontend_telemetry_present(otel)
-            if args.browser and not frontend_alive:
-                # The probe's page-load spans can land entirely before the
-                # measurement window. Wait (bounded) for the frontend service
-                # to appear over the probe's own lifetime: this proves the SDK
-                # is alive and also settles the collector insert race.
-                frontend_alive = wait_for_frontend_alive(
-                    args.clickhouse,
-                    probe_started_at or measure_start,
-                    probe_ended_at or measure_end,
-                    frontend_service,
-                )
-                if frontend_alive:
-                    # All browser spans for the run are inserted now. Re-read
-                    # the measurement window in case in-window spans exist so
-                    # the paint gates measure them instead of falling back.
-                    otel = collect_otel(
-                        args.clickhouse,
-                        measure_start,
-                        measure_end,
-                        backend_service,
-                        frontend_service,
-                    )
         gates = evaluate_gates(
             args,
             locust,
-            otel,
             browser,
             integrity=integrity,
             first_paint_only=first_paint_only,
             scenario=args.scenario,
-            frontend_alive=frontend_alive,
         )
         context = {
             "run_id": run_id,
@@ -1239,7 +869,6 @@ def main():
             ),
             "seed": args.seed,
             "locust": locust,
-            "otel": otel,
             "browser": browser,
             "yjs": yjs,
             "timetable_integrity": integrity,

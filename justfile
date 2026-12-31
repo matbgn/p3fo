@@ -29,30 +29,48 @@ dev:
   @echo "[1/2] Starting development server..."
   pnpm run dev:all
 
-dev-otel:
+dev-rustrak:
   #!/usr/bin/env bash
   set -euo pipefail
-  echo "--- Starting P3FO Development Environment with local OpenTelemetry ---"
-  echo "[1/3] Starting OTel stack..."
-  docker compose -f docker-compose.hyperdx.yml up -d
-  echo "[2/3] Waiting for the OTel collector on :14318..."
+  echo "--- Starting P3FO Development Environment with local Rustrak ---"
+  # Generate and persist loopback dev credentials on first run instead of
+  # shipping known session secret / superuser password in the repo.
+  env_file=".env.rustrak"
+  if [[ ! -f "${env_file}" ]]; then
+    session_secret="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    superuser_password="$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    umask 077
+    printf 'RUSTRAK_SESSION_SECRET_KEY=%s\nRUSTRAK_CREATE_SUPERUSER=admin@example.com:%s\n' \
+      "${session_secret}" "${superuser_password}" > "${env_file}"
+  fi
+  if [[ -z "${RUSTRAK_SESSION_SECRET_KEY:-}" ]]; then
+    RUSTRAK_SESSION_SECRET_KEY="$(sed -n 's/^RUSTRAK_SESSION_SECRET_KEY=//p' "${env_file}")"
+    export RUSTRAK_SESSION_SECRET_KEY
+  fi
+  if [[ -z "${RUSTRAK_CREATE_SUPERUSER:-}" ]]; then
+    RUSTRAK_CREATE_SUPERUSER="$(sed -n 's/^RUSTRAK_CREATE_SUPERUSER=//p' "${env_file}")"
+    export RUSTRAK_CREATE_SUPERUSER
+  fi
+  echo "[1/2] Starting Rustrak..."
+  docker compose -f docker-compose.rustrak.yml up -d
+  echo "Waiting for Rustrak on :18080..."
   for _ in $(seq 1 240); do
-    if curl -s --max-time 1 -o /dev/null "http://localhost:14318/"; then
+    if curl -s --max-time 1 -o /dev/null "http://localhost:18080/"; then
       break
     fi
     sleep 0.5
   done
-  if ! curl -s --max-time 1 -o /dev/null "http://localhost:14318/"; then
-    echo "OTel collector did not become ready on :14318" >&2
-    echo "Hint: docker compose -f docker-compose.hyperdx.yml logs --tail=40 otel-collector" >&2
+  if ! curl -s --max-time 1 -o /dev/null "http://localhost:18080/"; then
+    echo "Rustrak did not become ready on :18080" >&2
+    echo "Hint: docker compose -f docker-compose.rustrak.yml logs --tail=40" >&2
     exit 1
   fi
-  echo "HyperDX UI: http://localhost:18088"
-  echo "[3/3] Starting development server..."
-  VITE_OTEL_ENABLED=true \
-    OTEL_COLLECTOR_URL=http://localhost:14318 \
-    OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:14318/v1/traces \
-    pnpm run dev:all
+  echo "Rustrak UI: http://localhost:18080 (login: ${RUSTRAK_CREATE_SUPERUSER})"
+  echo "Create a project, then set its DSN in .env.local as"
+  echo "  SENTRY_DSN=http://<key>@localhost:18080/<project_id>"
+  echo "  VITE_SENTRY_DSN=http://<key>@localhost:18080/<project_id>"
+  echo "[2/2] Starting development server..."
+  pnpm run dev:all
 
 # --- Browser-Only Development Task ---
 # Reproduce the deployed browser-only mode locally for debugging
@@ -104,15 +122,12 @@ tests *args="":
   npm --prefix mcp-server test
 
   chrome_bin="${CHROME_BIN:-google-chrome}"
-  clickhouse_url="${CLICKHOUSE_URL:-http://localhost:18123}"
   if [[ ",${skip_set}," == *",load,"* ]]; then
     echo "⏭  Load bench skipped (--skip load)"
   elif ! command -v locust > /dev/null 2>&1; then
     echo "⏭  Load bench skipped (locust not installed)"
   elif ! command -v "${chrome_bin}" > /dev/null 2>&1; then
     echo "⏭  Load bench skipped (${chrome_bin} not found)"
-  elif ! curl -sf --max-time 2 "${clickhouse_url%/}/ping" > /dev/null 2>&1; then
-    echo "⏭  Load bench skipped (ClickHouse/OTel not reachable; start 'just dev-otel' to enforce paint gates)"
   else
     echo "▶ Load bench..."
     just bench-check
@@ -147,7 +162,7 @@ bench-timetable users="25" duration="30":
 # Build and serve the real production bundle, then run the same cohort while
 # enforcing cold first-paint, transfer-size and compression gates.
 bench-production users="25" duration="30":
-  python3 bench/orchestrator.py --users {{users}} --duration {{duration}} --production --scenario timetable --browser --no-otel --enforce
+  python3 bench/orchestrator.py --users {{users}} --duration {{duration}} --production --scenario timetable --browser --enforce
 
 # Probe an already-deployed URL's cold first paint without generating load.
 bench-first-paint url="http://localhost:5173/":
@@ -157,13 +172,13 @@ bench-first-paint url="http://localhost:5173/":
 # Reuses the existing dist/ (run 'just build' first).
 bench-first-paint-local:
   @test -f dist/index.html -a -f dist/server/server/index.js || (echo "Run 'just build' first" >&2; exit 1)
-  python3 bench/orchestrator.py --production --skip-build --first-paint-only --no-otel --enforce
+  python3 bench/orchestrator.py --production --skip-build --first-paint-only --enforce
 
 # Cold first paint of the local production build under a throttled 3G profile.
 # Reuses the existing dist/ (run 'just build' first).
 bench-first-paint-3g network="fast-3g":
   @test -f dist/index.html -a -f dist/server/server/index.js || (echo "Run 'just build' first" >&2; exit 1)
-  python3 bench/orchestrator.py --production --skip-build --first-paint-only --network {{network}} --no-otel --enforce
+  python3 bench/orchestrator.py --production --skip-build --first-paint-only --network {{network}} --enforce
 
 # --- Code Quality Checks ---
 check:
@@ -178,8 +193,8 @@ check:
 # --- Pre-commit checks ---
 # Mirrors omniticket's pre-commit: build, run the full test suite (including
 # the load bench), then typecheck/lint/node-version alignment via check.
-# The load bench is a required gate here: start the OTel stack if needed and
-# fail instead of silently skipping when its prerequisites are missing.
+# The load bench is a required gate here: fail instead of silently skipping
+# when its prerequisites are missing.
 _require-bench:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -195,35 +210,6 @@ _require-bench:
   fi
   if [ "$missing" -ne 0 ]; then
     exit 1
-  fi
-
-  clickhouse_url="${CLICKHOUSE_URL:-http://localhost:18123}"
-  collector_url="${OTEL_COLLECTOR_URL:-http://localhost:14318}"
-  clickhouse_ok() {
-    curl -sf --max-time 2 "${clickhouse_url%/}/ping" > /dev/null 2>&1
-  }
-  collector_ok() {
-    curl -s --max-time 2 -o /dev/null "${collector_url%/}/" > /dev/null 2>&1
-  }
-
-  if ! clickhouse_ok || ! collector_ok; then
-    if ! command -v docker > /dev/null 2>&1; then
-      echo "pre-commit: Docker is required to start the OTel stack" >&2
-      exit 1
-    fi
-    echo "▶ Starting ClickHouse/OTel stack..."
-    docker compose -f docker-compose.hyperdx.yml up -d
-    for _ in $(seq 1 240); do
-      if clickhouse_ok && collector_ok; then
-        break
-      fi
-      sleep 0.5
-    done
-    if ! clickhouse_ok || ! collector_ok; then
-      echo "pre-commit: OTel stack did not become ready" >&2
-      echo "Hint: docker compose -f docker-compose.hyperdx.yml logs --tail=40" >&2
-      exit 1
-    fi
   fi
 
 pre-commit: _require-bench build tests check
@@ -284,11 +270,14 @@ docker-build version="$(git-sv cv)":
   LAST_P3FO_VERSION="$(docker images --format '{{{{.Tag}}' '{{DOCKER_IMAGE_NAME}}' | sort -V | tail -n 1)"
   echo "Last p3fo version: $LAST_P3FO_VERSION"
 
-  # Build with version tag.
-  # VITE_OTEL_ENABLED=true keeps OTel instrumentation in the production bundle
-  # (lazy-loaded after first paint) so traces are available in prod without
-  # blocking the initial render.
-  docker build --build-arg VITE_OTEL_ENABLED=true -t "{{DOCKER_IMAGE_NAME}}":"{{version}}" .
+  # Build with version tag. The Sentry SDK is lazy-loaded after first paint;
+  # set VITE_SENTRY_DSN in the environment to embed the Rustrak/Sentry DSN in
+  # the production bundle (empty keeps the frontend telemetry disabled).
+  docker build \
+    --build-arg "VITE_SENTRY_DSN=${VITE_SENTRY_DSN:-}" \
+    --build-arg "VITE_SENTRY_ENVIRONMENT=${VITE_SENTRY_ENVIRONMENT:-production}" \
+    --build-arg "VITE_SENTRY_TRACES_SAMPLE_RATE=${VITE_SENTRY_TRACES_SAMPLE_RATE:-}" \
+    -t "{{DOCKER_IMAGE_NAME}}":"{{version}}" .
 
   P3FO_CHANGED="$(docker images --format '{{{{.ID}}' p3fo)"
   echo "New p3fo hash: $P3FO_CHANGED"
@@ -420,7 +409,7 @@ clean:
 
 build:
   @echo "Building {{PROJECT_NAME}} frontend and backend..."
-  VITE_OTEL_ENABLED=true pnpm build
+  pnpm build
   pnpm exec tsc --project tsconfig.server.json
   @echo "Building mcp-server..."
   pnpm -C mcp-server build

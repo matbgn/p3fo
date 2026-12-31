@@ -1,4 +1,4 @@
-import './telemetry.js';
+import { setupTelemetryErrorHandler, flushTelemetry } from './telemetry.js';
 import express, { Request, Response, NextFunction } from 'express';
 import compression from 'compression';
 import cors from 'cors';
@@ -9475,6 +9475,7 @@ app.delete('/api/pomodoro-sessions/user/:userId', async (req: Request, res: Resp
 });
 
 // Error handling middleware
+setupTelemetryErrorHandler(app);
 app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
   console.error('Unhandled error:', error);
   res.status(500).json({ error: 'Internal server error' });
@@ -9972,6 +9973,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   } catch (error: unknown) {
     console.error('Error while closing the database:', error);
   }
+  await flushTelemetry();
   process.exit(0);
 }
 

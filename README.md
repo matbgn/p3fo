@@ -333,13 +333,24 @@ Member grant (a revoked OIDC account with zero grants still stays without access
       just dev-browser
       ```
 
-   c. **Start full dev with telemetry:**
+   c. **Start full dev with telemetry (Rustrak):**
       ```bash
-      just dev-otel
+      just dev-rustrak
       ```
-      This runs the Vite dev server, Express backend, and OpenTelemetry tracing and metrics server.
-      The local OTel stack uses p3fo-specific host ports (OTLP HTTP `14318`, ClickHouse `18123`,
-      HyperDX UI http://localhost:18088) so it does not clash with other projects on the machine.
+      Starts a local [Rustrak](https://github.com/rustrak/rustrak) container (Sentry-compatible
+      error/trace tracker, UI http://localhost:18080) and then the Vite dev server and Express
+      backend. Create a project in the Rustrak UI and put its DSN in `.env.local`:
+
+      ```bash
+      SENTRY_DSN=http://<key>@localhost:18080/<project_id>
+      VITE_SENTRY_DSN=http://<key>@localhost:18080/<project_id>
+      ```
+
+      Optional: `SENTRY_ENVIRONMENT` / `VITE_SENTRY_ENVIRONMENT` and
+      `SENTRY_TRACES_SAMPLE_RATE` / `VITE_SENTRY_TRACES_SAMPLE_RATE` (0..1, default `1`).
+      Leaving the DSNs unset keeps the Sentry SDK disabled. The frontend SDK is still
+      built only when `VITE_SENTRY_DSN` is provided at build time (Docker build arg),
+      lazy-loaded after first paint so it never blocks initial render.
 
 3. **Check linting and type-checking:**
    ```bash
