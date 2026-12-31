@@ -36,7 +36,7 @@ export function getOidcConfig(): OidcConfig | null {
   const redirectUri = process.env.P3FO_OIDC_REDIRECT_URI;
   if (!issuer || !clientId || !clientSecret || !redirectUri) return null;
   return {
-    issuer: issuer.replace(/\/$/, ''),
+    issuer: issuer.replace(/\/+$/, ''),
     clientId,
     clientSecret,
     redirectUri,
@@ -45,6 +45,21 @@ export function getOidcConfig(): OidcConfig | null {
 }
 
 export const isOidcConfigured = (): boolean => getOidcConfig() !== null;
+
+/**
+ * The issuer spellings accepted during token verification.
+ *
+ * `getOidcConfig` normalizes the configured issuer without a trailing slash so
+ * discovery URLs never contain a double slash. Authentik (and some other
+ * providers) advertise and sign `iss` with a trailing slash, so validating
+ * only the normalized value rejects every ID token with `unexpected "iss"`.
+ * Accept both spellings of the same issuer; jose still requires an exact
+ * match against one of them.
+ */
+export function acceptedIssuers(issuer: string): string[] {
+  const base = issuer.replace(/\/+$/, '');
+  return [base, `${base}/`];
+}
 
 /**
  * Verify an OIDC JWT with the shared discovery cache, remote JWKS and the
@@ -59,7 +74,7 @@ export async function verifyOidcToken(
 ) {
   const resolved = discovery ?? (await discoverOidc(config.issuer));
   return jwtVerify(token, getRemoteJwks(resolved.jwks_uri), {
-    issuer: config.issuer,
+    issuer: acceptedIssuers(config.issuer),
     audience: config.clientId,
   });
 }
