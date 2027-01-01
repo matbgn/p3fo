@@ -68,23 +68,23 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
   useEffect(() => {
     if (isIdle) {
       setDismissed(false);
-      sessionStorage.removeItem(DISMISS_KEY);
+      localStorage.removeItem(DISMISS_KEY);
     }
   }, [isIdle]);
 
   useEffect(() => {
-    const stored = sessionStorage.getItem(DISMISS_KEY);
+    const stored = localStorage.getItem(DISMISS_KEY);
     if (stored) setDismissed(true);
   }, []);
 
   // Reset dismissal when the active user changes so a new user joining the
   // board sees the spotlight/empty-state invite instead of inheriting the
-  // previous user's dismissed state from sessionStorage.
+  // previous user's dismissed state from localStorage.
   const prevUserIdRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     if (prevUserIdRef.current !== undefined && prevUserIdRef.current !== currentUserId) {
       setDismissed(false);
-      sessionStorage.removeItem(DISMISS_KEY);
+      localStorage.removeItem(DISMISS_KEY);
     }
     prevUserIdRef.current = currentUserId;
   }, [currentUserId]);
@@ -99,7 +99,7 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
   useEffect(() => {
     const onReopen = () => {
       setDismissed(false);
-      sessionStorage.removeItem(DISMISS_KEY);
+      localStorage.removeItem(DISMISS_KEY);
     };
     eventBus.subscribe('spotlightReopen', onReopen);
     return () => {
@@ -110,7 +110,7 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
   const handleDismiss = useCallback(() => {
     setDismissed(true);
     setShowWelcomeBack(false);
-    sessionStorage.setItem(DISMISS_KEY, 'true');
+    localStorage.setItem(DISMISS_KEY, 'true');
   }, []);
 
   // Include the empty-state in visibility so the QuickTimer's "What's next"
@@ -297,13 +297,13 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
 
   return (
     <Card className="border-primary/30 bg-primary/5 shadow-md">
-      <CardContent className="relative p-4">
+      <CardContent className="relative p-3 sm:p-4">
         {showWelcomeBack && (
           <div className="mb-2 text-sm font-medium text-primary">
             {t('spotlight.welcomeBackBanner')}
           </div>
         )}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center lg:gap-2 xl:gap-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3 lg:gap-2 xl:gap-3">
           <div className="flex-1 min-w-0 pr-9 sm:pr-0">
             <div className="flex flex-col gap-0.5 mb-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-2 sm:gap-y-0.5">
               <span className="text-xs font-medium text-primary uppercase tracking-wide">
@@ -336,10 +336,10 @@ export const NextTaskSpotlight: React.FC<NextTaskSpotlightProps> = ({ onFocusOnT
                 {moodAdaptation.alternatives[0].title}
               </button>
             )}
-            <p className="text-xs text-muted-foreground mt-3">
+            <p className="hidden sm:block text-xs text-muted-foreground mt-3">
               {t('spotlight.moodUpdatePrompt')}
             </p>
-            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+            <div className="hidden sm:flex flex-wrap items-center gap-1.5 mt-2">
               {moodButton('green', t('spotlight.mood.ready'), 'bg-green-500', 'border-green-500/30', 'hover:bg-green-500/10')}
               {moodButton('orange', t('spotlight.mood.steady'), 'bg-orange-500', 'border-orange-500/30', 'hover:bg-orange-500/10')}
               {moodButton('red', t('spotlight.mood.struggling'), 'bg-red-500', 'border-red-500/30', 'hover:bg-red-500/10')}

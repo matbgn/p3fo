@@ -456,13 +456,23 @@ function buildTask(
     ? computeChildPriority(parentPriority, childCount, childDepth)
     : 0;
 
+  // A subtask starts in the parent's active column so it appears next to the
+  // parent (Ready/WIP/Blocked) instead of far away in Backlog. Inactive parents
+  // (Done/Dropped/Archived) still produce Backlog children.
+  const inheritableParentStatus = parentTask && (
+    parentTask.triageStatus === "Backlog" ||
+    parentTask.triageStatus === "Ready" ||
+    parentTask.triageStatus === "WIP" ||
+    parentTask.triageStatus === "Blocked"
+  ) ? parentTask.triageStatus : "Backlog";
+
   return {
     id: crypto.randomUUID(),
     title: title.trim(),
     createdAt: Date.now(),
     parentId,
     children: [],
-    triageStatus: "Backlog",
+    triageStatus: inheritableParentStatus,
     // Inherit work-context metadata from parent, with caller override for userId
     urgent: parentTask?.urgent ?? false,
     impact: parentTask?.impact ?? false,
@@ -897,8 +907,10 @@ async function updateStatus(taskId: string, status: TriageStatus): Promise<Updat
 
   const tasksToUpdate = new Set<string>([taskId]);
 
-  // Only cascade to children if this is not due to child completion logic
-  if (status === 'Done' && !isUpdatingDueToChildCompletion) {
+  // Cascade terminal statuses to active children so a parent moved to
+  // Done/Dropped/Archived stays in that column instead of being reverted by
+  // checkParentTaskCompletion because its children are still active.
+  if ((status === 'Done' || status === 'Dropped' || status === 'Archived') && !isUpdatingDueToChildCompletion) {
     const getAllChildren = (id: string) => {
       const currentTask = taskMap[id];
       if (currentTask?.children) {
@@ -1088,7 +1100,18 @@ function checkParentTaskCompletion(parentId: string) {
       return childTask && childTask.triageStatus === "Archived";
     });
 
-    const desiredStatus: TriageStatus = allChildrenDropped ? "Dropped" : allChildrenArchived ? "Archived" : "Done";
+    // A parent explicitly sitting in Dropped/Archived keeps that status when
+    // its children are all inactive; otherwise derive from the children.
+    const desiredStatus: TriageStatus =
+      parentTask.triageStatus === "Dropped"
+        ? "Dropped"
+        : parentTask.triageStatus === "Archived"
+          ? "Archived"
+          : allChildrenDropped
+            ? "Dropped"
+            : allChildrenArchived
+              ? "Archived"
+              : "Done";
 
     // If all children are inactive and parent is not already in the desired status, update it
     if (parentTask.triageStatus !== desiredStatus) {

@@ -179,6 +179,13 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
         onClose();
     };
 
+    const handleAddSubtask = () => {
+        const trimmed = checklistTitle.trim();
+        if (!trimmed) return;
+        void createTask(trimmed, activeTask.id);
+        setChecklistTitle('');
+    };
+
     // Only occurrences (they carry a seriesId) can offer "apply to series".
     const seriesOccurrence = activeTask.seriesId ? activeTask : null;
     // Resolve the template from the writable store: when a user filter is active
@@ -242,7 +249,17 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
 
     return (
         <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-            <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto flex flex-col [&>button]:hidden">
+            <DialogContent
+                tabIndex={-1}
+                onOpenAutoFocus={(event) => {
+                    // Focus the sheet itself instead of the title input: on a
+                    // phone, auto-focusing an input pops the keyboard and hides
+                    // the task hierarchy before the user can scroll to it.
+                    event.preventDefault();
+                    (event.currentTarget as HTMLElement).focus();
+                }}
+                className="max-w-4xl max-h-[90vh] overflow-y-auto flex flex-col outline-none [&>button]:hidden max-sm:left-0 max-sm:top-auto max-sm:bottom-0 max-sm:translate-x-0 max-sm:translate-y-0 max-sm:w-full max-sm:max-w-none max-sm:max-h-[92dvh] max-sm:gap-3 max-sm:rounded-t-2xl max-sm:rounded-b-none max-sm:p-4"
+            >
                 <DialogHeader>
                     <DialogTitle className="flex items-center gap-2">
                         <Input
@@ -260,7 +277,8 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                 <Button
                                     size="sm"
                                     variant="ghost"
-                                    className="h-8 w-8 p-0"
+                                    className="h-8 w-8 p-0 touch-target"
+                                    aria-label={activeTask.timer?.some(t => t.endTime === 0) ? t('task.pauseTimer') : t('task.startTimer')}
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         onToggleTimer(activeTask.id, currentUserId);
@@ -277,7 +295,8 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                             <Button
                                 size="sm"
                                 variant="ghost"
-                                className="h-8 w-8 p-0"
+                                className="h-8 w-8 p-0 touch-target"
+                                aria-label={t('task.openTimeSheet')}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     setIsTimeSheetOpen(true);
@@ -289,7 +308,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                             <Button
                                 size="sm"
                                 variant="ghost"
-                                className="h-8 w-8 p-0"
+                                className="h-8 w-8 p-0 touch-target"
                                 type="button"
                                 title={t('task.copyLink')}
                                 aria-label={t('task.copyLink')}
@@ -308,7 +327,8 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                 <Button
                                     size="sm"
                                     variant="ghost"
-                                    className="h-8 w-8 p-0"
+                                    className="h-8 w-8 p-0 touch-target"
+                                    aria-label={t('common.close')}
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         onClose();
@@ -328,7 +348,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                     <Button
                         variant={activeTab === 'card' ? 'secondary' : 'ghost'}
                         size="sm"
-                        className="h-7 px-2 text-xs"
+                        className="h-7 px-2 text-xs touch-target"
                         onClick={() => setActiveTab('card')}
                     >
                         {t('planner.cardTab')}
@@ -336,7 +356,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                     <Button
                         variant={activeTab === 'details' ? 'secondary' : 'ghost'}
                         size="sm"
-                        className="h-7 px-2 text-xs"
+                        className="h-7 px-2 text-xs touch-target"
                         onClick={() => setActiveTab('details')}
                     >
                         {t('planner.detailsTab')}
@@ -406,13 +426,18 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                         <div className="grid grid-cols-2 gap-3">
                             <div className="space-y-1 text-xs font-medium text-muted-foreground">
                                 <span>{t('task.statusLabel')}</span>
-                                <TaskStatusSelect value={activeTask.triageStatus} onChange={(status) => updateStatus(activeTask.id, status)} />
+                                <TaskStatusSelect
+                                    value={activeTask.triageStatus}
+                                    onChange={(status) => updateStatus(activeTask.id, status)}
+                                    className="h-8 text-xs"
+                                />
                             </div>
                             <div className="space-y-1 text-xs font-medium text-muted-foreground">
                                 <span>{t('task.categoryLabel')}</span>
                                 <CategorySelect
                                     value={activeTask.category || 'none'}
                                     onChange={(category) => updateCategory(activeTask.id, category === 'none' ? undefined : category)}
+                                    className="h-8 text-xs"
                                 />
                             </div>
                             <div className="space-y-1 text-xs font-medium text-muted-foreground">
@@ -421,7 +446,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                     value={activeTask.difficulty?.toString() || '1'}
                                     onValueChange={(value) => updateDifficulty(activeTask.id, parseFloat(value) as 0.5 | 1 | 2 | 3 | 5 | 8)}
                                 >
-                                    <SelectTrigger className="h-8">
+                                    <SelectTrigger className="h-8 text-xs">
                                         <SelectValue placeholder={t('task.selectDifficulty')} />
                                     </SelectTrigger>
                                     <SelectContent>
@@ -498,17 +523,6 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                 {activeTab === 'details' && (
                     <div className="flex flex-col gap-4 py-4 flex-1">
                         <div className="flex flex-col gap-2">
-                            <Label htmlFor="description" className="text-base font-semibold">{t('task.descriptionLabel')}</Label>
-                            <RichTextField
-                                value={comment}
-                                onChange={(text) => setComment(text)}
-                                label={t('task.descriptionFieldLabel')}
-                                placeholder={t('task.descriptionPlaceholder')}
-                                className="min-h-[160px]"
-                            />
-                        </div>
-
-                        <div className="flex flex-col gap-2 pt-4 border-t">
                             <div className="flex items-center justify-between">
                                 <Label className="text-base font-semibold">{t('task.hierarchyLabel')}</Label>
                                 {activeTask.children && activeTask.children.length > 0 && (
@@ -539,7 +553,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                 </div>
 
                                 {activeTask.children && activeTask.children.length > 0 ? (
-                                    <div className="flex flex-col gap-1 border-l-2 border-muted pl-8">
+                                    <div className="flex flex-col gap-1 border-l-2 border-muted pl-4 sm:pl-8">
                                         {activeTask.children.map((childId) => {
                                             const child = tasks.find((candidate) => candidate.id === childId);
                                             const isDone = child && (child.triageStatus === 'Done' || child.triageStatus === 'Dropped');
@@ -556,7 +570,10 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                                     />
                                                     <button
                                                         type="button"
-                                                        className={isDone ? 'text-left text-muted-foreground line-through' : 'text-left text-blue-600 hover:underline'}
+                                                        className={cn(
+                                                            'text-left touch-target flex items-center',
+                                                            isDone ? 'text-muted-foreground line-through' : 'text-blue-600 hover:underline',
+                                                        )}
                                                         onClick={() => {
                                                             if (child) setActiveTask(child);
                                                         }}
@@ -568,26 +585,47 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                                         })}
                                     </div>
                                 ) : (
-                                    <div className="pl-8 text-sm italic text-muted-foreground">{t('task.noSubtasks')}</div>
+                                    <div className="pl-4 text-sm italic text-muted-foreground sm:pl-8">{t('task.noSubtasks')}</div>
                                 )}
 
-                                <div className="flex items-center gap-1.5 border-l-2 border-muted pt-1 pl-8">
-                                    <Plus className="h-3.5 w-3.5 text-muted-foreground" />
+                                <div className="flex items-center gap-2 border-l-2 border-muted pt-1 pl-4 sm:pl-8">
+                                    <Plus className="hidden h-4 w-4 shrink-0 text-muted-foreground sm:block" aria-hidden="true" />
                                     <Input
                                         value={checklistTitle}
                                         onChange={(event) => setChecklistTitle(event.target.value)}
                                         onKeyDown={(event) => {
-                                            if (event.key === 'Enter' && checklistTitle.trim()) {
+                                            if (event.key === 'Enter') {
                                                 event.preventDefault();
-                                                void createTask(checklistTitle.trim(), activeTask.id);
-                                                setChecklistTitle('');
+                                                handleAddSubtask();
                                             }
                                         }}
-                                        placeholder={t('planner.addChecklistItem')}
-                                        className="h-7 border-0 px-0 text-sm shadow-none focus-visible:ring-0"
+                                        aria-label={t('task.addSubtaskLabel')}
+                                        placeholder={t('task.addSubtaskLabel')}
+                                        className="h-11 sm:h-8 flex-1 border-0 px-0 text-base sm:text-sm shadow-none focus-visible:ring-0"
                                     />
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={handleAddSubtask}
+                                        disabled={!checklistTitle.trim()}
+                                        className="h-11 sm:h-8 shrink-0 touch-target"
+                                    >
+                                        {t('common.add')}
+                                    </Button>
                                 </div>
                             </div>
+                        </div>
+
+                        <div className="flex flex-col gap-2 pt-4 border-t">
+                            <Label htmlFor="description" className="text-base font-semibold">{t('task.descriptionLabel')}</Label>
+                            <RichTextField
+                                value={comment}
+                                onChange={(text) => setComment(text)}
+                                label={t('task.descriptionFieldLabel')}
+                                placeholder={t('task.descriptionPlaceholder')}
+                                className="min-h-[160px]"
+                            />
                         </div>
 
                         {updateLinkedVoteIdsProp && (
@@ -601,7 +639,7 @@ const TaskEditModalInner: React.FC<TaskEditModalProps> = ({
                     </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t mt-auto">
+                <div className="sticky bottom-0 z-10 -mx-4 -mb-4 mt-auto flex flex-wrap items-center justify-between gap-2 border-t bg-background px-4 pb-3 pt-3 sm:static sm:mx-0 sm:mb-0 sm:px-0 sm:pb-0 sm:pt-4">
                     <div className="flex gap-1">
                         {onDuplicate && (
                             <Button variant="ghost" size="sm" onClick={() => onDuplicate(activeTask)}>
