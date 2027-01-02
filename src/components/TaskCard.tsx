@@ -2,9 +2,7 @@ import React from "react";
 import { useTranslation } from 'react-i18next';
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { GripVertical, Folder, AlertTriangle, CircleDot, Trash2, Clock2, Clock, Play, Pause, ChevronDown, ChevronRight, Flame, FileText, BellRing, CalendarIcon, User, Crosshair, Vote as VoteIcon } from "lucide-react";
+import { GripVertical, Folder, AlertTriangle, CircleDot, Trash2, Clock2, Play, Pause, ChevronDown, ChevronRight, Flame, FileText, CalendarIcon, User, Crosshair, Vote as VoteIcon } from "lucide-react";
 import { TaskStatusSelect } from "./TaskStatusSelect";
 import { useTasks, Task, Category, TriageStatus } from "@/hooks/useTasks";
 import { Badge } from "@/components/ui/badge";
@@ -26,16 +24,9 @@ import { RoleLinkBadge } from "./RoleLinkBadge";
 import { Temporal } from '@js-temporal/polyfill';
 import { cn } from '@/lib/utils';
 import { formatDuration } from '@/lib/format-utils';
-import { format } from "date-fns";
-import { addReminder } from "@/utils/reminders";
 import { canUserToggleTaskTimer } from "@/utils/task-timer-ownership";
-import { useReminderStore } from "@/hooks/useReminders";
-import { useShallow } from "zustand/react/shallow";
 import { UserSelector } from "./UserSelector";
 import { useUserSettings } from "@/hooks/useUserSettings";
-import { Calendar } from "@/components/ui/calendar";
-import { TimePickerDialog } from "@/components/ui/time-picker-dialog";
-import { useSettingsContext } from "@/context/SettingsContext";
 import { useViewDisplay } from "@/hooks/useView";
 import { COMPACTNESS_ULTRA, COMPACTNESS_COMPACT, COMPACTNESS_FULL } from "@/context/ViewContextDefinition";
 import { TaskEditModal } from "./TaskEditModal";
@@ -45,7 +36,6 @@ import { LiveTimeBadge, EditableTitle, DIFFICULTY_OPTIONS, getDifficultyColor, D
 import { SubtaskProgress } from "./SubtaskProgress";
 import { taskColorBar } from "@/lib/planner/colors";
 import { effectiveDueDate } from "@/lib/task-conversions";
-import { formatTimeFromTimestamp, normalizeDueTime } from "@/lib/planner/dates";
 
 interface TaskCardProps {
   task: Task;
@@ -181,7 +171,6 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
   // Done tasks may carry their completion time in the legacy terminationDate;
   // convertEntitiesToTasks maps that to completedAt, so do not show it as due.
   const effectiveDue = effectiveDueDate(task);
-  const dueTime = normalizeDueTime(task.dueTime, effectiveDue);
   const [isHovered, setIsHovered] = React.useState(false);
   const [isHoverPinned, setIsHoverPinned] = React.useState(false);
   const hoverTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -250,26 +239,12 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
     };
   }, []);
   const [isTimeSheetOpen, setIsTimeSheetOpen] = React.useState(false);
-  const [durationValue, setDurationValue] = React.useState(task.durationInMinutes || "");
-  const [isDatePickerOpen, setIsDatePickerOpen] = React.useState(false);
-  const [offsetMinutes, setOffsetMinutes] = React.useState(-1); // Default to -1 (No reminder)
-  const [isDateTimeBlockOpen, setIsDateTimeBlockOpen] = React.useState(false); // New state for date/time block
-  const [timePickerOpen, setTimePickerOpen] = React.useState(false); // State for time picker dialog
-  const [reminderStatus, setReminderStatus] = React.useState<'none' | 'scheduled' | 'triggered'>('none'); // Update state to enum
   const [isEditModalOpen, setIsEditModalOpen] = React.useState(false); // New state for full edit modal
+  const [editModalDefaultTab, setEditModalDefaultTab] = React.useState<'card' | 'details'>('details');
   React.useLayoutEffect(() => {
     onEditModalOpenChange?.(task.id, isEditModalOpen);
   }, [isEditModalOpen, task.id, onEditModalOpenChange]);
-  const scheduledReminders = useReminderStore(
-    useShallow(state => state.scheduledReminders.filter(r => r.taskId === task.id)),
-  );
-  const reminders = useReminderStore(
-    useShallow(state => state.reminders.filter(r => r.taskId === task.id)),
-  );
-  const updateScheduledReminderTriggerDate = useReminderStore(state => state.updateScheduledReminderTriggerDate);
-  const dismissReminder = useReminderStore(state => state.dismissReminder);
   const { userSettings, userId: currentUserId } = useUserSettings();
-  const { settings } = useSettingsContext();
   const votes = useLinkedVotes(task.linkedVoteIds);
 
   const [linkedVoteDialogOpen, setLinkedVoteDialogOpen] = React.useState(false);
@@ -279,7 +254,6 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
       loadVotes();
     }
   }, [task.linkedVoteIds]);
-  const weekStartsOn = settings.weekStartDay as 0 | 1;
   const { cardCompactness } = useViewDisplay();
   const aging = useCardAging(task);
 
@@ -291,6 +265,9 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
   // Keep hover-gated controls mounted while any portaled dropdown is open
   // so the card does not collapse when the pointer moves into the dropdown.
   const showHoverControls = isHovered || isAnyDropdownOpen || isHoverPinned;
+  // The primary row (time badge, timer, date, edit) stays visible on every
+  // device so the card has the same grouped rhythm on phone and desktop.
+  const showPrimaryControls = true;
 
   React.useEffect(() => {
     if (!isHoverPinned || isAnyDropdownOpen) return;
@@ -311,48 +288,17 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
     }
   }, [ref]);
 
-  React.useEffect(() => {
-    setDurationValue(task.durationInMinutes ?? "");
-  }, [task.durationInMinutes]);
-
-  // Effect to update the local offsetMinutes state based on existing scheduled reminder
-  React.useEffect(() => {
-    const existingReminder = scheduledReminders.find(
-      (r) => r.taskId === task.id && r.originalTriggerDate === new Date(effectiveDue || 0).toISOString(),
-    );
-    if (existingReminder?.offsetMinutes !== undefined) {
-      setOffsetMinutes(existingReminder.offsetMinutes);
-      setReminderStatus('scheduled'); // Optimistic update
-    } else {
-      setOffsetMinutes(-1); // "No reminder"
-      // Don't reset status here, main effect will handle it
-    }
-  }, [task.id, effectiveDue, scheduledReminders]);
-
-  React.useEffect(() => {
-    // Check if there's any active reminder for the current task
-    const hasScheduled = scheduledReminders.some(
-      (r) => r.taskId === task.id && r.triggerDate && new Date(r.triggerDate) > new Date()
-    );
-    // Also check for triggered but unread reminders
-    const hasTriggered = reminders.some(
-      (r) => r.taskId === task.id && !r.read
-    );
-    if (hasTriggered) {
-      setReminderStatus('triggered');
-    } else if (hasScheduled) {
-      setReminderStatus('scheduled');
-    } else {
-      setReminderStatus('none');
-    }
-  }, [task.id, scheduledReminders, reminders]);
+  const openEditModal = React.useCallback((tab: 'card' | 'details') => {
+    setEditModalDefaultTab(tab);
+    setIsEditModalOpen(true);
+  }, []);
 
   const handleCardDoubleClick = (e: React.MouseEvent) => {
     // Prevent opening if clicking on interactive elements that might bubble up
     // (Though most should handle their own stopPropagation)
     if (e.defaultPrevented) return;
 
-    setIsEditModalOpen(true);
+    openEditModal('details');
   };
 
   const handleCardClick = React.useCallback(() => {
@@ -364,9 +310,6 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
     setIsHovered(true);
     onActivate?.(task.id, columnIndex, isSearchResult);
   }, [onActivate, task.id, columnIndex, isSearchResult]);
-  // The line below was a duplicate and has been removed.
-  //   setIsReminderActive(activeReminder);
-  // }, [task.id, scheduledReminders]);
 
   const hasSubtasks = !!task.children && task.children.length > 0;
   // Parent cards render aggregate time/difficulty over all descendants. The
@@ -486,15 +429,16 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
       )}
       <AgingDecorations level={aging.level} />
       <div
-        className="flex justify-between items-center mb-2"
+        className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1"
       >
-         <div className={`flex justify-start gap-1 transition-opacity duration-200 ${isUltraCompact ? (showHoverControls ? 'opacity-100' : 'opacity-0') : 'opacity-100'}`}>
-            {(isUltraCompact ? showHoverControls : true) && (
+         <div className={`flex min-w-0 justify-start gap-1 transition-opacity duration-200 ${isUltraCompact ? (showPrimaryControls ? 'opacity-100' : 'opacity-0') : 'opacity-100'}`}>
+            {(isUltraCompact ? showPrimaryControls : true) && (
              <>
                <div className="flex gap-1 items-center">
                  <LiveTimeBadge
                    task={task}
                    totalTime={hasSubtasks ? totalTime : undefined}
+                   ariaLabel={t('task.openInFocusView')}
                    onClick={() => {
                      if (onFocusOnTask) {
                        onFocusOnTask(task.id);
@@ -507,7 +451,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                  <DifficultyBadge difficulty={totalDifficulty} />
                ) : (
                   <Select value={task.difficulty?.toString() || "1"} onValueChange={(v) => updateDifficulty(task.id, parseFloat(v) as 0.5 | 1 | 2 | 3 | 5 | 8)} onOpenChange={handleDropdownOpenChange}>
-                   <SelectTrigger className="h-6 w-16 p-0">
+                   <SelectTrigger className="h-6 w-14 p-0 text-xs sm:w-16 touch-target">
                      <SelectValue>
                        {task.difficulty ? (
                          <div className="flex items-center">
@@ -540,31 +484,34 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
              </>
            )}
          </div>
+         {/* Right-aligned primary actions (timer, time sheet, date) */}
+         <div className="ml-auto flex items-center gap-1 sm:gap-2">
          {/* Timer controls - show in Compact/Full always, Ultra Compact on hover */}
          {!hasSubtasks && (
            isUltraCompact ? (
-              <div className={`flex items-center gap-2 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
-                 {showHoverControls && (
+              <div className={`flex items-center gap-1 sm:gap-2 transition-opacity duration-200 ${showPrimaryControls ? 'opacity-100' : 'opacity-0'}`}>
+                 {showPrimaryControls && (
                   <>
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-6 w-6 p-0"
+                      className="h-6 w-6 p-0 touch-target"
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleTimer(task.id, currentUserId);
                       }}
                       disabled={!canTrackTask}
                       title={trackDisabledReason}
-                      aria-label={trackDisabledReason}
+                      aria-label={trackDisabledReason || (taskTimerRunning ? t('task.pauseTimer') : t('task.startTimer'))}
                     >
                       {taskTimerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                     </Button>
                     <Button
                      size="sm"
                      variant="ghost"
-                     className="h-6 w-6 p-0"
+                     className="h-6 w-6 p-0 touch-target"
                      onClick={(e) => { e.stopPropagation(); setIsTimeSheetOpen(true); }}
+                     aria-label={t('task.openTimeSheet')}
                    >
                      <Clock2 className="h-4 w-4" />
                    </Button>
@@ -572,19 +519,19 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                )}
              </div>
            ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 sm:gap-2">
                 <>
                   <Button
                     size="sm"
                     variant="ghost"
-                    className="h-6 w-6 p-0"
+                    className="h-6 w-6 p-0 touch-target"
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleTimer(task.id, currentUserId);
                     }}
                     disabled={!canTrackTask}
                     title={trackDisabledReason}
-                    aria-label={trackDisabledReason}
+                    aria-label={trackDisabledReason || (taskTimerRunning ? t('task.pauseTimer') : t('task.startTimer'))}
                   >
                     {taskTimerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                   </Button>
@@ -592,207 +539,51 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                 <Button
                  size="sm"
                  variant="ghost"
-                 className="h-6 w-6 p-0"
+                 className="h-6 w-6 p-0 touch-target"
                  onClick={(e) => { e.stopPropagation(); setIsTimeSheetOpen(true); }}
+                 aria-label={t('task.openTimeSheet')}
                >
                  <Clock2 className="h-4 w-4" />
                </Button>
-             </div>
+              </div>
            )
          )}
-         {/* Date picker toggle - show in Compact/Full always, Ultra Compact on hover */}
          {!task.parentId && (
-           isUltraCompact ? (
-              <div className={`flex items-center gap-2 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
-                {showHoverControls && (
-                 <Button
-                   size="sm"
-                   variant="ghost"
-                   className="h-6 w-6 p-0"
-                   onClick={(e) => {
-                     e.stopPropagation();
-                     setIsDateTimeBlockOpen(!isDateTimeBlockOpen);
-                   }}
-                 >
-                   <CalendarIcon className={`h-4 w-4 ${((!hasSubtasks && (effectiveDue || task.durationInMinutes)) || isDateTimeBlockOpen) ? "text-blue-500" : "text-gray-400"}`} />
-                 </Button>
-               )}
-             </div>
-           ) : (
-             <div className="flex items-center gap-2">
-               <Button
-                 size="sm"
-                 variant="ghost"
-                 className="h-6 w-6 p-0"
-                 onClick={(e) => {
-                   e.stopPropagation();
-                   setIsDateTimeBlockOpen(!isDateTimeBlockOpen);
-                 }}
-               >
-                 <CalendarIcon className={`h-4 w-4 ${((!hasSubtasks && (effectiveDue || task.durationInMinutes)) || isDateTimeBlockOpen) ? "text-blue-500" : "text-gray-400"}`} />
-               </Button>
-             </div>
-           )
+           <Button
+             size="sm"
+             variant="ghost"
+             className="h-6 w-6 p-0 touch-target"
+             onClick={(e) => {
+               e.stopPropagation();
+               openEditModal('card');
+             }}
+             aria-label={t('task.openDateControls')}
+           >
+             <CalendarIcon className={`h-4 w-4 ${(!hasSubtasks && (effectiveDue || task.durationInMinutes)) ? "text-blue-500" : "text-gray-400"}`} />
+           </Button>
          )}
+         <Button
+           size="sm"
+           variant="ghost"
+           className="h-6 w-6 p-0 shrink-0 touch-target"
+           onClick={(e) => {
+             e.stopPropagation();
+             openEditModal('details');
+           }}
+           aria-label={t('task.editDetails')}
+         >
+           <FileText className={`h-4 w-4 ${task.comment ? "text-blue-500" : "text-gray-400"}`} />
+         </Button>
+         </div>
       </div>
-      {isDateTimeBlockOpen && !task.parentId && (
-        <div className="flex flex-col gap-2 mb-2">
-          <div className="flex items-center gap-2">
-            <Popover onOpenChange={handleDropdownOpenChange}>
-               <PopoverTrigger asChild>
-                 <Button
-                   variant={"outline"}
-                   className={cn(
-                     "flex-1 h-7 px-2 py-1 text-xs justify-start text-left font-normal",
-                     !effectiveDue && "text-muted-foreground"
-                   )}
-                   onClick={(e) => e.stopPropagation()}
-                 >
-                  <CalendarIcon className="mr-2 h-3 w-3" />
-                   {effectiveDue ? (
-                     format(new Date(effectiveDue), dueTime ? "PPP p" : "PPP")
-                   ) : (
-                     <span>{t('task.pickDate')}</span>
-                   )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-auto p-0" align="start" onClick={(e) => e.stopPropagation()}>
-                <Calendar
-                  mode="single"
-                  selected={effectiveDue ? new Date(effectiveDue) : undefined}
-                  onSelect={(date) => {
-                    if (date) {
-                      const current = effectiveDue ? new Date(effectiveDue) : new Date();
-                      // Preserve time from current selection or default to current time
-                      date.setHours(current.getHours(), current.getMinutes(), current.getSeconds());
-
-                      const newTimestamp = date.getTime();
-                      updateTerminationDate(task.id, newTimestamp, dueTime);
-                      updateScheduledReminderTriggerDate(task.id, date.toISOString(), offsetMinutes);
-                    } else {
-                      updateTerminationDate(task.id, undefined);
-                      updateScheduledReminderTriggerDate(task.id, undefined, offsetMinutes);
-                    }
-                  }}
-                  initialFocus
-                  weekStartsOn={weekStartsOn}
-                />
-                <div className="p-3 border-t border-border">
-                  <Button
-                    variant="outline"
-                    className="w-full justify-start"
-                    onClick={() => setTimePickerOpen(true)}
-                  >
-                    <Clock className="mr-2 h-4 w-4" />
-                     {dueTime ? (
-                       <span>{dueTime}</span>
-                     ) : (
-                       <span className="text-muted-foreground">{t('task.setTime')}</span>
-                     )}
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
-          <div style={{ display: "flex", alignItems: "center" }} className={`ml-1 gap-2 text-xs flex-1 cursor-pointer select-none`}>
-            {t('task.plannedDuration')}
-            <Input
-              type="number"
-              placeholder={t('task.durationPlaceholder')}
-              min="0"
-              value={durationValue}
-              onChange={(e) => setDurationValue(e.target.value)}
-              onBlur={(e) => {
-                const duration = parseInt(e.target.value);
-                updateDurationInMinutes(task.id, isNaN(duration) ? undefined : duration);
-              }}
-              className="w-24 h-7 px-2 py-1 text-xs text-center"
-              onClick={(e) => e.stopPropagation()}
-            />
-            <Popover onOpenChange={handleDropdownOpenChange}>
-               <PopoverTrigger asChild>
-                 <Button
-                   size="sm"
-                   variant="ghost"
-                   className="h-6 w-6 p-0"
-                   onClick={(e) => e.stopPropagation()}
-                 >
-                   <BellRing className={`h-4 w-4 ${reminderStatus === 'triggered' ? "text-red-500 fill-red-500" :
-                      reminderStatus === 'scheduled' ? "text-blue-500 fill-blue-500" :
-                        "text-gray-400"
-                    }`} />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-40 p-0">
-                 <Select
-                   value={offsetMinutes.toString()}
-                   onValueChange={(value) => {
-                     const newOffset = parseInt(value);
-                     setOffsetMinutes(newOffset);
-                     if (newOffset === -1) { // "No reminder" selected
-                       dismissReminder(task.id); // Dismiss any existing reminder for this task
-                       // let effect update status
-                     } else if (effectiveDue) {
-                       // Check if a reminder with the same taskId and originalTriggerDate already exists
-                       const existingReminder = scheduledReminders.find(
-                         r => r.taskId === task.id &&
-                           r.originalTriggerDate === new Date(effectiveDue || 0).toISOString()
-                       );
-
-                        if (existingReminder) {
-                          // If it exists, update it instead of creating a new one
-                          updateScheduledReminderTriggerDate(task.id, new Date(effectiveDue).toISOString(), newOffset);
-                        } else {
-                          const dueDateIso = new Date(effectiveDue).toISOString();
-                          const titleKey = 'notifications.taskReminder.title';
-                          const titleParams = { title: task.title };
-                          const descriptionKey = 'notifications.taskReminder.description';
-                          // Store the raw ISO date; NotificationCenter formats it
-                          // locale-aware at render time so it re-localizes on switch.
-                          const descriptionParams = { date: dueDateIso };
-                          addReminder({
-                            title: t(titleKey, titleParams),
-                            description: t(descriptionKey, { formattedDate: format(new Date(dueDateIso), "PPP p") }),
-                            titleKey,
-                            titleParams,
-                            descriptionKey,
-                            descriptionParams,
-                            persistent: true,
-                            triggerDate: dueDateIso,
-                            taskId: task.id,
-                            offsetMinutes: newOffset,
-                         });
-                       }
-                     }
-                   }}
-                   onOpenChange={handleDropdownOpenChange}
-                 >
-                   <SelectTrigger className="h-7 w-full text-xs">
-                     <SelectValue placeholder={t('task.setReminder')} />
-                   </SelectTrigger>
-                   <SelectContent>
-                     <SelectItem value="-1">{t('task.reminder.none')}</SelectItem>
-                     <SelectItem value="0">{t('task.reminder.onTime')}</SelectItem>
-                     <SelectItem value="15">{t('task.reminder.15Min')}</SelectItem>
-                     <SelectItem value="60">{t('task.reminder.1Hour')}</SelectItem>
-                     <SelectItem value="120">{t('task.reminder.2Hours')}</SelectItem>
-                     <SelectItem value="1440">{t('task.reminder.1Day')}</SelectItem>
-                     <SelectItem value="10080">{t('task.reminder.1Week')}</SelectItem>
-                   </SelectContent>
-                </Select>
-              </PopoverContent>
-            </Popover>
-          </div>
-        </div>
-      )}
-      <div className="flex items-center gap-2">
-        <GripVertical className="h-4 w-4 text-muted-foreground" />
+      <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+        <GripVertical className="h-4 w-4 shrink-0 text-muted-foreground" />
         {hasSubtasks ? (
-          <Folder className="h-4 w-4 text-muted-foreground" />
+          <Folder className="h-4 w-4 shrink-0 text-muted-foreground" />
         ) : (
           <input
             type="checkbox"
-            className="h-4 w-4 accent-orange-500"
+            className="h-4 w-4 shrink-0 accent-orange-500"
             checked={task.triageStatus === "Done"}
             onChange={(e) => {
               e.stopPropagation();
@@ -807,37 +598,9 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
           onUpdateTitle={(title) => updateTitle(task.id, title)}
         />
         {task.children && task.children.length > 0 && (
-          <SubtaskProgress task={task} tasks={effectiveSubtaskTasks} />
-        )}
-        {/* Comment icon - show in Compact/Full always, Ultra Compact on hover */}
-        {isUltraCompact ? (
-           <div className={`transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
-             {showHoverControls && (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 w-6 p-0 shrink-0"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setIsEditModalOpen(true);
-                }}
-              >
-                <FileText className={`h-4 w-4 ${task.comment ? "text-blue-500" : "text-gray-400"}`} />
-              </Button>
-            )}
-          </div>
-        ) : (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 w-6 p-0 shrink-0"
-            onClick={(e) => {
-              e.stopPropagation();
-              setIsEditModalOpen(true);
-            }}
-          >
-            <FileText className={`h-4 w-4 ${task.comment ? "text-blue-500" : "text-gray-400"}`} />
-          </Button>
+          <span className="hidden shrink-0 sm:inline-flex">
+            <SubtaskProgress task={task} tasks={effectiveSubtaskTasks} />
+          </span>
         )}
       </div>
       {/* Subtasks toggle - show in ALL modes (Ultra, Compact, Full) */}
@@ -845,12 +608,12 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
         <div className="flex justify-between items-center mt-2">
           <div className="flex flex-col gap-2">
             <button
-              className="inline-flex items-center text-xs px-2 py-1 rounded-md border hover:bg-accent/60 transition w-fit"
+              className="inline-flex items-center text-xs px-2 py-1 rounded-md border hover:bg-accent/60 transition w-fit touch-target"
               onClick={(e) => {
                 e.stopPropagation(); // Prevent onActivate from being called
                 onToggleOpen(task.id, true);
               }}
-              aria-pressed={open}
+              aria-expanded={open}
             >
                {open ? <ChevronDown className="h-4 w-4 mr-1" /> : <ChevronRight className="h-4 w-4 mr-1" />}
                {t('task.subtasks')}
@@ -896,20 +659,22 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
               {task.roleId && <RoleLinkBadge roleId={task.roleId} />}
             </div>
           </div>
-          <UserSelector
-            value={task.userId || ''}
-            onChange={handleUserChange}
-          />
+          <div className="shrink-0">
+            <UserSelector
+              value={task.userId || ''}
+              onChange={handleUserChange}
+            />
+          </div>
         </div>
       )}
       {/* UserSelector and Badges for non-subtasks */}
       {!hasSubtasks && (
-        <div className="mt-2 flex justify-between items-center">
-          <div className="flex flex-wrap gap-1">
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
             {task.urgent && !task.parentId && (
               <Badge
                 variant="destructive"
-                className="mb-2 cursor-default"
+                className="cursor-default"
               >
                 <AlertTriangle className="h-3 w-3 mr-1" />
                 {t('task.badge.urgent')}
@@ -918,7 +683,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
             {task.impact && !task.parentId && (
               <Badge
                 variant="secondary"
-                className="bg-yellow-500 hover:bg-yellow-600 text-yellow-900 mb-2 cursor-default"
+                className="bg-yellow-500 hover:bg-yellow-600 text-yellow-900 cursor-default"
               >
                 <CircleDot className="h-3 w-3 mr-1" />
                 {t('task.badge.highImpact')}
@@ -927,7 +692,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
             {task.majorIncident && !task.parentId && (
               <Badge
                 variant="destructive"
-                className="bg-red-700 hover:bg-red-800 text-white mb-2 cursor-default"
+                className="bg-red-700 hover:bg-red-800 text-white cursor-default"
               >
                 <Flame className="h-3 w-3 mr-1" />
                 {t('task.badge.incidentOnDelivery')}
@@ -936,30 +701,32 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
             {task.sprintTarget && !task.parentId && (
               <Badge
                 variant="secondary"
-                className="bg-violet-500 hover:bg-violet-600 text-violet-100 mb-2 cursor-default"
+                className="bg-violet-500 hover:bg-violet-600 text-violet-100 cursor-default"
               >
                 <Crosshair className="h-3 w-3 mr-1" />
                 {t('task.badge.sprintTarget')}
               </Badge>
             )}
             {task.roleId && !task.parentId && (
-              <RoleLinkBadge roleId={task.roleId} className="mb-2" />
+              <RoleLinkBadge roleId={task.roleId} />
             )}
           </div>
           {/* UserSelector - always show? "shows only the card name and the user assigned to it" - Yes */}
-          <UserSelector
-            value={task.userId || ''}
-            onChange={handleUserChange}
-          />
+          <div className="shrink-0">
+            <UserSelector
+              value={task.userId || ''}
+              onChange={handleUserChange}
+            />
+          </div>
         </div>
       )}
       {/* Category Select - show in Full or when hovered (any compactness) */}
       {canHaveTimer && (isFull || showHoverControls) && (
-        <div className="flex flex-col gap-2 w-full">
+        <div className="mt-2 w-full">
           <CategorySelect
             value={task.category || "none"}
             onChange={handleCategoryChange}
-            className="w-full"
+            className="h-6 w-full px-2 text-xs touch-target"
             onOpenChange={handleDropdownOpenChange}
           />
         </div>
@@ -970,10 +737,15 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
           Compact: Status hidden until hover.
           Full: Show Status.
       */}
-      <div className="mt-2 flex justify-between items-center">
+      {(isFull || showHoverControls) && (
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         {isFull ? (
           <div className="flex items-center gap-2">
-            <TaskStatusSelect value={task.triageStatus} onChange={handleStatusChange} />
+            <TaskStatusSelect
+              value={task.triageStatus}
+              onChange={handleStatusChange}
+              className="h-6 w-auto min-w-20 shrink-0 whitespace-nowrap px-2 text-xs touch-target"
+            />
           </div>
         ) : (
           <div className={`flex items-center gap-2 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
@@ -982,18 +754,21 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                 value={task.triageStatus}
                 onChange={handleStatusChange}
                 onOpenChange={handleDropdownOpenChange}
+                className="h-6 w-auto min-w-20 shrink-0 whitespace-nowrap px-2 text-xs touch-target"
               />
             )}
           </div>
         )}
           {!task.parentId && (
-            <div className={`flex gap-1 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'} ${isFull ? '' : 'ml-auto'}`}>
+            <div className={`ml-auto flex flex-wrap justify-end gap-1 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
               {showHoverControls && (
                 <>
                   <Button
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('task.urgentLabel')}
+                    aria-pressed={task.urgent}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleUrgent(task.id);
@@ -1005,6 +780,8 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('task.highImpactLabel')}
+                    aria-pressed={task.impact}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleImpact(task.id);
@@ -1016,6 +793,8 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('task.incidentLabel')}
+                    aria-pressed={task.majorIncident}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleMajorIncident(task.id);
@@ -1027,6 +806,8 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('task.sprintTargetLabel')}
+                    aria-pressed={task.sprintTarget}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleSprintTarget(task.id);
@@ -1046,6 +827,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('planner.duplicate')}
                     onClick={(e) => {
                       e.stopPropagation();
                       duplicateTaskStructure(task.id);
@@ -1060,6 +842,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0 hover:text-red-500"
+                    aria-label={t('planner.delete')}
                     onClick={(e) => {
                       e.stopPropagation();
                       deleteTask(task.id);
@@ -1072,13 +855,14 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
             </div>
           )}
           {task.parentId && (
-            <div className={`flex gap-1 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'} ${isFull ? '' : 'ml-auto'}`}>
+            <div className={`ml-auto flex flex-wrap justify-end gap-1 transition-opacity duration-200 ${showHoverControls ? 'opacity-100' : 'opacity-0'}`}>
               {showHoverControls && (
                 <>
                   <Button
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0"
+                    aria-label={t('planner.duplicate')}
                     onClick={(e) => {
                       e.stopPropagation();
                       duplicateTaskStructure(task.id);
@@ -1093,6 +877,7 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
                     size="sm"
                     variant="ghost"
                     className="h-6 w-6 p-0 hover:text-red-500"
+                    aria-label={t('planner.delete')}
                     onClick={(e) => {
                       e.stopPropagation();
                       deleteTask(task.id);
@@ -1105,13 +890,14 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
             </div>
           )}
         </div>
+      )}
       {/* Task Edit Modal - only mount when opened to save DOM */}
       {isEditModalOpen && (
         <TaskEditModal
           task={task}
           tasks={effectiveModalTasks}
           isOpen={isEditModalOpen}
-          defaultTab="details"
+          defaultTab={editModalDefaultTab}
           onClose={handleCloseEditModal}
           updateTitle={updateTitle}
           updateComment={updateComment}
@@ -1156,16 +942,6 @@ const TaskCardInner = React.forwardRef<HTMLDivElement, TaskCardProps>((
           onOpenChange={setIsTimeSheetOpen}
         />
       )}
-      {/* Time Picker Dialog for termination date time */}
-      <TimePickerDialog
-        isOpen={timePickerOpen}
-        onClose={() => setTimePickerOpen(false)}
-        initialTime={effectiveDue ?? Date.now()}
-        onTimeChange={(timestamp) => {
-          updateTerminationDate(task.id, timestamp, formatTimeFromTimestamp(timestamp));
-          updateScheduledReminderTriggerDate(task.id, new Date(timestamp).toISOString(), offsetMinutes);
-        }}
-      />
     </Card>
   );
 });

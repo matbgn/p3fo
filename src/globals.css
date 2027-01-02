@@ -115,6 +115,13 @@
     @apply border-border;
   }
 
+  html,
+  body {
+    /* Disable browser pull-to-refresh / overscroll navigation on touch
+       devices; the app uses fixed-height panels with inner scrollers. */
+    overscroll-behavior: none;
+  }
+
   body {
     @apply bg-background text-foreground;
   }
@@ -356,5 +363,17 @@
   }
   .board-scroll::-webkit-scrollbar-thumb:hover {
     background-color: hsl(var(--muted-foreground) / 0.5);
+  }
+}
+
+/* Expand the hit area on touch without growing the compact card layout. */
+@media (hover: none), (pointer: coarse) {
+  .touch-target {
+    position: relative;
+  }
+  .touch-target::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
   }
 }

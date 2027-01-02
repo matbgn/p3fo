@@ -1,5 +1,5 @@
 /** src/lib/yjs-telemetry.ts
- *  OpenTelemetry instrumentation for Yjs (CRDT) operations.
+ *  Telemetry instrumentation for Yjs (CRDT) operations.
  *
  *  Usage:
  *    import { tracer } from '@/telemetry';
@@ -9,8 +9,7 @@
  *    const instrumentedMap = instrumentYMap(yMap, 'tasks');
  */
 
-import { tracer } from '@/telemetry';
-import { SpanStatusCode } from '@opentelemetry/api';
+import { tracer, SPAN_STATUS_ERROR } from '@/telemetry';
 import type { WebsocketProvider } from 'y-websocket';
 import type * as Y from 'yjs';
 
@@ -90,11 +89,11 @@ export function instrumentYjsProvider(provider: WebsocketProvider, room: string)
         'error.message': message,
       },
     });
-    span.setStatus({ code: SpanStatusCode.ERROR });
+    span.setStatus({ code: SPAN_STATUS_ERROR });
     span.end();
 
     if (connectSpan) {
-      connectSpan.setStatus({ code: SpanStatusCode.ERROR, message });
+      connectSpan.setStatus({ code: SPAN_STATUS_ERROR, message });
       connectSpan.end();
       connectSpan = null;
     }
@@ -139,7 +138,7 @@ export function withYjsTransaction<T>(
     });
   } catch (err) {
     span.recordException(err as Error);
-    span.setStatus({ code: SpanStatusCode.ERROR });
+    span.setStatus({ code: SPAN_STATUS_ERROR });
     throw err;
   } finally {
     span.end();
@@ -166,14 +165,14 @@ export function instrumentDocTransactions(doc: Y.Doc) {
       if ((result as unknown) instanceof Promise) {
         (result as unknown as Promise<T>).catch((err: unknown) => {
           span.recordException(err as Error);
-          span.setStatus({ code: SpanStatusCode.ERROR });
+          span.setStatus({ code: SPAN_STATUS_ERROR });
         }).finally(() => span.end());
         return result;
       }
       return result;
     } catch (err) {
       span.recordException(err as Error);
-      span.setStatus({ code: SpanStatusCode.ERROR });
+      span.setStatus({ code: SPAN_STATUS_ERROR });
       throw err;
     } finally {
       span.end();
@@ -230,7 +229,7 @@ export function instrumentYMap<T = unknown>(
         yMap.delete(key);
       } catch (e) {
         span.recordException(e as Error);
-        span.setStatus({ code: SpanStatusCode.ERROR });
+        span.setStatus({ code: SPAN_STATUS_ERROR });
         throw e;
       } finally {
         span.end();
@@ -245,7 +244,7 @@ export function instrumentYMap<T = unknown>(
         yMap.clear();
       } catch (e) {
         span.recordException(e as Error);
-        span.setStatus({ code: SpanStatusCode.ERROR });
+        span.setStatus({ code: SPAN_STATUS_ERROR });
         throw e;
       } finally {
         span.end();

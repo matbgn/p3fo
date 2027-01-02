@@ -36,6 +36,7 @@ import { LazyErrorBoundary } from "@/components/ui/lazy-error-boundary";
 import ExampleDataModal, { EXAMPLE_DATA_PROMPTED_KEY } from "@/components/ExampleDataModal";
 import { useHasTasks } from "@/hooks/useTasks";
 import { useSprintAutoCloseSweep } from "@/hooks/useSprints";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 
 const LazyWrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { t } = useTranslation();
@@ -66,6 +67,19 @@ const activeStyle: React.CSSProperties = {
   flex: 1,
   minHeight: 0,
 };
+
+// Views that provide their own FocusModeProvider/FocusModeOverlay, which is
+// the clean fullscreen layout used when the phone header is dismissed.
+const FOCUS_MODE_VIEWS = new Set([
+  "focus",
+  "kanban",
+  "timetable",
+  "program",
+  "plan",
+  "celebration",
+  "dream",
+  "metrics",
+]);
 
 const Index: React.FC = () => {
   useSprintAutoCloseSweep();
@@ -302,10 +316,146 @@ const Index: React.FC = () => {
   const votingView = React.useMemo(() => <LazyWrapper><VotingPage /></LazyWrapper>, []);
   const settingsView = React.useMemo(() => <SettingsPage />, []);
 
+  // Phones and compact foldables (up to the Galaxy Z Fold unfolded width):
+  // collapse the header and "next task" callout when the user scrolls or
+  // pulls up so the board/columns get the full viewport.
+  const isPhoneViewport = useMediaQuery('(max-width: 899px)');
+  const [isChromeHidden, setIsChromeHidden] = React.useState(false);
+  const supportsFocusMode = FOCUS_MODE_VIEWS.has(view);
+
+  React.useEffect(() => {
+    if (!isPhoneViewport) {
+      setIsChromeHidden(false);
+    }
+  }, [isPhoneViewport]);
+
+  React.useEffect(() => {
+    setIsChromeHidden(false);
+  }, [view]);
+
+  React.useEffect(() => {
+    if (!isPhoneViewport) return;
+
+    // Views that own a FocusModeProvider get their dedicated, already-clean
+    // fullscreen layout; the rest fall back to hiding the site chrome.
+    const enterHeaderAwayMode = () => {
+      if (isGlobalFocusMode) return;
+      if (supportsFocusMode) {
+        window.dispatchEvent(new CustomEvent('togglefocusmode', { detail: { viewId: view } }));
+      } else {
+        setIsChromeHidden(true);
+      }
+    };
+    const exitHeaderAwayMode = () => {
+      setIsChromeHidden(false);
+      window.dispatchEvent(new CustomEvent('exitfocusmode', { detail: { viewId: view } }));
+    };
+
+    // Pull-to-reveal guard: exiting the header-away/focus mode requires a
+    // deliberate pull from the top down to roughly the middle of the screen.
+    const PULL_REVEAL_RATIO = 0.4;
+    const HIDE_DISTANCE = 18;
+
+    const lastScroll = new WeakMap<EventTarget, number>();
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (target.scrollHeight <= target.clientHeight + 2) return;
+      const y = target.scrollTop;
+      const previous = lastScroll.get(target);
+      lastScroll.set(target, y);
+      if (previous === undefined) return;
+      // Scrolling down (finger up) hides the chrome. Scrolling back up does
+      // not yank it back on its own; revealing needs the pull gesture below.
+      if (y - previous > 6) enterHeaderAwayMode();
+    };
+
+    const findScrollable = (start: Element | null): HTMLElement | null => {
+      let node = start instanceof HTMLElement ? start : start?.parentElement ?? null;
+      while (node) {
+        const style = getComputedStyle(node);
+        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 2) {
+          return node;
+        }
+        node = node.parentElement;
+      }
+      return null;
+    };
+
+    let touchStartY: number | null = null;
+    let touchStartX = 0;
+    let topPullStartY: number | null = null;
+    let scroller: HTMLElement | null = null;
+    let gestureHandled = false;
+
+    const handleTouchStart = (event: TouchEvent) => {
+      touchStartY = null;
+      gestureHandled = false;
+      if (event.touches.length !== 1) return;
+      const target = event.target;
+      if (!(target instanceof Element) || !target.closest('main') || target.closest('[role="dialog"]')) return;
+      const touch = event.touches[0];
+      touchStartY = touch.clientY;
+      touchStartX = touch.clientX;
+      scroller = findScrollable(target);
+      topPullStartY = !scroller || scroller.scrollTop <= 1 ? touch.clientY : null;
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      if (touchStartY === null || event.touches.length !== 1 || gestureHandled) return;
+      const touch = event.touches[0];
+      const dy = touch.clientY - touchStartY;
+      const dx = touch.clientX - touchStartX;
+      if (Math.abs(dx) > Math.abs(dy)) return; // horizontal column swipe
+
+      // A normal swipe up ("try to scroll" even with short columns) hides.
+      if (dy < -HIDE_DISTANCE) {
+        enterHeaderAwayMode();
+        gestureHandled = true;
+        return;
+      }
+      if (dy <= 0) {
+        topPullStartY = null;
+        return;
+      }
+
+      // Reveal is only possible by pulling a small band past the top of the
+      // column; scrolling back up through the list never triggers it.
+      const atTop = !scroller || scroller.scrollTop <= 1;
+      if (!atTop) {
+        topPullStartY = null;
+        return;
+      }
+      if (topPullStartY === null) topPullStartY = touch.clientY;
+      const pullRevealDistance = Math.max(160, Math.round(window.innerHeight * PULL_REVEAL_RATIO));
+      if (touch.clientY - topPullStartY >= pullRevealDistance) {
+        exitHeaderAwayMode();
+        gestureHandled = true;
+      }
+    };
+    const handleTouchEnd = () => {
+      touchStartY = null;
+      topPullStartY = null;
+    };
+
+    document.addEventListener('scroll', handleScroll, true);
+    document.addEventListener('touchstart', handleTouchStart, { passive: true, capture: true });
+    document.addEventListener('touchmove', handleTouchMove, { passive: true, capture: true });
+    document.addEventListener('touchend', handleTouchEnd, { passive: true, capture: true });
+    document.addEventListener('touchcancel', handleTouchEnd, { passive: true, capture: true });
+    return () => {
+      document.removeEventListener('scroll', handleScroll, true);
+      document.removeEventListener('touchstart', handleTouchStart, true);
+      document.removeEventListener('touchmove', handleTouchMove, true);
+      document.removeEventListener('touchend', handleTouchEnd, true);
+      document.removeEventListener('touchcancel', handleTouchEnd, true);
+    };
+  }, [isPhoneViewport, supportsFocusMode, view, isGlobalFocusMode]);
+
   return (
-      <div className={`flex flex-col h-screen bg-background ${isGlobalFocusMode ? 'focus-mode-active' : ''}`}>
-      <header className={`shrink-0 border-b transition-all duration-300 ${isGlobalFocusMode ? 'hidden' : 'block'}`}>
-        <div className="container mx-auto px-4 py-3 sm:py-4">
+      <div className={`flex flex-col h-screen supports-[height:100dvh]:h-dvh bg-background pb-[env(safe-area-inset-bottom)] sm:pb-0 ${isGlobalFocusMode ? 'focus-mode-active' : ''}`}>
+      <header className={`shrink-0 border-b transition-all duration-300 ${isGlobalFocusMode || isChromeHidden ? 'hidden' : 'block'}`}>
+        <div className="container mx-auto px-3 py-2 sm:px-4 sm:py-4">
           <ViewSwitcher
             value={view}
             onChange={handleViewChange}
@@ -333,11 +483,11 @@ const Index: React.FC = () => {
               </>
             }
           />
-          <div className="mt-2 flex flex-wrap items-center gap-2 lg:grid lg:grid-cols-[auto_minmax(0,1fr)_auto]">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:mt-2 sm:gap-2 lg:grid lg:grid-cols-[auto_minmax(0,1fr)_auto]">
             <div className="shrink-0">
               <ScopeMenu />
             </div>
-            <div data-tour="quick-timer" className="min-w-[250px] flex-1 sm:min-w-0 lg:flex lg:min-w-0 lg:justify-center">
+            <div data-tour="quick-timer" className="min-w-[220px] flex-1 sm:min-w-0 lg:flex lg:min-w-0 lg:justify-center">
               <QuickTimer onJumpToTask={handleFocusOnTask} />
             </div>
             {/* From 900px up, Focus sits on the timer row; the density slider joins it above lg */}
@@ -357,9 +507,9 @@ const Index: React.FC = () => {
         </div>
       )}
 
-      <main className={`flex flex-1 min-h-0 flex-col px-4 sm:px-8 md:px-12 py-4 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0' : ''}`}>
+      <main className={`flex flex-1 min-h-0 flex-col px-3 sm:px-8 md:px-12 py-2 sm:py-8 transition-all duration-300 ${isGlobalFocusMode ? 'px-0 py-0' : ''}`}>
         {!isGlobalFocusMode && (
-          <div data-tour="next-task" className="mb-3 space-y-2">
+          <div data-tour="next-task" className={`mb-2 space-y-2 sm:mb-3 ${isChromeHidden ? 'hidden' : ''}`}>
             <NextTaskSpotlight onFocusOnTask={handleFocusOnTask} onNavigateToFocusSessions={handleNavigateToFocusSessions} onNavigateToBurndown={handleNavigateToBurndown} onNavigateToForecast={handleNavigateToForecast} />
           </div>
         )}

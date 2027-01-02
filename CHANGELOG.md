@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.4.2 (2026-12-31)
+
+### Bug Fixes
+
+- **auth:** accept OIDC issuer with trailing slash (a59b60b)
+- **planner:** split done recurrence subtasks (227c202)
+
+---
+
 ## v1.4.1 (2026-12-29)
 
 ---
@@ -128,22 +137,5 @@
 ### Bug Fixes
 
 - **boards:** track nested scroll for link lines (eba7f0c)
-
----
-
-## v0.44.0 (2026-11-26)
-
-### Features
-
-- **voting:** add moderator matrix repair tools (f95a3b6)
-- **voting:** add voter comments across vote modes (f8d6584)
-- **voting:** add rich text vote descriptions (135e8c9)
-- **planner:** add editable categories and colors (fd04bf7)
-
-### Bug Fixes
-
-- **planner:** support quick-add syntax in scratch search (6564fa2)
-- **voting:** improve scheduling coverage heatmap (d912ddb)
-- **voting:** name presence-only participants (32453f7)
 
 ---

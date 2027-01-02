@@ -114,6 +114,10 @@ async def wait_for_board(ws, next_id, timeout_s=120):
 
 INIT_JS = r"""
 (() => {
+  // Bench runs must never emit telemetry, even when reusing a dist built with
+  // VITE_SENTRY_DSN baked in. telemetry.ts honours this before loading the SDK.
+  window.__P3FO_DISABLE_TELEMETRY__ = true;
+
   const boot = { startedAt: performance.now(), paint: [], longTasks: [], loaf: [] };
   window.__p3foBoot = boot;
 

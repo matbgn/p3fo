@@ -2,7 +2,7 @@ import React, { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { otelProfilerCallback } from "@/telemetry";
+import { telemetryProfilerCallback } from "@/telemetry";
 import { Input } from "@/components/ui/input";
 import { Plus, CornerDownRight, FolderTree, Printer, Filter, ChevronDown, ChevronRight, PlusCircle, MinusCircle } from "lucide-react";
 import { FilterControls, Filters } from "./FilterControls";
@@ -636,7 +636,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
   );
 
   return (
-    <React.Profiler id="TaskBoard" onRender={otelProfilerCallback}>
+    <React.Profiler id="TaskBoard" onRender={telemetryProfilerCallback}>
     <FocusModeOverlay>
     <div className="w-full h-full flex flex-col">
       {isFocusMode && (
@@ -767,7 +767,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
 
       {focusView === "flow" && (
       <div className="relative flex-1 min-h-0">
-        <div ref={containerRef} className="flex pb-4 relative gap-6 flex-nowrap justify-start h-full overflow-x-auto">
+        <div ref={containerRef} className="board-scroll flex pb-4 relative gap-6 flex-nowrap justify-start h-full overflow-x-auto max-sm:snap-x max-sm:snap-mandatory max-sm:gap-3">
           <svg className="pointer-events-none absolute top-0 left-0 w-full h-full" width={containerRef.current?.clientWidth || 0} height={containerRef.current?.clientHeight || 0} style={{ overflow: "visible" }}>
             {lines.map((l, i) => (
               <path key={i} d={`M ${l.x1} ${l.y1} C ${l.x1 + 40} ${l.y1}, ${l.x2 - 40} ${l.y2}, ${l.x2} ${l.y2}`} stroke="#f97316" strokeWidth="3" fill="none" />
@@ -776,7 +776,7 @@ const TaskBoardInner: React.FC<{ focusedTaskId?: string | null; onFocusOnTask?: 
 
           {columns.map((col, i) => (
             <div key={i} className="relative">
-              <Card className="w-72 shrink-0 overflow-hidden flex flex-col">
+              <Card className="w-[calc(100vw-1.5rem)] max-w-full sm:w-[22rem] snap-start shrink-0 overflow-hidden flex flex-col">
                 <div className="flex items-center justify-between px-3 py-2 border-b shrink-0">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     {col.parentId === "search-results" ? (

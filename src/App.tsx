@@ -1,5 +1,5 @@
 import { useEffect, Profiler, Suspense, lazy } from "react";
-import { otelProfilerCallback } from "./telemetry";
+import { telemetryProfilerCallback } from "./telemetry";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -109,7 +109,7 @@ const App = () => {
   }, []);
 
   return (
-    <Profiler id="Root-App" onRender={otelProfilerCallback}>
+    <Profiler id="Root-App" onRender={telemetryProfilerCallback}>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <PersistenceProvider>

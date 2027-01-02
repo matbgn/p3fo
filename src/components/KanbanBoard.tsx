@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useTasks, Task, TriageStatus, Category } from "@/hooks/useTasks";
 import { TaskCard } from "./TaskCard";
 import { QuickAddTask } from "./QuickAddTask";
-import { byId } from "@/lib/utils";
+import { byId, cn } from "@/lib/utils";
 import { eventBus } from "@/lib/events";
 import { toast } from "sonner";
 import { FilterControls, Filters } from "./FilterControls";
@@ -56,7 +56,7 @@ const DraggableCard: React.FC<DraggableCardProps> = ({ id, children }) => {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id });
   const style: React.CSSProperties = transform
     ? { transform: `translate3d(${transform.x}px, ${transform.y}px, 0)`, touchAction: 'none' }
-    : { touchAction: 'pan-y' };
+    : { touchAction: 'manipulation' };
   return (
     <div ref={setNodeRef} style={style} {...attributes} {...listeners} className={isDragging ? 'opacity-50' : ''}>
       {children}
@@ -281,7 +281,10 @@ const Column: React.FC<{
   const { setNodeRef, isOver: droppableIsOver } = useDroppable({ id: `column-${title}`, data: { type: 'column', status: title } });
 
   return (
-    <Card className={`w-80 shrink-0 overflow-hidden flex flex-col transition-colors ${droppableIsOver || isOver ? 'ring-2 ring-primary/50' : ''}`}>
+    <Card
+      data-column-status={title}
+      className={`w-[calc(100vw-1.5rem)] max-w-full sm:w-[22rem] shrink-0 snap-start overflow-hidden flex flex-col transition-colors ${droppableIsOver || isOver ? 'ring-2 ring-primary/50' : ''}`}
+    >
       <div className="px-3 py-2 border-b text-sm font-medium flex items-center justify-between shrink-0">
         <span>{title === "WIP" ? t('kanban.wipHeader', { n: wipLimit }) : t(`kanban.column.${title}`)}</span>
         <div className="flex items-center gap-2">
@@ -304,7 +307,7 @@ const Column: React.FC<{
           )}
         </div>
       </div>
-      <div ref={setNodeRef} className="flex-1 p-2 space-y-2 overflow-y-auto min-h-0">
+      <div ref={setNodeRef} className="board-scroll flex-1 p-2 space-y-2 overflow-y-auto min-h-0">
         {finalBlocks.length === 0 ? (
           <div className="text-xs text-muted-foreground px-2 py-6">{t('kanban.noTasks')}</div>
         ) : (
@@ -519,6 +522,37 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
    const [initialLoadComplete, setInitialLoadComplete] = React.useState(false);
    const { cardCompactness } = useViewDisplay();
     const [isFiltersCollapsed, setIsFiltersCollapsed] = React.useState(false);
+    const boardRef = React.useRef<HTMLDivElement | null>(null);
+    const [activeColumn, setActiveColumn] = React.useState<TriageStatus>("Backlog");
+    const activeColumnRef = React.useRef<TriageStatus>("Backlog");
+    const scrollToColumn = React.useCallback((status: TriageStatus) => {
+      const board = boardRef.current;
+      const column = board?.querySelector<HTMLElement>(`[data-column-status="${status}"]`);
+      if (!board || !column) return;
+      activeColumnRef.current = status;
+      setActiveColumn(status);
+      const left = board.scrollLeft + column.getBoundingClientRect().left - board.getBoundingClientRect().left;
+      board.scrollTo({ left, behavior: "smooth" });
+    }, []);
+    const handleBoardScroll = React.useCallback(() => {
+      const board = boardRef.current;
+      if (!board) return;
+      const boardLeft = board.getBoundingClientRect().left;
+      const columns = Array.from(board.querySelectorAll<HTMLElement>("[data-column-status]"));
+      let closest: TriageStatus | null = null;
+      let closestDistance = Infinity;
+      for (const column of columns) {
+        const distance = Math.abs(column.getBoundingClientRect().left - boardLeft);
+        if (distance < closestDistance) {
+          closestDistance = distance;
+          closest = column.dataset.columnStatus as TriageStatus;
+        }
+      }
+      if (closest && closest !== activeColumnRef.current) {
+        activeColumnRef.current = closest;
+        setActiveColumn(closest);
+      }
+    }, []);
 
     // Collapse filters by default when entering focus mode
     React.useEffect(() => {
@@ -803,16 +837,16 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
       <div className="flex flex-col h-full">
         {!isFocusMode && (
           <>
-            <div className="mb-4 flex items-center justify-between">
+            <div className="mb-2 flex items-center justify-between sm:mb-0">
               <QuickAddTask
                 userId={storedFilters.selectedUserId && storedFilters.selectedUserId !== 'UNASSIGNED' ? storedFilters.selectedUserId : undefined}
                 onCreatedFromTemplate={onFocusOnTask}
-                className="mb-4 max-w-md"
+                className="max-w-md sm:mb-4"
               />
             </div>
 
-            <div className="mb-4 flex flex-col gap-2">
-              <div className="flex items-center gap-2">
+            <div className="relative mb-2 flex flex-col gap-2 sm:mb-4">
+              <div className="relative z-30 flex items-center gap-2">
                 <Button
                   variant="ghost"
                   size="sm"
@@ -827,16 +861,25 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
               </div>
 
               {!isFiltersCollapsed && (
-                <div className="flex flex-wrap items-center gap-4 border rounded-lg p-3">
-                  <FilterControls
-                    filters={storedFilters}
-                    setFilters={setStoredFilters}
-                    defaultFilters={{
-                      ...getDefaultFilters(),
-                      status: ["Backlog", "Ready", "WIP", "Blocked", "Done", "Dropped"]
-                    }}
+                <>
+                  {/* On phones the opened filters float above the board instead of
+                      shrinking the columns to near-zero height. */}
+                  <div
+                    className="fixed inset-0 z-20 bg-background/30 min-[900px]:hidden"
+                    aria-hidden="true"
+                    onClick={() => setIsFiltersCollapsed(true)}
                   />
-                </div>
+                  <div className="relative z-30 flex flex-wrap items-center gap-4 rounded-lg border bg-background p-3 max-[899px]:absolute max-[899px]:inset-x-0 max-[899px]:top-full max-[899px]:mt-1 max-[899px]:max-h-[60dvh] max-[899px]:overflow-y-auto max-[899px]:shadow-lg min-[900px]:static">
+                    <FilterControls
+                      filters={storedFilters}
+                      setFilters={setStoredFilters}
+                      defaultFilters={{
+                        ...getDefaultFilters(),
+                        status: ["Backlog", "Ready", "WIP", "Blocked", "Done", "Dropped"]
+                      }}
+                    />
+                  </div>
+                </>
               )}
             </div>
           </>
@@ -885,7 +928,44 @@ const KanbanBoardInner: React.FC<{ onFocusOnTask?: (taskId: string) => void; hig
               </div>
             )}
             <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
-            <div className="flex gap-4 pb-4 overflow-x-auto flex-1 min-h-0">
+            <div
+              className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-1 min-[900px]:hidden"
+              role="tablist"
+              aria-label={t('kanban.boardTitle')}
+            >
+              {STATUSES.map((s) => {
+                const count = grouped[s].filter((card) => card.kind === "parent" || openParents[card.parent.id]).length;
+                const isActive = activeColumn === s;
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => scrollToColumn(s)}
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-medium transition-colors",
+                      isActive
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-card text-muted-foreground",
+                    )}
+                  >
+                    {t(`kanban.column.${s}`)}
+                    <span className={cn(
+                      "rounded-full px-1.5 text-[10px] tabular-nums",
+                      isActive ? "bg-primary-foreground/20" : "bg-muted",
+                    )}>
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              ref={boardRef}
+              onScroll={handleBoardScroll}
+              className="board-scroll flex gap-4 pb-4 overflow-x-auto flex-1 min-h-0 max-sm:snap-x max-sm:snap-mandatory max-sm:gap-3"
+            >
               {STATUSES.map((s) => (
                 <Column
                   key={s}

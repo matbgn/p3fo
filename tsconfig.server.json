@@ -24,6 +24,7 @@
     "exclude": [
         "node_modules",
         "dist",
+        "server/**/*.test.ts",
         "src/**/*.tsx",
         "src/**/*.test.ts",
         "src/main.tsx",

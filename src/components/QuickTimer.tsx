@@ -323,7 +323,7 @@ const PomodoroControls: React.FC<{
         </div>
       )}
       {/* Cycle progress dots */}
-      <div className="flex items-center gap-0.5">
+      <div className="hidden items-center gap-0.5 min-[360px]:flex">
         {Array.from({ length: pomodoro.config.cyclesBeforeLongBreak }, (_, i) => {
           const idx = pomodoro.displayCycleIndex;
           if (phase === 'long-break') return <div key={i} className="w-1.5 h-1.5 rounded-full transition-colors bg-blue-500" />;

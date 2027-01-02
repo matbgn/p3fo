@@ -4,8 +4,9 @@ import { Badge } from "@/components/ui/badge";
 import { Task } from "@/hooks/useTasks";
 import { eventBus } from "@/lib/events";
 import { formatDuration } from "@/lib/format-utils";
+import { cn } from "@/lib/utils";
 
-export const LiveTimeBadge: React.FC<{ task: Task; totalTime?: number; onClick?: () => void }> = React.memo(({ task, totalTime, onClick }) => {
+export const LiveTimeBadge: React.FC<{ task: Task; totalTime?: number; onClick?: () => void; ariaLabel?: string }> = React.memo(({ task, totalTime, onClick, ariaLabel }) => {
   const [runningTime, setRunningTime] = React.useState(0);
 
   const totalCompletedTime = React.useMemo(() => {
@@ -48,7 +49,21 @@ export const LiveTimeBadge: React.FC<{ task: Task; totalTime?: number; onClick?:
   const displayTime = totalTime !== undefined ? totalTime : totalCompletedTime + runningTime;
 
   return (
-    <Badge variant="outline" className="text-xs cursor-pointer" onClick={onClick}>
+    <Badge
+      variant="outline"
+      className={cn("text-xs", onClick && "cursor-pointer touch-target justify-center")}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      aria-label={onClick ? ariaLabel : undefined}
+      onClick={onClick ? (event) => { event.stopPropagation(); onClick(); } : undefined}
+      onKeyDown={onClick ? (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClick();
+        }
+      } : undefined}
+    >
       {formatDuration(displayTime)}
     </Badge>
   );
@@ -104,7 +119,7 @@ export const EditableTitle: React.FC<{
         onChange={(e) => setEditValue(e.target.value)}
         onBlur={handleBlur}
         onKeyDown={handleKeyDown}
-        className="h-6 px-1 py-0 text-sm"
+        className="h-6 min-w-0 flex-1 px-1 py-0 text-sm"
         onClick={(e) => e.stopPropagation()}
       />
     );
@@ -112,7 +127,7 @@ export const EditableTitle: React.FC<{
 
   return (
     <span
-      className={`text-md flex-1 ${done ? "line-through text-muted-foreground" : ""} cursor-pointer select-none`}
+      className={`text-md min-w-0 flex-1 [overflow-wrap:anywhere] ${done ? "line-through text-muted-foreground" : ""} cursor-pointer select-none`}
       onDoubleClick={handleDoubleClick}
     >
       <b>
